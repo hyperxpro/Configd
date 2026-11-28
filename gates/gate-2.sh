@@ -188,22 +188,27 @@ step_mutation() {
   $MVN -q -pl configd-consensus-core,configd-distribution-service -am \
     install -Dmaven.test.skip=true 2>&1 | tee "$LOGDIR/mutation-install.log" | tail -3
 
-  $MVN -Pmutation -pl configd-consensus-core org.pitest:pitest-maven:mutationCoverage \
-    2>&1 | tee "$LOGDIR/mutation-consensus.log" | tail -6
-  grep -qE "BUILD SUCCESS" "$LOGDIR/mutation-consensus.log" \
-    || { echo "GATE-2 mutation: consensus-core module-wide < 70 floor (or PIT error)"; return 1; }
+  # Every floor runs even after one fails, so a red night reports all three scores.
+  local failed=0
+  pit_floor "consensus-core module-wide (floor 70)" mutation configd-consensus-core mutation-consensus.log || failed=1
+  pit_floor "consensus-core safety kernel (floor 70)" mutation,mutation-kernel configd-consensus-core mutation-kernel.log || failed=1
+  pit_floor "distribution-service control-plane (floor 65)" mutation configd-distribution-service mutation-distribution.log || failed=1
+  [ "$failed" = 0 ] || return 1
+  echo "GATE-2 mutation: OK (all three floors met; the kernel's residual gap to 80% is provably-equivalent mutants)"
+}
 
-  $MVN -Pmutation,mutation-kernel -pl configd-consensus-core org.pitest:pitest-maven:mutationCoverage \
-    2>&1 | tee "$LOGDIR/mutation-kernel.log" | tail -6
-  grep -qE "BUILD SUCCESS" "$LOGDIR/mutation-kernel.log" \
-    || { echo "GATE-2 mutation: consensus-core safety kernel < 70 floor (or PIT error)"; return 1; }
-
-  $MVN -Pmutation -pl configd-distribution-service org.pitest:pitest-maven:mutationCoverage \
-    2>&1 | tee "$LOGDIR/mutation-distribution.log" | tail -6
-  grep -qE "BUILD SUCCESS" "$LOGDIR/mutation-distribution.log" \
-    || { echo "GATE-2 mutation: distribution-service control-plane < 65 (or PIT error)"; return 1; }
-
-  echo "GATE-2 mutation: OK (consensus-core module-wide >=70 floor [verified 73.1%, meets §4.1 70% target], safety-kernel >=70 floor [verified 72.8%], distribution control-plane >=65; the kernel 80% aspiration's residual is provably-equivalent mutants)"
+# Runs inside an `if` so a failing PIT run under `set -euo pipefail` still reaches the
+# diagnostic instead of killing the step with only Maven's generic error footer printed.
+pit_floor() {
+  local label=$1 profiles=$2 module=$3 log="$LOGDIR/$4"
+  if $MVN -P"$profiles" -pl "$module" org.pitest:pitest-maven:mutationCoverage 2>&1 | tee "$log" \
+       | grep -E '^>> (Line Coverage|Generated [0-9]+ mutations)|Mutation score of|BUILD (SUCCESS|FAILURE)' \
+     && grep -q "BUILD SUCCESS" "$log"; then
+    echo "GATE-2 mutation: $label OK"
+  else
+    echo "GATE-2 mutation: $label FAILED (below floor or PIT error; see $log)"
+    return 1
+  fi
 }
 
 step_jcstress() {
