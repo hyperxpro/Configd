@@ -67,20 +67,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4.3.1
 
-      - name: Download TLC
-        run: |
-          mkdir -p tools
-          curl -L -o tools/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+      # The committed jar, not a download: tlaplus's v1.8.0 release asset is rebuilt nightly, so a
+      # download makes the model checker change under an unchanged spec.
+      - name: Verify the pinned TLC jar
+        run: echo "4c1d62e0f67c1d89f833619d7edad9d161e74a54b153f4f81dcef6043ea0d618  spec/tla2tools.jar" | sha256sum -c -
 
       - name: Run TLC model checker
         run: |
           cd spec
           echo "== ConsensusSpec =="
-          java -jar ../tools/tla2tools.jar -config ConsensusSpec.cfg -workers auto ConsensusSpec.tla
+          java -jar tla2tools.jar -config ConsensusSpec.cfg -workers auto ConsensusSpec.tla
           echo "== ReadIndexSpec =="
-          java -jar ../tools/tla2tools.jar -config ReadIndexSpec.cfg -workers auto ReadIndexSpec.tla
+          java -jar tla2tools.jar -config ReadIndexSpec.cfg -workers auto ReadIndexSpec.tla
           echo "== SnapshotInstallSpec =="
-          java -jar ../tools/tla2tools.jar -config SnapshotInstallSpec.cfg -workers auto SnapshotInstallSpec.tla
+          java -jar tla2tools.jar -config SnapshotInstallSpec.cfg -workers auto SnapshotInstallSpec.tla
         timeout-minutes: 30
 
   gate:

@@ -563,7 +563,7 @@ Next ==
     \/ \E n \in Nodes: BecomeLeader(n)
     \/ \E n \in Nodes: LeaderAppendNoOp(n)
     \/ \E n \in Nodes, v \in Values: ClientRequest(n, v)
-    \/ \E n \in Nodes, S \in (SUBSET Nodes \ {{}}):
+    \/ \E n \in Nodes, S \in ((SUBSET Nodes) \ {{}}):
         ProposeConfigChange(n, S)
     \/ \E n \in Nodes: CommitJointConfig(n)
     \/ \E n, m \in Nodes: AppendEntry(n, m)
