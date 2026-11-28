@@ -730,7 +730,10 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
         ConfigSigner signer = chainSigner;
         return (replay, body) -> {
             long seq = replay.seq();
-            long signingEpoch = signingEpochAt(g, seq);
+            // The state machine's epoch is exact and never 0 for a non-empty signed shard; the buffer may have
+            // evicted (or, right after a restart, never held) the delta at seq, and a 0 makes a client retry.
+            long signingEpoch = replay.signingEpoch() != ReplaySource.Replay.EPOCH_UNKNOWN
+                    ? replay.signingEpoch() : signingEpochAt(g, seq);
             long commitTs = replay.snapshot().timestamp();
             byte[] payload = ChainAttestation.BaseAttestation.signingPayload(g, topologyEpoch, seq, signingEpoch,
                     commitTs, ChainAttestation.sha256Prefix(body, body.length));

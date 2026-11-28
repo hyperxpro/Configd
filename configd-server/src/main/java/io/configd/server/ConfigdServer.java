@@ -1234,7 +1234,7 @@ public final class ConfigdServer {
                     new java.util.LinkedHashMap<>();
             for (RaftGroupRuntime rt : runtimes) {
                 edgeShardReplaySources.put(rt.groupId(),
-                        new io.configd.distribution.SnapshotReplaySource(rt.configStore()::snapshot));
+                        new io.configd.distribution.StateMachineReplaySource(rt.stateMachine()::signedSnapshot));
             }
             int[] edgeAllGids = shardMap.shardIds().toArray();
             io.configd.distribution.fanout.ShardResolver edgeShardResolver =

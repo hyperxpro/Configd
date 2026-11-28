@@ -79,6 +79,6 @@ final class FilteringReplaySource implements ReplaySource {
             }
         });
         ConfigSnapshot filtered = new ConfigSnapshot(acc.map, snap.version(), snap.timestamp());
-        return new Replay(filtered, replay.seq());
+        return new Replay(filtered, replay.seq(), replay.signingEpoch());
     }
 }

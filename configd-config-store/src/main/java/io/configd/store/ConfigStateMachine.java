@@ -63,6 +63,20 @@ public final class ConfigStateMachine implements StateMachine {
 
     private record HashCache(ConfigSnapshot snap, long epoch, String hex) {}
 
+    /**
+     * The store snapshot together with the signing epoch of the delta that produced it, published as ONE immutable
+     * pair after every mutating apply and every snapshot install. Reading the two separately would race the
+     * sign-then-mutate order of {@link #apply} (the epoch is advanced before the store), so a reader could pair a
+     * version with the next delta's epoch. A full_chain_verify base attestation needs the exact epoch (RFC 02 W8-4b).
+     */
+    public record SignedSnapshot(ConfigSnapshot snapshot, long signingEpoch) {
+        public SignedSnapshot {
+            Objects.requireNonNull(snapshot, "snapshot");
+        }
+    }
+
+    private volatile SignedSnapshot signedSnapshot;
+
     private byte[] lastNonce;
 
     private long lastEpoch;
@@ -97,6 +111,12 @@ public final class ConfigStateMachine implements StateMachine {
         this.signer = signer;
         this.metrics = metrics != null ? metrics : StateMachineMetrics.NOOP;
         this.sequenceCounter = store.currentVersion();
+        this.signedSnapshot = new SignedSnapshot(store.snapshot(), signingEpoch);
+    }
+
+    /** The latest {@link SignedSnapshot}: a consistent (store snapshot, signing epoch at its version) pair. */
+    public SignedSnapshot signedSnapshot() {
+        return signedSnapshot;
     }
 
     public ConfigStateMachine(VersionedConfigStore store, Clock clock, InvariantChecker invariantChecker) {
@@ -229,6 +249,7 @@ public final class ConfigStateMachine implements StateMachine {
                 }
                 sequenceCounter = seq;
                 store.put(put.key(), put.value(), seq);
+                signedSnapshot = new SignedSnapshot(store.snapshot(), signingEpoch);
                 notifyListeners(List.of(new ConfigMutation.Put(put.key(), put.value())), seq);
             }
             case CommandCodec.DecodedCommand.Delete del -> {
@@ -238,6 +259,7 @@ public final class ConfigStateMachine implements StateMachine {
                 // sequence_monotonic/sequence_gap_free are not checked here - vacuous (see Put case).
                 sequenceCounter = seq;
                 store.delete(del.key(), seq);
+                signedSnapshot = new SignedSnapshot(store.snapshot(), signingEpoch);
                 notifyListeners(List.of(new ConfigMutation.Delete(del.key())), seq);
             }
             case CommandCodec.DecodedCommand.Batch batch -> {
@@ -247,6 +269,7 @@ public final class ConfigStateMachine implements StateMachine {
                 // sequence_monotonic/sequence_gap_free are not checked here - vacuous (see Put case).
                 sequenceCounter = seq;
                 store.applyBatch(batch.mutations(), seq);
+                signedSnapshot = new SignedSnapshot(store.snapshot(), signingEpoch);
                 notifyListeners(batch.mutations(), seq);
             }
         }
@@ -445,6 +468,7 @@ public final class ConfigStateMachine implements StateMachine {
         this.sequenceCounter = restoredSequence;
 
         decodeTrailer(buf);
+        signedSnapshot = new SignedSnapshot(store.snapshot(), signingEpoch);
     }
 
     /**

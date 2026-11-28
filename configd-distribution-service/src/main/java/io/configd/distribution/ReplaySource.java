@@ -36,7 +36,14 @@ public interface ReplaySource {
 
     Replay replayFromSnapshot();
 
-    record Replay(ConfigSnapshot snapshot, long seq) {
+    /**
+     * @param signingEpoch the signing epoch of the delta that produced {@code seq}, or {@link #EPOCH_UNKNOWN} when the
+     *                     source cannot say (a full_chain_verify base attestation then falls back to the buffer)
+     */
+    record Replay(ConfigSnapshot snapshot, long seq, long signingEpoch) {
+
+        public static final long EPOCH_UNKNOWN = -1L;
+
         public Replay {
             if (snapshot == null) {
                 throw new IllegalArgumentException("snapshot must not be null");
@@ -44,6 +51,13 @@ public interface ReplaySource {
             if (seq < 0) {
                 throw new IllegalArgumentException("seq must be non-negative: " + seq);
             }
+            if (signingEpoch < EPOCH_UNKNOWN) {
+                throw new IllegalArgumentException("signingEpoch must be >= 0 or EPOCH_UNKNOWN: " + signingEpoch);
+            }
+        }
+
+        public Replay(ConfigSnapshot snapshot, long seq) {
+            this(snapshot, seq, EPOCH_UNKNOWN);
         }
     }
 }
