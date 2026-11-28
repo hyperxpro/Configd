@@ -134,6 +134,24 @@ format, which satisfies the contract (door open):
 > version: written zero, rejected-if-nonzero by the current version. A future version assigns meaning to a
 > reserved slot **only together with a version bump**.
 >
+> ### C3a - A flag bit MAY be assigned without a version bump, only under three conditions.
+> A request flag bit (for example a `WATCH_CREATE` `flags` bit) MAY be given meaning on an existing edge wire
+> version, without bumping the version byte, **only if all three hold**:
+> 1. **every shipped server rejects the bit set** - it is outside the server's known-flags mask and is refused
+>    with a structured error (`BAD_SUBSCRIBE`, RFC 02 W5-4a), so a peer that predates the bit fails loudly and never
+>    serves the request without the behaviour the bit asks for;
+> 2. **every field whose meaning the bit scopes appears only on connections that set it** - the reinterpreted bytes
+>    (a nonce that carries a shard hint, a `WATCH_SNAPSHOT_CHUNK` index reserved for a signed statement, a
+>    snapshot-trailer TLV) are emitted only toward a client that asked for them, so no client that predates the bit
+>    ever receives a byte whose meaning changed;
+> 3. **the driver independently enforces the new mode** - the client checks the new guarantee itself (it verifies
+>    the signatures, requires the reserved shapes, and fails closed without them) rather than trusting that the
+>    server honoured the bit.
+>
+> A change that fails any condition (a new frame type, a new field in an existing frame, a meaning change visible to
+> a peer that did not opt in) is a version bump under C0/C5. The `full_chain_verify` sub-modes `signed_base` (bit3),
+> `shard_bound` (bit4) and `signed_progress` (bit5) are the worked example (RFC 02 W5-4a, RFC 06 F11-1).
+>
 > ### C4 - Magics are never reused.
 > A retired artifact magic (`RaftArtifactMagic`) is permanently reserved; a future artifact gets a new magic
 > (e.g. `raft-kms-root` took the new `RKMS`, sibling to the family). This prevents a resurrected value

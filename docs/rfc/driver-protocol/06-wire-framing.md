@@ -373,7 +373,8 @@ the **2 MiB frame cap** (F3-2); a driver MAY additionally apply its own tighter 
 > `BE32(0x47494431) || BE32(gid)` and its `signature` with an Ed25519 signature over the domain-separated,
 > gid-bound message of W8-4a. The F6-3 **layout is unchanged** (`sigLen = 64`, `nonceLen = 8`, every other field
 > carried as is), and nothing changes for any connection that did not set bit4 — no existing byte, golden, or
-> the meaning of the epoch > 0 payload above.
+> the meaning of the epoch > 0 payload above. The serving node verifies the leader signature above (and
+> `epoch > 0`) before it re-signs. The bit is assigned under upgrade contract C3a (F11-1).
 
 **F6-4 `SNAPSHOT_BEGIN` (`0x04`)** — *server→client*; golden `snapshot_begin.bin`:
 
@@ -623,12 +624,15 @@ length is a **signed `i32`** bounded to `[0, 1 MiB]`.
 > **TLV `0x0002` — the base attestation (§02 W8-4b).** Value (100 bytes, big-endian):
 > `[4 u32 gid][8 u64 topologyEpoch][8 u64 snapshotSeq][8 u64 signingEpoch][8 u64 commitTimestampMillis]`
 > `[64 Ed25519 signature]`, the signature covering
-> `"configd/base-attest/v1" || BE32(gid) || BE64(topologyEpoch) || BE64(snapshotSeq) || BE64(signingEpoch) ||
+> `"configd/base-attest/v1\0" || BE32(gid) || BE64(topologyEpoch) || BE64(snapshotSeq) || BE64(signingEpoch) ||
 > BE64(commitTimestampMillis) || SHA-256(body[0, trailerStart))`, where `trailerStart` is the first byte after the
 > entries. The edge serializer emits the trailer **only** for a `full_chain_verify` watch that set `signed_base`
 > (WATCH_CREATE bit3), as `[magic][payloadLen = 106][tag 0x0002][valueLen = 100][value]`; every other edge snapshot
 > stays trailer-less, byte-identical to before. The durable state-machine snapshot never carries tag `0x0002`. A
-> reader that predates the tag skips it (the rule above), so registering it changes no existing reader.
+> reader that predates the tag skips it (the rule above), so registering it changes no existing reader. For a
+> `full_chain_verify` base the trailer rules are stricter (§02 W8-4b): the TLV form is mandatory (no trailer and the
+> legacy 8-byte form are terminal), `payloadLen` must equal the remaining bytes, tag `0x0002` must appear exactly
+> once with `valueLen == 100`, and no unsigned TLV may affect state.
 >
 > **Three-way trailer detection (ADR-0028 backward-compat):** `magic ⇒ TLV` / `exactly 8 bytes, no magic ⇒
 > raw epoch long` / `else ⇒ none`. The edge typically serves **freshly-produced** snapshots (TLV or none); a
@@ -832,6 +836,13 @@ a new version without touching any `0x01`/`0x02`/`0x03` byte, so a driver writte
 is byte-identical, and a
 driver that does not speak `0x04` simply never emits it. A driver **MUST** treat any unknown
 version/type/illegal-type-for-version/trailing-byte as a hard error, never as a forward-compatible extension.
+
+The one alternative to a version bump is a **request flag bit** assigned under upgrade contract **C3a**
+(`docs/architecture/upgrade-capability.md`): every shipped server rejects it, the bytes whose meaning it scopes
+reach only connections that set it, and the driver enforces the new mode itself. The `full_chain_verify`
+sub-modes are its only users: bit3 (snapshot-trailer TLV `0x0002`, F7-2), bit4 (the `NOTIFY` nonce/signature of a
+shard-bound delta, F6-3), and bit5 (a `WATCH_SNAPSHOT_CHUNK` with the reserved index `0x7FFFFFFF` carrying a signed
+progress statement, §02 W8-4c). None adds a frame type or a field; every frame stays fixed-positional.
 
 **F11-2 (the exception is the nested snapshot trailer).** The **only** TLV-extensible region is the ADR-0028
 snapshot body's trailer (F7-2): a reader **MUST** skip unknown TLV tags there. A driver **MUST** keep these
