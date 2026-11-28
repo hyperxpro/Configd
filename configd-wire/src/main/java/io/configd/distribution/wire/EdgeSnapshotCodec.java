@@ -20,12 +20,30 @@ import java.util.List;
  * Key/value each capped at MAX_ENTRY_FIELD_BYTES (1 MiB, matching CommandCodec.MAX_VALUE_SIZE
  * and state machine snapshot caps). Body carries no format version; versioned by enclosing
  * edge frame version. Leading u64 is DATA sequence (which snapshot), not format version.
- * Trailer-less by design (edge decodes via deserialize(), unlike durable state-machine
- * snapshot which appends magic-TLV trailer).
+ * Trailer-less by default. The one exception is a {@code signed_base} watch (W8-4b): the serving node appends
+ * the F7-2 magic-TLV trailer carrying a {@link ChainAttestation.BaseAttestation} via
+ * {@link #appendBaseAttestation}, and the driver parses it with {@link #deserializeWithTrailer}. The legacy
+ * {@link #deserialize} still ignores anything after the entries, so a body without bit3 decodes exactly as before.
  */
 public final class EdgeSnapshotCodec {
 
     public static final int MAX_ENTRY_FIELD_BYTES = 1_048_576;
+
+    /** The F7-2 / ADR-0028 snapshot-trailer magic (the same value the durable state-machine snapshot uses). */
+    public static final int SNAPSHOT_TRAILER_MAGIC = 0xC0FD7A11;
+
+    /** F7-2 TLV tag 0x0001: the signing epoch (8-byte BE long). */
+    public static final int SIGNING_EPOCH_TLV_TAG = 0x0001;
+
+    /**
+     * A body decoded together with its trailer.
+     *
+     * @param trailerStart    offset of the first byte after the entries (the attested prefix is {@code [0, it)})
+     * @param baseAttestation the TLV {@link ChainAttestation#BASE_ATTEST_TLV_TAG} attestation, or {@code null}
+     */
+    public record Parsed(ConfigSnapshot snapshot, int trailerStart,
+                         ChainAttestation.BaseAttestation baseAttestation) {
+    }
 
     private EdgeSnapshotCodec() {
     }
@@ -158,10 +176,96 @@ public final class EdgeSnapshotCodec {
         if (body == null) {
             throw new IllegalArgumentException("body must not be null");
         }
+        return decodeEntries(ByteBuffer.wrap(body));
+    }
+
+    /**
+     * Appends the F7-2 trailer {@code [magic u32][payloadLen u32][tag u16 = 0x0002][valueLen u32 = 100][value]} to
+     * a trailer-less {@link #serialize} body. The attestation's signature must already cover
+     * {@code SHA-256(body)}.
+     */
+    public static byte[] appendBaseAttestation(byte[] body, ChainAttestation.BaseAttestation attestation) {
+        if (body == null || attestation == null) {
+            throw new IllegalArgumentException("body and attestation must not be null");
+        }
+        byte[] value = attestation.encodeValue();
+        int tlvLen = 2 + 4 + value.length;
+        long total = (long) body.length + 4 + 4 + tlvLen;
+        if (total > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("snapshot too large to attest: " + total + " bytes");
+        }
+        return ByteBuffer.allocate((int) total)
+                .put(body)
+                .putInt(SNAPSHOT_TRAILER_MAGIC)
+                .putInt(tlvLen)
+                .putShort((short) ChainAttestation.BASE_ATTEST_TLV_TAG)
+                .putInt(value.length)
+                .put(value)
+                .array();
+    }
+
+    /**
+     * Decodes a body and its F7-2 trailer, using the three-way detection {@code magic => TLV} /
+     * {@code exactly 8 bytes => legacy raw signing epoch} / {@code nothing => no trailer}. Unknown TLV tags are
+     * skipped (F11-2). Any other trailing shape, a TLV that overruns its payload, a payload that does not end the
+     * body, or a duplicated or malformed tag 0x0002 throws {@link IllegalArgumentException}.
+     */
+    public static Parsed deserializeWithTrailer(byte[] body) {
+        if (body == null) {
+            throw new IllegalArgumentException("body must not be null");
+        }
         ByteBuffer buf = ByteBuffer.wrap(body);
+        ConfigSnapshot snapshot = decodeEntries(buf);
+        int trailerStart = buf.position();
+        int remaining = buf.remaining();
+        if (remaining == 0) {
+            return new Parsed(snapshot, trailerStart, null);
+        }
+        if (remaining >= 8 && buf.getInt(trailerStart) == SNAPSHOT_TRAILER_MAGIC) {
+            buf.getInt(); // magic
+            long payloadLen = Integer.toUnsignedLong(buf.getInt());
+            if (payloadLen != buf.remaining()) {
+                throw new IllegalArgumentException("snapshot trailer payloadLen " + payloadLen
+                        + " does not match the " + buf.remaining() + " trailing bytes");
+            }
+            return new Parsed(snapshot, trailerStart, decodeTlvs(buf));
+        }
+        if (remaining == 8) {
+            return new Parsed(snapshot, trailerStart, null); // ADR-0028 iter-1 raw signing epoch
+        }
+        throw new IllegalArgumentException("unrecognized snapshot trailer: " + remaining + " trailing bytes");
+    }
+
+    private static ChainAttestation.BaseAttestation decodeTlvs(ByteBuffer buf) {
+        ChainAttestation.BaseAttestation attestation = null;
+        while (buf.hasRemaining()) {
+            if (buf.remaining() < 6) {
+                throw new IllegalArgumentException("truncated snapshot trailer TLV header");
+            }
+            int tag = Short.toUnsignedInt(buf.getShort());
+            long len = Integer.toUnsignedLong(buf.getInt());
+            if (len > buf.remaining()) {
+                throw new IllegalArgumentException("snapshot trailer TLV 0x" + Integer.toHexString(tag)
+                        + " length " + len + " overruns the " + buf.remaining() + " remaining bytes");
+            }
+            if (tag == ChainAttestation.BASE_ATTEST_TLV_TAG) {
+                if (attestation != null) {
+                    throw new IllegalArgumentException("duplicate base attestation TLV");
+                }
+                byte[] value = new byte[(int) len];
+                buf.get(value);
+                attestation = ChainAttestation.BaseAttestation.decodeValue(value);
+            } else {
+                buf.position(buf.position() + (int) len); // 0x0001 signing_epoch and unknown tags: skip
+            }
+        }
+        return attestation;
+    }
+
+    private static ConfigSnapshot decodeEntries(ByteBuffer buf) {
         if (buf.remaining() < 12) {
             throw new IllegalArgumentException(
-                    "snapshot body too short: " + body.length + " bytes (need >= 12)");
+                    "snapshot body too short: " + buf.remaining() + " bytes (need >= 12)");
         }
         long version = buf.getLong();
         int entryCount = buf.getInt();

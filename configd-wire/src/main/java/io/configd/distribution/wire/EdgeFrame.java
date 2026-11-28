@@ -50,6 +50,16 @@ public sealed interface EdgeFrame
     int WATCH_FLAG_PREV_VALUE = 0x02;
     /** {@link WatchCreate} flag bit2: with_initial_snapshot (request existing state; W5-4a). */
     int WATCH_FLAG_WITH_INITIAL_SNAPSHOT = 0x04;
+    /**
+     * {@link WatchCreate} flag bit3: signed_base (W8-4b). Requires bit0. Every catch-up snapshot body sent to
+     * the watch carries a base attestation in snapshot-trailer TLV {@link ChainAttestation#BASE_ATTEST_TLV_TAG}.
+     */
+    int WATCH_FLAG_SIGNED_BASE = 0x08;
+    /**
+     * {@link WatchCreate} flag bit4: shard_bound (W8-4a). Requires bit0. Every forwarded {@code NOTIFY} delta is
+     * re-signed by the serving node over a gid-bound payload ({@link ChainAttestation#shardBoundPayload}).
+     */
+    int WATCH_FLAG_SHARD_BOUND = 0x10;
 
     /** {@link WatchCreate} target_kind: a concrete key (one shard). */
     int WATCH_TARGET_KEY = 0;
@@ -511,6 +521,16 @@ public sealed interface EdgeFrame
         /** True iff flag bit2 (with_initial_snapshot) is set (W5-4a). */
         public boolean withInitialSnapshot() {
             return (flags & WATCH_FLAG_WITH_INITIAL_SNAPSHOT) != 0;
+        }
+
+        /** True iff flag bit3 (signed_base) is set (W8-4b). */
+        public boolean signedBase() {
+            return (flags & WATCH_FLAG_SIGNED_BASE) != 0;
+        }
+
+        /** True iff flag bit4 (shard_bound) is set (W8-4a). */
+        public boolean shardBound() {
+            return (flags & WATCH_FLAG_SHARD_BOUND) != 0;
         }
 
         @Override
