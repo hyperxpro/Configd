@@ -9,8 +9,10 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.random.RandomGenerator;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -201,5 +203,19 @@ class CommitOutcomeSeamTest {
         assertNotNull(outcome.get());
         assertEquals(CommitOutcome.Kind.COMMITTED, outcome.get().kind());
         assertTrue(outcome.get().seq() >= 0, "non-mutating COMMITTED seq must be a valid current seq");
+    }
+
+    @Test
+    void outcomeFactoriesCarryTheirKindAndSentinelPositions() {
+        assertEquals(new CommitOutcome(CommitOutcome.Kind.INDETERMINATE_LOCALLY, CommitOutcome.NO_SEQ),
+                CommitOutcome.indeterminateLocally());
+        assertEquals(new CommitOutcome(CommitOutcome.Kind.LOST, CommitOutcome.NO_SEQ), CommitOutcome.lost());
+
+        ProposeOutcome rejected = ProposeOutcome.rejected(ProposalResult.NOT_LEADER);
+        assertFalse(rejected.accepted(), "a rejected outcome must not report accepted");
+        assertEquals(ProposeOutcome.NO_POSITION, rejected.index());
+        assertTrue(ProposeOutcome.accepted(3, 2).accepted());
+        assertThrows(IllegalArgumentException.class, () -> ProposeOutcome.rejected(ProposalResult.ACCEPTED),
+                "ACCEPTED is not a rejection reason");
     }
 }

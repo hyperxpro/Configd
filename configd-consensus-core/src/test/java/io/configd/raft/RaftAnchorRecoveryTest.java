@@ -14,6 +14,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -174,5 +175,35 @@ class RaftAnchorRecoveryTest {
         assertEquals(2, recovered.lastTerm());
         assertEquals("v2b", new String(recovered.entryAt(2).command(), StandardCharsets.UTF_8));
         recovered.closeAnchor();
+    }
+
+    /**
+     * The anchor accessors the node-anchor cross-check reads: a FRESH shard reports no prior anchor and
+     * a zero durable head, a reopened shard reports the anchor present with the synced head, and the
+     * anchorless in-memory mode reports neither (and tolerates closeAnchor).
+     */
+    @Test
+    void anchorAccessorsReflectFreshReopenedAndInMemoryShards() {
+        int gid = 5;
+        Storage storage = Storage.inMemory();
+        RaftLog fresh = new RaftLog(storage, keyed(), gid);
+        assertEquals(gid, fresh.gid());
+        assertFalse(fresh.anchorExistedAtOpen(), "a FRESH shard had no anchor at open");
+        assertEquals(0L, fresh.lastDurableIndex());
+        fresh.append(entry(1, 1, "a"));
+        fresh.append(entry(2, 1, "b"));
+        assertEquals(2L, fresh.lastDurableIndex(), "each synced append raises the anchor's durable head");
+        fresh.closeAnchor();
+
+        RaftLog reopened = new RaftLog(storage, keyed(), gid);
+        assertTrue(reopened.anchorExistedAtOpen());
+        assertEquals(2L, reopened.lastDurableIndex());
+        reopened.closeAnchor();
+
+        RaftLog inMemory = new RaftLog();
+        assertFalse(inMemory.anchorExistedAtOpen());
+        assertEquals(0L, inMemory.lastDurableIndex());
+        assertEquals(0L, inMemory.anchorSeq());
+        inMemory.closeAnchor();
     }
 }

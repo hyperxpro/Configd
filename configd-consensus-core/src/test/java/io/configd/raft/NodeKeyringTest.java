@@ -6,10 +6,13 @@ import io.configd.common.IntegrityException;
 import io.configd.common.SegmentKeyManager;
 import io.configd.common.kms.RootKey;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import javax.crypto.SecretKey;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.List;
@@ -290,6 +293,49 @@ class NodeKeyringTest {
                 NodeKeyring.loadOrCreateOverIO(
                         new CrashModelAnchorIO(disk), mac(sk), kek(sk), nodeId("nodeA"), new SecureRandom()));
         assertTrue(ex.getMessage().contains("no slot verifies"), ex.getMessage());
+    }
+
+    @Test
+    void productionPathMintsInTheDataDirAndReloadsTheSameRoot(@TempDir Path dataDir) {
+        byte[] sk = signingKey((byte) 0x5C);
+        byte[] plain = "persisted-through-the-real-file".getBytes(StandardCharsets.UTF_8);
+        byte[] onDisk;
+        try (NodeKeyring k = NodeKeyring.loadOrCreate(dataDir, mac(sk), kek(sk), nodeId("nodeA"))) {
+            assertEquals(1, k.activeTerm());
+            onDisk = envOf(k).wrap(WAL_MAGIC, SCOPE, plain);
+        }
+        assertTrue(Files.exists(dataDir.resolve(KeyringFile.KEYRING_FILE_NAME)));
+        try (NodeKeyring k2 = NodeKeyring.loadOrCreate(dataDir, mac(sk), kek(sk), nodeId("nodeA"))) {
+            assertEquals(1, k2.termCount(), "a reload must not re-mint");
+            assertArrayEquals(plain, envOf(k2).unwrap(WAL_MAGIC, SCOPE, onDisk));
+        }
+    }
+
+    /** Roots are drawn from the RNG: an all-zero or repeated root would make every node's DEKs guessable. */
+    @Test
+    void mintedAndRotatedRootsAreFreshRandomSecrets() {
+        byte[] sk = signingKey((byte) 0x5D);
+        byte[] mintA;
+        byte[] rotatedA;
+        try (NodeKeyring a = NodeKeyring.loadOrCreateOverIO(new CrashModelAnchorIO(new CrashModelAnchorIO.Disk()),
+                mac(sk), kek(sk), nodeId("nodeA"), new SecureRandom())) {
+            mintA = material(a.unsealRootKeys(REF).get(0));
+            rotatedA = material(a.rotateTerm(REF));
+        }
+        byte[] mintB;
+        try (NodeKeyring b = NodeKeyring.loadOrCreateOverIO(new CrashModelAnchorIO(new CrashModelAnchorIO.Disk()),
+                mac(sk), kek(sk), nodeId("nodeA"), new SecureRandom())) {
+            mintB = material(b.unsealRootKeys(REF).get(0));
+        }
+        byte[] zero = new byte[KeyringCodec.KEYRING_ROOT_LEN];
+        assertFalse(Arrays.equals(zero, mintA), "minted root must not be all-zero");
+        assertFalse(Arrays.equals(zero, rotatedA), "rotated root must not be all-zero");
+        assertFalse(Arrays.equals(mintA, rotatedA), "a rotation must not reuse the previous root");
+        assertFalse(Arrays.equals(mintA, mintB), "two independent mints must not share a root");
+    }
+
+    private static byte[] material(RootKey key) {
+        return key.withMaterial(byte[]::clone);
     }
 
     /** keyTerm is the 4 bytes after the 8-byte header + 4-byte scopeId (v3 GCM offset 12). */

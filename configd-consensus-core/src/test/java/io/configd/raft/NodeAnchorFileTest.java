@@ -210,6 +210,168 @@ class NodeAnchorFileTest {
         reopened.close();
     }
 
+    @Test
+    void bootstrapOverAnExistingNodeAnchorIsRefused() {
+        CrashModelAnchorIO.Disk disk = new CrashModelAnchorIO.Disk();
+        NodeAnchorFile.openOverIO(new CrashModelAnchorIO(disk), keyed()).bootstrap(mint(1L, 1, hash(1)));
+
+        NodeAnchorFile reopened = NodeAnchorFile.openOverIO(new CrashModelAnchorIO(disk), keyed());
+        assertThrows(IllegalStateException.class, () -> reopened.bootstrap(mint(2L, 2, hash(2))));
+        assertEquals(1L, reopened.current().topologyEpoch(), "the refused bootstrap left the record intact");
+    }
+
+    @Test
+    void writeBeforeBootstrapIsRefused() {
+        NodeAnchorFile na = NodeAnchorFile.openOverIO(new CrashModelAnchorIO(new CrashModelAnchorIO.Disk()), keyed());
+        assertThrows(IllegalStateException.class, () -> na.write(mint(1L, 1, hash(1))));
+    }
+
+    /** The data-sync is the durability point: a reboot over the crash model sees exactly the synced writes. */
+    @Test
+    void aWriteIsDurableAcrossACrashModelReboot() {
+        CrashModelAnchorIO.Disk disk = new CrashModelAnchorIO.Disk();
+        NodeAnchorFile na = NodeAnchorFile.openOverIO(new CrashModelAnchorIO(disk), keyed());
+        na.bootstrap(mint(1L, 1, hash(0)));
+        na.write(na.current().withAuditAndDigest(5L, hash(5), hash(5)));
+
+        NodeAnchorFile rebooted = NodeAnchorFile.openOverIO(new CrashModelAnchorIO(disk), keyed());
+        assertEquals(2L, rebooted.current().nodeAnchorSeq());
+        assertEquals(5L, rebooted.current().auditRecordCount());
+    }
+
+    @Test
+    void armedSyncFailureFiresOnceThenTheRetryIsDurable() {
+        CrashModelAnchorIO.Disk disk = new CrashModelAnchorIO.Disk();
+        NodeAnchorFile na = NodeAnchorFile.openOverIO(new CrashModelAnchorIO(disk), keyed());
+        na.bootstrap(mint(1L, 1, hash(0)));
+        NodeAnchorRecord next = na.current().withAuditAndDigest(1L, hash(7), hash(7));
+
+        na.armSyncFailure(1);
+        assertThrows(UncheckedIOException.class, () -> na.write(next));
+        assertEquals(1L, na.syncFaultsFired());
+
+        na.write(next);
+        assertEquals(1L, na.syncFaultsFired(), "only the armed sync faults");
+        assertEquals(2L, na.current().nodeAnchorSeq());
+        assertEquals(2L, NodeAnchorFile.openOverIO(new CrashModelAnchorIO(disk), keyed()).current().nodeAnchorSeq());
+    }
+
+    /** Successive writes alternate slots, so the durable image always holds the two newest records. */
+    @Test
+    void writesPingPongBetweenTheTwoSlots() {
+        CrashModelAnchorIO.Disk disk = new CrashModelAnchorIO.Disk();
+        NodeAnchorFile na = NodeAnchorFile.openOverIO(new CrashModelAnchorIO(disk), keyed());
+        na.bootstrap(mint(1L, 1, hash(0)));
+        na.write(na.current().withAuditAndDigest(1L, hash(1), hash(1)));
+        assertEquals(1L, slotRecord(disk.image, AnchorFile.SLOT0_OFFSET).nodeAnchorSeq());
+        assertEquals(2L, slotRecord(disk.image, AnchorFile.SLOT1_OFFSET).nodeAnchorSeq());
+
+        na.write(na.current().withAuditAndDigest(2L, hash(2), hash(2)));
+        assertEquals(3L, slotRecord(disk.image, AnchorFile.SLOT0_OFFSET).nodeAnchorSeq());
+        assertEquals(2L, slotRecord(disk.image, AnchorFile.SLOT1_OFFSET).nodeAnchorSeq());
+
+        na.write(na.current().withAuditAndDigest(3L, hash(3), hash(3)));
+        assertEquals(3L, slotRecord(disk.image, AnchorFile.SLOT0_OFFSET).nodeAnchorSeq());
+        assertEquals(4L, slotRecord(disk.image, AnchorFile.SLOT1_OFFSET).nodeAnchorSeq());
+    }
+
+    @Test
+    void freshlyBootstrappedFileReopensFromSlot0() {
+        CrashModelAnchorIO.Disk disk = new CrashModelAnchorIO.Disk();
+        NodeAnchorFile.openOverIO(new CrashModelAnchorIO(disk), keyed()).bootstrap(mint(6L, 2, hash(6)));
+        NodeAnchorFile reopened = NodeAnchorFile.openOverIO(new CrashModelAnchorIO(disk), keyed());
+        assertTrue(reopened.hasValidRecord(), "a zero slot 1 must not shadow a valid slot 0");
+        assertEquals(6L, reopened.current().topologyEpoch());
+    }
+
+    @Test
+    void higherSeqInEitherSlotWins() {
+        assertEquals(20L, openImage(image(record(2, 10), record(3, 20))).current().topologyEpoch());
+        assertEquals(10L, openImage(image(record(4, 10), record(3, 20))).current().topologyEpoch());
+        assertEquals(20L, openImage(image(null, record(3, 20))).current().topologyEpoch());
+    }
+
+    @Test
+    void equalSeqTieResolvesToSlot0() {
+        assertEquals(10L, openImage(image(record(5, 10), record(5, 20))).current().topologyEpoch());
+        assertEquals(20L, openImage(image(record(5, 20), record(5, 10))).current().topologyEpoch());
+    }
+
+    @Test
+    void headerOnlyImageIsPresentWithNoValidRecord() {
+        NodeAnchorFile na = openImage(DualSlotImages.header(RaftArtifactMagic.NODE_ANCHOR_MAGIC));
+        assertTrue(na.existedAtOpen());
+        assertFalse(na.hasValidRecord());
+    }
+
+    @Test
+    void imageOneByteShorterThanTheHeaderIsRefused() {
+        byte[] sevenBytes = java.util.Arrays.copyOf(DualSlotImages.header(RaftArtifactMagic.NODE_ANCHOR_MAGIC), 7);
+        IntegrityException ex = assertThrows(IntegrityException.class, () -> openImage(sevenBytes));
+        assertTrue(ex.getMessage().contains("shorter than the container"), ex.getMessage());
+    }
+
+    @Test
+    void imageTruncatedInsideSlot1FallsBackToSlot0() {
+        byte[] full = image(record(1, 10), record(2, 20));
+        NodeAnchorFile na = openImage(java.util.Arrays.copyOf(full, AnchorFile.FILE_SIZE - 1));
+        assertEquals(10L, na.current().topologyEpoch(), "a slot cut short by one byte is invalid, not parsed");
+    }
+
+    @Test
+    void hostileRecordLengthInSlot1FallsBackToSlot0() {
+        for (int len : new int[] {-1, Integer.MIN_VALUE, AnchorFile.MAX_RECORD_LEN + 1, Integer.MAX_VALUE}) {
+            byte[] image = image(record(1, 10), record(2, 20));
+            DualSlotImages.putRecordLen(image, AnchorFile.SLOT1_OFFSET, len);
+            NodeAnchorFile na = openImage(image);
+            assertTrue(na.hasValidRecord(), "recordLen " + len);
+            assertEquals(10L, na.current().topologyEpoch(), "recordLen " + len + " must invalidate slot 1");
+        }
+    }
+
+    @Test
+    void authenticEnvelopeWithWrongPayloadLengthIsAnInvalidSlot() {
+        for (int len : new int[] {NodeAnchorRecord.PAYLOAD_LEN - 1, NodeAnchorRecord.PAYLOAD_LEN + 1}) {
+            byte[] wrongShape = keyed().wrap(RaftArtifactMagic.NODE_ANCHOR_MAGIC, IntegrityEnvelope.NODE_SCOPE,
+                    new byte[len]);
+            byte[] image = DualSlotImages.image(RaftArtifactMagic.NODE_ANCHOR_MAGIC, AnchorFile.SLOT_STRIDE,
+                    envelope(record(1, 10)), wrongShape);
+            assertEquals(10L, openImage(image).current().topologyEpoch(), "a " + len + "-byte payload must not decode");
+        }
+    }
+
+    @Test
+    void nonZeroMustBeZeroHeaderBytesAreRefused() {
+        for (int offset : new int[] {5, 6, 7}) {
+            byte[] image = image(record(1, 1), null);
+            image[offset] = 1;
+            IntegrityException ex = assertThrows(IntegrityException.class, () -> openImage(image));
+            assertTrue(ex.getMessage().contains("MBZ"), ex.getMessage());
+        }
+    }
+
+    private static NodeAnchorRecord record(long seq, long epoch) {
+        return new NodeAnchorRecord(seq, epoch, 1, 0L, NodeAnchorRecord.ZERO_HASH, hash(0));
+    }
+
+    private static byte[] envelope(NodeAnchorRecord r) {
+        return keyed().wrap(RaftArtifactMagic.NODE_ANCHOR_MAGIC, IntegrityEnvelope.NODE_SCOPE, r.encodePayload());
+    }
+
+    private static byte[] image(NodeAnchorRecord slot0, NodeAnchorRecord slot1) {
+        return DualSlotImages.image(RaftArtifactMagic.NODE_ANCHOR_MAGIC, AnchorFile.SLOT_STRIDE,
+                slot0 == null ? null : envelope(slot0), slot1 == null ? null : envelope(slot1));
+    }
+
+    private static NodeAnchorFile openImage(byte[] image) {
+        return NodeAnchorFile.openOverIO(new CrashModelAnchorIO(DualSlotImages.diskOf(image)), keyed());
+    }
+
+    private static NodeAnchorRecord slotRecord(byte[] image, int slotOffset) {
+        return NodeAnchorRecord.decode(keyed().unwrap(RaftArtifactMagic.NODE_ANCHOR_MAGIC,
+                IntegrityEnvelope.NODE_SCOPE, DualSlotImages.slotEnvelope(image, slotOffset)));
+    }
+
     private static void corruptByte(Path dir, int offset) throws Exception {
         Path file = dir.resolve(NodeAnchorFile.NODE_ANCHOR_FILE_NAME);
         byte[] bytes = Files.readAllBytes(file);

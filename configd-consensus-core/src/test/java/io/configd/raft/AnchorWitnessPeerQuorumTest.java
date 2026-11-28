@@ -482,6 +482,40 @@ class AnchorWitnessPeerQuorumTest {
                 "fast-vote default: a survivor grants immediately with a peer down (single-fault failover works)");
     }
 
+    /**
+     * The {@link PeerQuorumAnchorWitness} SPI facade routes a per-shard scope to that shard's node, and
+     * treats the node-level scope (and an unresolvable scope) as unwitnessed rather than failing.
+     */
+    @Test
+    void spiFacade_routesShardScopesToTheirNode_nodeScopeIsUnwitnessed(@TempDir Path base) {
+        Cluster c = new Cluster(base, false);
+        Node v = c.add(V, Set.of(X, P));
+        c.add(X, Set.of(V, P));
+        c.add(P, Set.of(V, X));
+        c.settle(6);
+
+        int shard = 0;
+        int unknownShard = 7;
+        AnchorWitness witness = new PeerQuorumAnchorWitness(scope -> scope == unknownShard ? null : v.raft);
+
+        long floor = v.raft.witnessedFloor();
+        assertTrue(floor > 0, "a settled healthy cluster has witnessed V: floor=" + floor);
+        assertEquals(floor, witness.lastSeen(shard));
+        assertEquals(0L, witness.lastSeen(IntegrityEnvelope.NODE_SCOPE), "the node scope has no peer witness");
+        assertEquals(0L, witness.lastSeen(unknownShard), "an unresolvable scope reads as never witnessed");
+
+        v.sent.clear();
+        witness.record(IntegrityEnvelope.NODE_SCOPE, v.anchorSeq());
+        witness.record(unknownShard, v.anchorSeq());
+        assertTrue(v.sent.isEmpty(), "recording an unwitnessed scope must announce nothing");
+
+        witness.record(shard, v.anchorSeq());
+        long announces = v.sent.stream()
+                .filter(s -> s.message() instanceof WitnessMessage w && !w.query() && w.selfAnchorSeq() == v.anchorSeq())
+                .count();
+        assertEquals(2, announces, "record() announces V's current anchorSeq to both peers");
+    }
+
     @Test
     void defaultHandler_throwsAnchorRollbackException(@TempDir Path base) {
         Cluster c = new Cluster(base, false);

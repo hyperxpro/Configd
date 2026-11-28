@@ -88,6 +88,36 @@ class TopologyDescriptorTest {
     }
 
     @Test
+    void payloadOfAnyLengthButTheFrozenOneIsRejected() {
+        IntegrityEnvelope env = keyed();
+        byte[] valid = craftPayload(TopologyDescriptor.FORMAT_VERSION, 1, 1L, 0);
+        for (int len : new int[] {TopologyDescriptor.PAYLOAD_SIZE - 1, TopologyDescriptor.PAYLOAD_SIZE + 1}) {
+            byte[] enveloped = env.wrap(TopologyDescriptor.TOPO_MAGIC, IntegrityEnvelope.NODE_SCOPE,
+                    java.util.Arrays.copyOf(valid, len));
+            IllegalStateException e = assertThrows(IllegalStateException.class,
+                    () -> TopologyDescriptor.fromEnvelope(env, enveloped));
+            assertTrue(e.getMessage().contains("payload must be"), () -> e.getMessage());
+        }
+    }
+
+    @Test
+    void nonPositiveShardCountIsRejectedAsCorruptPayload() {
+        IntegrityEnvelope env = keyed();
+        for (int shardCount : new int[] {0, -1}) {
+            byte[] enveloped = env.wrap(TopologyDescriptor.TOPO_MAGIC, IntegrityEnvelope.NODE_SCOPE,
+                    craftPayload(TopologyDescriptor.FORMAT_VERSION, shardCount, 1L, 0));
+            IllegalStateException e = assertThrows(IllegalStateException.class,
+                    () -> TopologyDescriptor.fromEnvelope(env, enveloped));
+            assertTrue(e.getMessage().contains("shardCount"), () -> e.getMessage());
+        }
+    }
+
+    @Test
+    void toStringNamesShardCountAndEpoch() {
+        assertEquals("TopologyDescriptor[N=3, epoch=9]", new TopologyDescriptor(3, 9L).toString());
+    }
+
+    @Test
     void tamperDetectedUnderKey() {
         IntegrityEnvelope env = keyed();
         byte[] enveloped = new TopologyDescriptor(2, 1L).toEnvelope(env);
