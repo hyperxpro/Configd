@@ -356,6 +356,36 @@ jobs:
             echo "No fixture changes in $DIFF_RANGE — wire-compat clean."
           fi
 
+      - name: Refuse changes to the frozen at-rest fixtures
+        # wal-fixtures/v<N>/ and snapshot-fixtures/v<N>/ are what a released version writes; every later
+        # release must replay them unchanged. Adding a new version directory is fine; modifying, renaming
+        # or deleting an existing file never is.
+        run: |
+          set -euo pipefail
+          if [[ -n "${{ github.base_ref }}" ]]; then
+            DIFF_RANGE="origin/${{ github.base_ref }}...HEAD"
+          elif [[ -n "${{ github.event.before }}" \
+              && "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]] \
+              && git cat-file -e "${{ github.event.before }}" 2>/dev/null; then
+            DIFF_RANGE="${{ github.event.before }}...HEAD"
+          elif git rev-parse HEAD~1 &>/dev/null; then
+            DIFF_RANGE="HEAD~1...HEAD"
+          else
+            echo "Single-commit history — nothing to diff against."
+            exit 0
+          fi
+
+          TOUCHED="$(git diff --name-only --diff-filter=MDRT "$DIFF_RANGE" -- \
+            configd-consensus-core/src/test/resources/wal-fixtures \
+            configd-consensus-core/src/test/resources/snapshot-fixtures)"
+          if [[ -n "$TOUCHED" ]]; then
+            echo "::error::Frozen at-rest fixtures were modified, renamed or deleted in $DIFF_RANGE:" >&2
+            printf '%s\n' "$TOUCHED" >&2
+            echo "::error::They must never change. A format change adds a new version directory beside them." >&2
+            exit 1
+          fi
+          echo "Frozen at-rest fixtures untouched in $DIFF_RANGE."
+
   linearizability-under-fault:
     # Needs a privileged runner: the fault injector shells out to `sudo -n iptables`, and the
     # multi-node clusters want more than 2 vCPUs. Scheduled/manual only and excluded from

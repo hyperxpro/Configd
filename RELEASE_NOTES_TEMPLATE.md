@@ -41,11 +41,12 @@ release.
 Stateful upgrades — a new node should be able to read snapshots and WAL
 segments written by the previous release.
 
-- [ ] Snapshot binary format unchanged OR backward-compat test added under
-      `configd-consensus-core/src/test/java/io/configd/raft/SnapshotWireCompatStubTest.java`
-      and enabled
-- [ ] WAL segment format unchanged OR backward-compat test added under
-      `WalWireCompatStubTest.java` and enabled
+- [ ] `SnapshotWireCompatTest` and `WalWireCompatTest`
+      (`configd-consensus-core/src/test/java/io/configd/raft/`) pass: every frozen
+      `snapshot-fixtures/v<N>/` and `wal-fixtures/v<N>/` directory still restores, and no file in one
+      was modified (the `wire-compat` CI job enforces this)
+- [ ] If either format gained a new version: its fixtures were added as a new `v<N+1>/` directory
+      beside the existing ones, never by regenerating an old one
 - [ ] If either format changed: migration tool committed under
       `ops/scripts/migrate-<from>-to-<to>.sh` and referenced in
       `ops/runbooks/upgrade.md`

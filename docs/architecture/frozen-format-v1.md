@@ -1430,8 +1430,10 @@ inner envelope).
 **Ruling: unify to CRC32C in the clean break.** The FileStorage container CRC is a *corruption /
 torn-tail* detector only - authentication is the inner `IntegrityEnvelope` (CRC32C + MAC/GCM), so
 this is not a security change, only a consistency one. Cost: 2 sites (`frame()`, `readLog()`); it
-invalidates any existing on-disk WAL (fine - nothing shipped) and there is **no** WAL golden fixture
-to regenerate (`WalWireCompatStubTest` is a `@Disabled` stub with no vector). Document the invariant:
+invalidated any on-disk WAL that predated the freeze (fine - nothing had shipped), and at the time there
+was no WAL golden fixture to regenerate. The frozen v1 WAL and snapshot fixtures now live under
+`configd-consensus-core/src/test/resources/{wal,snapshot}-fixtures/v1/` and are replayed by
+`WalWireCompatTest` / `SnapshotWireCompatTest`. Document the invariant:
 **"one CRC family, CRC32C/Castagnoli, system-wide; a container CRC is corruption-only, authentication
 is always the inner envelope."** (Alternative considered - *bless-and-document* two families - is
 rejected: freeze-forever is the one moment to remove the discrepancy for free, and CRC32C has the
