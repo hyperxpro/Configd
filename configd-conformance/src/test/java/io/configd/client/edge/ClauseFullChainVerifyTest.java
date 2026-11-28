@@ -42,6 +42,8 @@ class ClauseFullChainVerifyTest {
 
     private static final String KEY = "/watched";
 
+    private static volatile EdgeFrame.WatchCreate lastCreate;
+
     @FunctionalInterface
     interface Script {
         void play(MockEdgeServer.Conn conn, long watchId, KeyPair key) throws Exception;
@@ -147,8 +149,12 @@ class ClauseFullChainVerifyTest {
     @Tag("clause:W5-4a")
     void aServerThatPredatesSignedBaseRejectsTheBitAndTheWatchFailsLoudly() throws Exception {
         Result r = run((c, wid, k) -> {
-            // The pre-W8-4b server's rule: (flags & ~0x07) != 0 => BAD_SUBSCRIBE (W5-4a fail-closed).
-            w(c, new EdgeFrame.WatchCanceled(wid, ErrorCode.BAD_SUBSCRIBE, null, "unknown WATCH_CREATE flag bit(s)"));
+            // The pre-W8-4b server's real validator and shipped mask (0x07) decide; a null would mean "served".
+            String reject = io.configd.distribution.fanout.PreW84bServer.reject(lastCreate);
+            if (reject == null) {
+                throw new AssertionError("an old server would have served " + lastCreate);
+            }
+            w(c, new EdgeFrame.WatchCanceled(wid, ErrorCode.BAD_SUBSCRIBE, null, reject));
         }, true, null);
         assertTrue((r.create.flags() & EdgeFrame.WATCH_FLAG_SIGNED_BASE) != 0);
         assertTrue((r.create.flags() & ~0x07) != 0, "a bit an old server does not know");
@@ -174,6 +180,7 @@ class ClauseFullChainVerifyTest {
         try (MockEdgeServer server = MockEdgeServer.startPlaintext(conn -> {
             EdgeFrame.WatchCreate c = (EdgeFrame.WatchCreate) conn.readFrame();
             create[0] = c;
+            lastCreate = c;
             script.play(conn, c.watchId(), key);
             conn.parkUntilClosed();
             closed.countDown();

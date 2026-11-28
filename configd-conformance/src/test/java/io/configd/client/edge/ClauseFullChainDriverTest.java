@@ -20,6 +20,7 @@ import io.configd.distribution.wire.ErrorCode;
 import io.configd.distribution.wire.WatchCursor;
 import io.configd.store.ConfigDelta;
 import io.configd.store.ConfigMutation;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -55,13 +56,14 @@ import static org.junit.jupiter.api.Assertions.fail;
  * emitted from the offending frame; every redelivery is dropped without being verified.
  */
 @Timeout(60)
-class FullChainVerifyWatchTest {
+class ClauseFullChainDriverTest {
 
     private static final String KEY = "/watched";
 
     // ---- W8-4a: hostile frames end the watch with zero events -------------------------------------------------
 
     @Test
+    @Tag("clause:W8-4a")
     void anUnsignedWatchEventIsTerminal() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         Outcome o = run(key, inMemory(), (conn, wid) -> {
@@ -73,6 +75,7 @@ class FullChainVerifyWatchTest {
     }
 
     @Test
+    @Tag("clause:W8-4a")
     void aLeaderSignedDeltaWithoutTheShardBindingIsTerminal() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         ConfigDelta leaderSigned = StreamFixtures.signedPut(key, 0, 1, 1, KEY, "v"); // genuinely signed, no gid
@@ -84,6 +87,7 @@ class FullChainVerifyWatchTest {
     }
 
     @Test
+    @Tag("clause:W8-4a")
     void aDeltaForAnotherShardRelabelledViaTheHintFailsVerification() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         CommitNotification shard1 = StreamFixtures.shardPut(key, 1, 0, 1, 1, KEY, "from-shard-1");
@@ -98,6 +102,7 @@ class FullChainVerifyWatchTest {
     }
 
     @Test
+    @Tag("clause:W8-4a")
     void aDeltaForAShardTheWatchDoesNotCoverIsTerminal() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         Outcome o = run(key, inMemory(), (conn, wid) -> {
@@ -108,6 +113,7 @@ class FullChainVerifyWatchTest {
     }
 
     @Test
+    @Tag("clause:W8-4a")
     void aDeltaSignedByAnotherKeyIsTerminal() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         KeyPair attacker = StreamFixtures.ed25519();
@@ -119,6 +125,7 @@ class FullChainVerifyWatchTest {
     }
 
     @Test
+    @Tag("clause:W8-4a")
     void aSkippedPositionIsTerminal() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         Outcome o = run(key, inMemory(), (conn, wid) -> {
@@ -132,6 +139,7 @@ class FullChainVerifyWatchTest {
     }
 
     @Test
+    @Tag("clause:W8-4a")
     void anUnsignedSeqThatDisagreesWithTheSignedToVersionIsTerminal() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         CommitNotification genuine = StreamFixtures.shardPut(key, 0, 0, 1, 1, KEY, "v");
@@ -145,6 +153,7 @@ class FullChainVerifyWatchTest {
     }
 
     @Test
+    @Tag("clause:W8-4a")
     void aRewrittenCommitTimestampFailsVerification() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         CommitNotification genuine = StreamFixtures.shardPut(key, 0, 0, 1, 1, KEY, "v");
@@ -156,6 +165,7 @@ class FullChainVerifyWatchTest {
     }
 
     @Test
+    @Tag("clause:W8-4a")
     void aNotifyBeforeWatchCreatedIsTerminal() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         Outcome o = run(key, inMemory(), (conn, wid) ->
@@ -164,6 +174,8 @@ class FullChainVerifyWatchTest {
     }
 
     @Test
+    @Tag("clause:W8-4a")
+    @Tag("clause:W8-4b")
     void anUnattestedSnapshotIsTerminalEvenWhenTheClientAskedForOne() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         Outcome o = run(key, inMemory(), withInitialSnapshot(), (conn, wid) -> {
@@ -179,6 +191,8 @@ class FullChainVerifyWatchTest {
     // ---- W8-4a: what a genuine stream is allowed to do --------------------------------------------------------
 
     @Test
+    @Tag("clause:W8-4a")
+    @Tag("clause:W6-1")
     void aRedeliveryIsDroppedWithoutBeingVerified() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         CommitNotification d1 = StreamFixtures.shardPut(key, 0, 0, 1, 1, KEY, "one");
@@ -199,6 +213,7 @@ class FullChainVerifyWatchTest {
     }
 
     @Test
+    @Tag("clause:W8-4a")
     void watchProgressNeverAdvancesTheCursor() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         Outcome o = run(key, inMemory(), (conn, wid) -> {
@@ -213,6 +228,7 @@ class FullChainVerifyWatchTest {
     }
 
     @Test
+    @Tag("clause:W8-4a")
     void twoShardsAreVerifiedAndTaggedPerGidWithIndependentEpochs() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         Outcome o = run(key, inMemory(), (conn, wid) -> {
@@ -230,16 +246,23 @@ class FullChainVerifyWatchTest {
     }
 
     @Test
+    @Tag("clause:W8-4a")
+    @Tag("clause:W5-4a")
     void theClientAlwaysNegotiatesSignedBaseAndShardBound() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         Outcome o = run(key, inMemory(), (conn, wid) -> created(conn, wid, 0), null);
-        assertTrue(o.create.fullChainVerify() && o.create.signedBase() && o.create.shardBound());
+        assertTrue(o.create.fullChainVerify() && o.create.signedBase() && o.create.shardBound()
+                && o.create.signedProgress(), "bit0 + bit3 + bit4 + bit5, always");
         assertFalse(o.create.withInitialSnapshot());
+        Outcome again = run(key, inMemory(), (conn, wid) -> created(conn, wid, 0), null);
+        assertTrue(o.create.watchId() != again.create.watchId() && o.create.watchId() != 1L,
+                "the watch_id is a random client nonce (W8-4c), not a counter");
     }
 
     // ---- W8-4b: the signed base ------------------------------------------------------------------------------
 
     @Test
+    @Tag("clause:W8-4b")
     void anAttestedBaseIsVerifiedFilteredLocallyAndRaisesTheEpochFloor() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         Outcome o = run(key, inMemory(), withInitialSnapshot(), (conn, wid) -> {
@@ -268,6 +291,7 @@ class FullChainVerifyWatchTest {
     }
 
     @Test
+    @Tag("clause:W8-4b")
     void everyDefectiveAttestationIsTerminal() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         KeyPair attacker = StreamFixtures.ed25519();
@@ -304,6 +328,7 @@ class FullChainVerifyWatchTest {
     }
 
     @Test
+    @Tag("clause:W8-4a")
     void aDeltaCannotStandInForARequestedBaseButAnEmptyShardStartsAtZero() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         Outcome substituted = run(key, inMemory(), withInitialSnapshot(), (conn, wid) -> {
@@ -323,6 +348,7 @@ class FullChainVerifyWatchTest {
     // ---- persistence order, per-watch high-water, client-side refusals ----------------------------------------
 
     @Test
+    @Tag("clause:W8-4a")
     void theCursorIsPersistedBeforeTheEpochHighWater() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         List<String> order = new CopyOnWriteArrayList<>();
@@ -386,6 +412,7 @@ class FullChainVerifyWatchTest {
     }
 
     @Test
+    @Tag("clause:W8-4a")
     void aLaggingWatchIsNotHeldToAnotherWatchsHighWaterAfterARestart(@TempDir Path dir) throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         // Planted durable state: another watch (or the subscribe plane) reached epoch 10 on shard 0, while this
@@ -406,6 +433,7 @@ class FullChainVerifyWatchTest {
     }
 
     @Test
+    @Tag("clause:W8-4a")
     void aFromNowWatchCannotBeAnchoredOnADeltaBelowTheClientWideHighWater(@TempDir Path dir) throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         new FileEpochStore(dir).save(0, 10L);
@@ -418,6 +446,7 @@ class FullChainVerifyWatchTest {
     }
 
     @Test
+    @Tag("clause:W8-4a")
     void aFullChainWatchRequiresAVerifierAndItsOwnConnection() throws Exception {
         try (MockEdgeServer server = MockEdgeServer.startPlaintext(MockEdgeServer.Conn::parkUntilClosed);
              ConfigdEdgeClient trusting = ConfigdEdgeClient.open(ConfigdClientConfig.builder()
@@ -438,12 +467,17 @@ class FullChainVerifyWatchTest {
     }
 
     @Test
+    @Tag("clause:W8-4b")
+    @Tag("clause:W5-4a")
     void aServerThatPredatesSignedBaseRejectsItAndTheWatchFailsLoudly() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         Outcome o = run(key, inMemory(), (conn, wid) -> {
-            // a pre-W8-4b server: KNOWN_FLAGS_MASK = bit0|bit1|bit2, everything else is BAD_SUBSCRIBE (W5-4a)
-            w(conn, new EdgeFrame.WatchCanceled(wid, ErrorCode.BAD_SUBSCRIBE, null,
-                    "unknown WATCH_CREATE flag bit(s) set (fail-closed on unrecognized, W5-4a): 0x19"));
+            // what every pre-W8-4b server does with this WATCH_CREATE: its real validator, its shipped mask
+            String reject = io.configd.distribution.fanout.PreW84bServer.reject(lastCreate);
+            if (reject == null) {
+                throw new AssertionError("an old server would have served this watch: " + lastCreate);
+            }
+            w(conn, new EdgeFrame.WatchCanceled(wid, ErrorCode.BAD_SUBSCRIBE, null, reject));
         });
         assertTrue((o.create.flags() & ~0x07) != 0, "the client did set a bit an old server does not know");
         assertInstanceOf(BadSubscribeException.class, o.terminal);
@@ -452,6 +486,9 @@ class FullChainVerifyWatchTest {
     }
 
     // ---------------------------------------------------------------------------------------------------
+
+    /** The WATCH_CREATE the scripted edge just read (set before the script plays). */
+    private static volatile EdgeFrame.WatchCreate lastCreate;
 
     @FunctionalInterface
     interface Script {
@@ -524,6 +561,7 @@ class FullChainVerifyWatchTest {
         try (MockEdgeServer server = MockEdgeServer.startPlaintext(conn -> {
             EdgeFrame.WatchCreate create = (EdgeFrame.WatchCreate) conn.readFrame();
             created.set(create);
+            lastCreate = create;
             script.play(conn, create.watchId());
             conn.parkUntilClosed();
             closed.countDown();

@@ -153,7 +153,7 @@ class RealServerFullChainVerifyTest {
 
         ByteArrayOutputStream body = new ByteArrayOutputStream();
         for (EdgeFrame f : frames) {
-            if (f instanceof EdgeFrame.WatchSnapshotChunk c) {
+            if (f instanceof EdgeFrame.WatchSnapshotChunk c && c.index() != ChainAttestation.PROGRESS_CHUNK_INDEX) {
                 body.write(c.bytes());
             }
         }
@@ -166,6 +166,29 @@ class RealServerFullChainVerifyTest {
         assertEquals(2, parsed.snapshot().size(), "match-all: the whole shard, filtered by the driver");
         assertTrue(signer.verify(a.signingPayload(ChainAttestation.sha256Prefix(bytes, parsed.trailerStart())),
                 a.signature()), "W8-4b: the attestation verifies over SHA-256 of the body");
+
+        long watchId = -1;
+        for (EdgeFrame f : frames) {
+            if (f instanceof EdgeFrame.WatchCreated wc) {
+                watchId = wc.watchId();
+            }
+        }
+        long prevSeq = -1;
+        long prevNow = -1;
+        int statements = 0;
+        for (EdgeFrame f : frames) {
+            if (f instanceof EdgeFrame.WatchSnapshotChunk c && c.index() == ChainAttestation.PROGRESS_CHUNK_INDEX) {
+                ChainAttestation.SignedProgress p = ChainAttestation.SignedProgress.decodeValue(c.bytes());
+                assertTrue(signer.verify(ChainAttestation.SignedProgress.signingPayload(c.gid(),
+                        WatchCursor.INITIAL_TOPOLOGY_EPOCH, p.latestSeq(), p.signingEpoch(), p.serverNowMillis(),
+                        watchId), p.signature()), "W8-4c: progress verifies, bound to this watch's nonce");
+                assertTrue(p.latestSeq() >= prevSeq && p.serverNowMillis() > prevNow, "monotonic, advancing");
+                prevSeq = p.latestSeq();
+                prevNow = p.serverNowMillis();
+                statements++;
+            }
+        }
+        assertTrue(statements >= 1, "the real server sends signed progress (default cadence 1 s)");
     }
 
     @Test
