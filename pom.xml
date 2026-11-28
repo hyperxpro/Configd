@@ -24,6 +24,7 @@
         <module>configd-authn-oidc</module>
         <module>configd-kms-vault</module>
         <module>configd-kms-aws</module>
+        <module>configd-kms-azure</module>
         <module>configd-testkit</module>
         <module>configd-server</module>
         <module>configd-edge-node</module>
@@ -57,6 +58,9 @@
         <nimbus-jose-jwt.version>10.9</nimbus-jose-jwt.version>
         <!-- AWS SDK for Java v2, used only by the optional configd-kms-aws module (shaded into its own jar). -->
         <aws-sdk.version>2.59.11</aws-sdk.version>
+        <!-- Azure SDK for Java, used only by the optional configd-kms-azure module (shaded and relocated into its
+             own jar). The BOM pins azure-core, azure-identity, the Key Vault keys client and the JDK HTTP client. -->
+        <azure-sdk-bom.version>1.3.10</azure-sdk-bom.version>
     </properties>
 
     <dependencyManagement>
@@ -79,6 +83,13 @@
                 <groupId>software.amazon.awssdk</groupId>
                 <artifactId>bom</artifactId>
                 <version>${aws-sdk.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <dependency>
+                <groupId>com.azure</groupId>
+                <artifactId>azure-sdk-bom</artifactId>
+                <version>${azure-sdk-bom.version}</version>
                 <type>pom</type>
                 <scope>import</scope>
             </dependency>
