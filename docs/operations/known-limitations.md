@@ -35,7 +35,7 @@ CRC32C corruption layer stays). The default `local` key provider derives the enc
 from the cluster signing key, domain-separated from the integrity/audit keys. Two external KMS
 providers also ship for off-host key custody and are discovered via `ServiceLoader`: Vault Transit
 (`configd-kms-vault`, select `-Dconfigd.raft.encryption.kms.provider=vault-transit`) and AWS KMS
-(`configd-kms-aws`, select `aws-kms`). Either seals the per-node custody secret in a versioned
+(`configd-kms-aws`, select `aws-kms`) and Azure Key Vault (`configd-kms-azure`, select `azure-key-vault`). Each seals the per-node custody secret in a versioned
 `raft-kms-root` carrier. No wire-format change, no cluster-wide key
 distribution. See [`deployer-must-know.md` section 1](deployer-must-know.md) for the full enabling
 procedure and operator warnings.
@@ -61,11 +61,14 @@ restart across the cluster); old-term data keeps decrypting throughout. Signing-
 (`rewrapForNewSigningKey`) remains an offline, operator-serialized maintenance action on a stopped node.
 Key loss is still permanent: back up the signing key before enabling encryption, because
 losing or destroying it means permanent, unrecoverable loss of all encrypted data. Off-host key custody
-is available via the external Vault Transit and AWS KMS providers above; other custody backends (GCP
-KMS, Azure Key Vault, an HSM/PKCS#11 provider) can be added behind the same `KmsProviderFactory` SPI
-without a core edit, but none besides `local`, `vault-transit` and `aws-kms` ship today. The AWS KMS
-provider is tested against the moto emulator, not against real AWS; see
-[Configuration](../wiki/Configuration.md#aws-kms-provider).
+is available via the external Vault Transit, AWS KMS and Azure Key Vault providers above; other custody
+backends (GCP KMS, Azure Managed HSM, an HSM/PKCS#11 provider) can be added behind the same
+`KmsProviderFactory` SPI without a core edit, but none besides `local`, `vault-transit`, `aws-kms` and
+`azure-key-vault` ship today. The AWS KMS provider is tested against the moto emulator, not against real
+AWS; see [Configuration](../wiki/Configuration.md#aws-kms-provider). The Azure Key Vault provider is tested
+against the Lowkey Vault emulator, which accepts any token and has no RBAC, not against real Azure; and
+disabling a key version that a carrier names stops that node booting; see
+[Configuration](../wiki/Configuration.md#azure-key-vault-provider).
 
 **Not encrypted at rest.** The audit log stays HMAC-only, so audit metadata (config key names,
 principals) is integrity-protected but not confidential; encrypting it is a follow-up. On multi-shard

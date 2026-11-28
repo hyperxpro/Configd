@@ -61,6 +61,7 @@ configd/
   configd-authn-oidc/           OIDC/JWT bearer authenticator (ServiceLoader)
   configd-kms-vault/            External Vault Transit KMS provider (ServiceLoader)
   configd-kms-aws/              External AWS KMS provider (ServiceLoader, shaded jar)
+  configd-kms-azure/            External Azure Key Vault provider (ServiceLoader, shaded and relocated jar)
   configd-observability/        Metrics, Prometheus exporter, SLO tracking, invariant monitor
   configd-server/               ConfigdServer -- the control-plane node (has a main)
   configd-edge-node/            EdgeNodeMain -- the standalone edge reader (has a main)
