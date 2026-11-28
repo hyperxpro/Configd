@@ -37,7 +37,7 @@ exercises genuine InstallSnapshot catch-up on a legitimately-behind follower (pa
 
 ## 72h soak (`soak/`)
 
-`perf/soak.sh` (the real harness — `perf/soak-72h.sh` is a no-op stub) with the companion
+`perf/soak.sh` with the companion
 `perf/soak-faults.sh` injector. 3-node ZGC cluster, 100/s (grounded in the fresh 150/s knee), NVMe,
 sample every 30s.
 
