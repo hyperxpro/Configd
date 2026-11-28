@@ -1,11 +1,11 @@
 # Configd Driver-Protocol Conformance Coverage
 
-**Generated + asserted by `CoverageAuditTest`** against `catalog-clauses.txt` (the 244 normative clauses transcribed from the requirements catalog). Do not hand-edit — a change here must come from adding a covering case or an honest SKIP, then regenerating.
+**Generated + asserted by `CoverageAuditTest`** against `catalog-clauses.txt` (the 246 normative clauses transcribed from the requirements catalog). Do not hand-edit — a change here must come from adding a covering case or an honest SKIP, then regenerating.
 
 ## Tally
 
-- Total clauses: 244
-- **Covered** (a `@Tag("clause:…")` conformance case asserts it): 196
+- Total clauses: 246
+- **Covered** (a `@Tag("clause:…")` conformance case asserts it): 198
 - **Skipped** (explicit, reasoned): 48
   - SKIP:guidance: 2
   - SKIP:model: 33
@@ -85,10 +85,10 @@
 | W3-7 | edge | both | LIVE | COVERED — RealServerWatchTest, clientWatchTailsRealFanOutServerAndAdvancesCursor(), cursoredShareIsRefusedW8_6a(), twoFromNowWatchesShareOneRealConnection() |
 | W4-1..W4-5 | edge | both | LIVE | COVERED — keyWatchIsPersistentSingleShardAndTargetsAreCanonical(), multiShardUnionMergeDedupsByGidAndSAndPresentsPerShardOrderOnly(), watchProgressBookmarkAdvancesIdleCursorWithoutRegressing() |
 | W5-1 | edge | both | CODEC | COVERED — watchCreatedIsTheLiveSignalCarryingThePerShardModeVector() |
-| W5-2 | edge | both | CODEC | COVERED — fullChainVerifyVerifiesSignaturesAndFiltersLocally() |
+| W5-2 | edge | both | CODEC | COVERED — fullChainVerifyVerifiesSignaturesAndFiltersLocally(), theRealServerSendsOnlyVerifyingSignedFramesToAFullChainVerifyWatch() |
 | W5-3 | edge | both | CODEC | COVERED — perShardInlineCatchUpTaggedByWatchIdGidWhileOtherShardKeepsStreaming() |
 | W5-4 | edge | S | LIVE | COVERED — authorizedNarrowWatchIsAdmittedThenStreams() |
-| W5-4a | edge | both | LIVE | COVERED — watchCreateFlagsByteEncodesTheThreeRequestBits() |
+| W5-4a | edge | both | LIVE | COVERED — aServerThatPredatesSignedBaseRejectsTheBitAndTheWatchFailsLoudly(), watchCreateFlagsByteEncodesTheThreeRequestBits() |
 | W5-4b | edge | C | NO | SKIP:not-in-v1 (no (N>1 semantics)) |
 | W5-5 | edge | both | LIVE | COVERED — watchCreatedIsTheLiveSignalCarryingThePerShardModeVector() |
 | W5-6 | edge | both | CODEC | COVERED — oneWatchEventIsBatchAtomicWithSignedDeleteLenAndAscendingS() |
@@ -99,7 +99,7 @@
 | W5-10 | edge | both | LIVE | COVERED — perShardInlineCatchUpTaggedByWatchIdGidWhileOtherShardKeepsStreaming() |
 | W5-11 | edge | both | LIVE | COVERED — watchConnectionNegotiates0x02PerConnectionEndToEnd() |
 | W5-12 | edge | C | CODEC | COVERED — aWatchUsesWatchCreateWithAVectorCursorNotAScalarSubscribe() |
-| W6-1 | edge | C | LIVE | COVERED — multiShardUnionMergeDedupsByGidAndSAndPresentsPerShardOrderOnly() |
+| W6-1 | edge | C | LIVE | COVERED — aRedeliveryIsDroppedBeforeVerificationAndNeverEndsTheWatch(), multiShardUnionMergeDedupsByGidAndSAndPresentsPerShardOrderOnly() |
 | W6-2_W6-2a | edge | C | NO | SKIP:model (no (client presentation)) |
 | W6-3 | edge | both | LIVE | COVERED — perShardInlineCatchUpTaggedByWatchIdGidWhileOtherShardKeepsStreaming() |
 | W6-4 | edge | both | LIVE | COVERED — RealServerWatchTest, clientWatchTailsRealFanOutServerAndAdvancesCursor(), cursoredShareIsRefusedW8_6a(), twoFromNowWatchesShareOneRealConnection() |
@@ -113,6 +113,8 @@
 | W8-2 | edge | both | LIVE | COVERED — authorizedNarrowWatchIsAdmittedThenStreams() |
 | W8-3 | edge | C | CODEC | COVERED — commitTimestampIsFreshnessNeverTheCursor() |
 | W8-4 | edge | both | LIVE | COVERED — fullChainVerifyVerifiesSignaturesAndFiltersLocally() |
+| W8-4a | edge | both | LIVE | COVERED — aRedeliveryIsDroppedBeforeVerificationAndNeverEndsTheWatch(), everyHostileFrameEndsTheWatchWithZeroEvents(), theRealServerSendsOnlyVerifyingSignedFramesToAFullChainVerifyWatch() |
+| W8-4b | edge | both | LIVE | COVERED — aServerThatPredatesSignedBaseRejectsTheBitAndTheWatchFailsLoudly(), aServerWithoutTheSigningKeyRefusesSignedBaseAndTheWatchFailsLoudly(), anAttestedBaseIsAppliedAndAForgedOneEndsTheWatch(), theRealServerSendsOnlyVerifyingSignedFramesToAFullChainVerifyWatch() |
 | W8-5 | edge | — | NO | SKIP:model (no) |
 | W8-6 | edge | C | LIVE | COVERED — RealServerWatchTest, clientWatchTailsRealFanOutServerAndAdvancesCursor(), cursoredShareIsRefusedW8_6a(), twoFromNowWatchesShareOneRealConnection() |
 | W8-7 | edge | S | NO | SKIP:model (no) |

@@ -131,8 +131,10 @@ class ServerObeysWatchLifecycleTest {
                     WatchOptions.defaults());
             List<WatchEvent> events = subscribe(watch);
             assertThrows(ForbiddenException.class, () -> watch.awaitCreated(Duration.ofSeconds(20)));
-            // The fcv carrier is the connection-level NOTIFY firehose — since the reject precedes any data frame,
-            // zero events means zero NOTIFY leaked to a non-root principal (W7-3, the mandatory negative test).
+            // The fcv carrier is NOTIFY (W5-2): the server forwards each covered shard's signed chain to an fcv watch
+            // as NOTIFY, never as WATCH_EVENT. The reject precedes WATCH_CREATED, so the driver never armed the watch
+            // and zero events here is consistent with zero frames of either kind (W7-3). The frame-level zero-NOTIFY
+            // proof is WatchVeneerDriverTest#fullChainVerifyDenyEmitsZeroNotifyBeforeReject, which reads the wire.
             publish(1, "/k", "v");
             assertNoEvents(events, "the verbatim signed chain MUST NOT stream to a principal lacking root scope");
         }

@@ -356,11 +356,15 @@ class ServerObeysPathAuthzTest {
         }
     }
 
-    private ConfigdClientConfig clientConfig(int port) {
+    /**
+     * A verifying client: a full_chain_verify watch refuses trust-unverified (W8-4a). The key is irrelevant here -
+     * trusted-edge watches never consult it, and every full_chain_verify case is rejected before any data frame.
+     */
+    private ConfigdClientConfig clientConfig(int port) throws java.security.GeneralSecurityException {
         return ConfigdClientConfig.builder()
                 .endpoint("127.0.0.1", port)
                 .allowPlaintext(true)
-                .trustUnverified()
+                .verifyWith(java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair().getPublic())
                 .credentialSource(CredentialSource.staticBearer(TOKEN)) // watches require a real principal (W7)
                 .retryPolicy(new RetryPolicy(Duration.ofMillis(10), Duration.ofMillis(100), 5))
                 .limits(longIdle())

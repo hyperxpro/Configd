@@ -26,7 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.fail;
 
 /**
- * The STRICT auditable-coverage gate and the frozen-contract coverage RECORD. It resolves EVERY one of the 244
+ * The STRICT auditable-coverage gate and the frozen-contract coverage RECORD. It resolves EVERY one of the
  * catalog clauses ({@code catalog-clauses.txt}, transcribed from the requirements catalog -- the single source)
  * to either a covered conformance case (a test {@code @Tag("clause:<id>")}, discovered via the JUnit Platform
  * launcher -- so "covered" means a real test asserts it, not an aspirational claim) OR an explicit
@@ -181,8 +181,8 @@ class CoverageAuditTest {
 
         StringBuilder md = new StringBuilder();
         md.append("# Configd Driver-Protocol Conformance Coverage\n\n");
-        md.append("**Generated + asserted by `CoverageAuditTest`** against `catalog-clauses.txt` (the 244 ")
-                .append("normative clauses transcribed from the requirements catalog). Do not hand-edit — a ")
+        md.append("**Generated + asserted by `CoverageAuditTest`** against `catalog-clauses.txt` (the ")
+                .append(catalog.size()).append(" normative clauses transcribed from the requirements catalog). Do not hand-edit — a ")
                 .append("change here must come from adding a covering case or an honest SKIP, then regenerating.\n\n");
         md.append("## Tally\n\n");
         md.append("- Total clauses: ").append(catalog.size()).append('\n');

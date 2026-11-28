@@ -99,6 +99,8 @@ W8-1|edge|both|NO
 W8-2|edge|both|LIVE
 W8-3|edge|C|CODEC
 W8-4|edge|both|LIVE
+W8-4a|edge|both|LIVE
+W8-4b|edge|both|LIVE
 W8-5|edge|—|NO
 W8-6|edge|C|LIVE
 W8-7|edge|S|NO
