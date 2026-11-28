@@ -388,13 +388,17 @@ jobs:
         # under BUILD SUCCESS; requiring Skipped: 0 per class is what proves the containers ran.
         run: |
           set -euo pipefail
+          # One list feeds both the selector and the assertion, so an IT added to one cannot be missing
+          # from the other.
+          ITS='VaultTransitKmsIT,VaultTransitKmsContractIT,KeycloakOidcIT,EncryptedClusterVaultKmsIT'
           mvn test --no-transfer-progress \
             -pl configd-kms-vault,configd-authn-oidc,configd-server \
-            -Dtest='VaultTransitKmsIT,VaultTransitKmsContractIT,KeycloakOidcIT,EncryptedClusterVaultKmsIT' \
+            -Dtest="$ITS" \
             -Dconfigd.it.containers=true \
             -Dsurefire.failIfNoSpecifiedTests=false 2>&1 | tee "$RUNNER_TEMP/container-it.log"
           . gates/lib/assert-tests-ran.sh
-          assert_tests_ran_unskipped "$RUNNER_TEMP/container-it.log" VaultTransitKmsIT KeycloakOidcIT EncryptedClusterVaultKmsIT
+          # shellcheck disable=SC2046  # word-splitting the class list is intended
+          assert_tests_ran_unskipped "$RUNNER_TEMP/container-it.log" $(tests_in_selector "$ITS")
         timeout-minutes: 45
 
       - name: Upload container-integration logs
