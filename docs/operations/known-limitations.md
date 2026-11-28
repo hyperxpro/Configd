@@ -226,6 +226,16 @@ effect by re-reading the leader (`raft_node_leader_count`, `raft_shard_leader_<g
 right node. The Raft-dissertation transfer-abort event itself only logs to stderr today - there is no
 counter yet.
 
+**A slow leader keeps its leadership.** CheckQuorum steps a leader down only when it stops hearing from
+a quorum, so a leader that is degraded but still answering heartbeats raises write latency without
+triggering an election. Move leadership off it with `transfer-leadership` above.
+
+**Dead-peer detection depends on the transport tier.** On the epoll and io_uring tiers a Raft outbound
+connection sets `TCP_USER_TIMEOUT` (10 s), so a peer that stops acknowledging is detected and re-dialled
+quickly. The NIO fallback tier cannot set it; there, an unacknowledged connection is only failed by the
+kernel's retransmission limit (`net.ipv4.tcp_retries2`, about 15 minutes by default). Run on a native
+tier in production.
+
 **What's not built.** Leadership does not transfer proactively on graceful shutdown: `SIGTERM` flips
 readiness to draining, so the orchestrator stops routing to the node, but the node does not hand off a
 group's leadership first - recovery relies on the normal election after the node leaves. When
@@ -300,11 +310,10 @@ committed-and-acknowledged key) served by a fresh leader whose ReadIndex omitted
 gate required by Raft section 6.4. It's fixed (`RaftNode.readIndex()` now gates on
 `noopCommittedInCurrentTerm`; regression test `ReadIndexNoOpBeforeServeTest`), and the full matrix
 re-ran with every history linearizable on the fixed code. Results are pinned in git
-history under `docs/measurement/e1-faulted-linz-2026-07-10/`. Asymmetric or partial (bridge, non-transitive)
-partitions still need per-pair, source-addressed network cuts, which a single-host loopback substrate
-can't produce - that's a follow-up; the same safety edge is already stressed by the pause, isolation,
-and quorum-breaking combinations above. A soak beyond 72 hours (endurance) is a separate, still-pending
-measurement.
+history under `docs/measurement/e1-faulted-linz-2026-07-10/`. Asymmetric (one-way) and partial
+(non-transitive) partitions are checked for safety and progress in the deterministic simulation
+(`PartitionMatrixTest`), but not in this live matrix: per-pair, source-addressed cuts need more than the
+single-host loopback substrate it runs on. Endurance beyond 72 hours has not been measured.
 
 **Edge staleness.** The staleness mechanism (the edge's `StalenessTracker`, measuring against the
 covered frontier of commit timestamp and cursor-matched heartbeat) is implemented and load-bearing. A
@@ -317,6 +326,6 @@ history: `docs/measurement/ec2-drive-to-green-2026-07-02/gate7-final/`.
 
 **Residuals.** No literal sustained 10,000 writes/s or 100,000-write burst has ever run (single-cluster
 max measured is 1607 w/s). No cross-region or WAN measurement exists - Configd is single-region by
-design, and both measurement runs were same-AZ. No full 24-hour or 72-hour soak has completed. Separately,
+design, and both measurement runs were same-AZ. Separately,
 a measured server-sink allocation reduction of about 176 bytes per operation is understood but not yet
 folded into the code.
