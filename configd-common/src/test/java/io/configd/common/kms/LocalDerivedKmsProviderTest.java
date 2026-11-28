@@ -82,6 +82,17 @@ class LocalDerivedKmsProviderTest {
     }
 
     @Test
+    void carrierSealedByAnotherProviderIsRefusedNotReDerived() {
+        LocalDerivedKmsProvider p = new LocalDerivedKmsProvider(signingKey(), salt(), "kid", 1);
+        WrappedKey vaultCarrier = new WrappedKey(new KeyId("vault-transit", "transit/k", 1),
+                "vault:v1:AAAA".getBytes(StandardCharsets.UTF_8), java.util.Map.of());
+        IllegalArgumentException ex = org.junit.jupiter.api.Assertions.assertThrows(
+                IllegalArgumentException.class, () -> p.unwrap(vaultCarrier),
+                "handing back the signing-key root for an external custodian's carrier is a silent provider switch");
+        assertTrue(ex.getMessage().contains("'vault-transit'") && ex.getMessage().contains("'local'"), ex.getMessage());
+    }
+
+    @Test
     void currentKeyIdReportsProviderAndTerm() {
         LocalDerivedKmsProvider p = new LocalDerivedKmsProvider(signingKey(), salt(), "kid", 3);
         KeyId id = p.currentKeyId();

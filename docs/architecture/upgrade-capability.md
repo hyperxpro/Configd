@@ -85,7 +85,7 @@ external-KMS integration:
   **own versioned carrier** `raft-kms-root` (`KmsSealedRootStore`, magic `RKMS` + `FORMAT_VERSION`). The
   `WrappedKey.context()` map (persisted in that carrier as `contextCount * (key,value)`) carries the
   provider's **self-describing** metadata; the AAD *actually enforced* at unseal is the **configured**
-  `aadContext`, defaulting to `KmsBootContext.nodeId` - re-derived from config at every boot
+  `configd.kms.vault.aad.context`, defaulting to `KmsBootContext.nodeId` - re-derived from config at every boot
   (`VaultTransitKmsProvider.unwrap` :105-119, `sealContext` :139-142). It is **never** read from the keyring.
 - The keyring entries themselves therefore stay **local** (`WRAP_ALG_LOCAL_GCM`), AES-256-GCM-wrapped under
   the `KEK_wrap` derived from the recovered custody secret - byte-identical in structure to the `local`

@@ -109,11 +109,11 @@ final class EncryptedClusterVaultKmsIT {
             "configd.raft.netty.workerThreads",
             "configd.raft.autobalance.enabled",
             "configd.kms.vault.address",
-            "configd.kms.vault.transitMount",
-            "configd.kms.vault.transitKeyName",
-            "configd.kms.vault.auth.approle.roleId",
-            "configd.kms.vault.auth.approle.secretId",
-            "configd.kms.vault.timeoutMs",
+            "configd.kms.vault.transit.mount",
+            "configd.kms.vault.transit.key.name",
+            "configd.kms.vault.auth.approle.role.id",
+            "configd.kms.vault.auth.approle.secret.id",
+            "configd.kms.vault.timeout.ms",
     };
     private final Map<String, String> saved = new HashMap<>();
     private final List<ConfigdServer> running = new ArrayList<>();
@@ -173,11 +173,11 @@ final class EncryptedClusterVaultKmsIT {
         System.setProperty("configd.raft.netty.workerThreads", "1");
         System.setProperty("configd.raft.autobalance.enabled", "false");
         System.setProperty("configd.kms.vault.address", vault.getHttpHostAddress());
-        System.setProperty("configd.kms.vault.transitMount", MOUNT);
-        System.setProperty("configd.kms.vault.transitKeyName", KEY);
-        System.setProperty("configd.kms.vault.auth.approle.roleId", roleId);
-        System.setProperty("configd.kms.vault.auth.approle.secretId", secretId);
-        System.setProperty("configd.kms.vault.timeoutMs", "5000");
+        System.setProperty("configd.kms.vault.transit.mount", MOUNT);
+        System.setProperty("configd.kms.vault.transit.key.name", KEY);
+        System.setProperty("configd.kms.vault.auth.approle.role.id", roleId);
+        System.setProperty("configd.kms.vault.auth.approle.secret.id", secretId);
+        System.setProperty("configd.kms.vault.timeout.ms", "5000");
     }
 
     @AfterEach

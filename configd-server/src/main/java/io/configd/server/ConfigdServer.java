@@ -1737,11 +1737,16 @@ public final class ConfigdServer {
         Path sealedRoot = dataDir.resolve(KmsSealedRootStore.FILE_NAME);
         io.configd.common.kms.KmsBootContext ctx =
                 new io.configd.common.kms.KmsBootContext(keyId.toString());
+        io.configd.common.kms.WrappedKey existing =
+                KmsSealedRootStore.exists(sealedRoot) ? KmsSealedRootStore.read(sealedRoot) : null;
         try (io.configd.common.kms.KmsProvider provider = factory.create(cfg, ctx)) {
+            if (existing != null) {
+                requireCarrierSealedBy(provider.type(), existing, sealedRoot);
+            }
             provider.healthCheck(); // pre-flight reachability; unreachable -> KmsUnavailableException -> fail closed
             io.configd.common.kms.RootKey root;
-            if (KmsSealedRootStore.exists(sealedRoot)) {
-                root = provider.unwrap(KmsSealedRootStore.read(sealedRoot)); // the ONE boot call
+            if (existing != null) {
+                root = provider.unwrap(existing); // the ONE boot call
             } else {
                 io.configd.common.kms.KmsProvider.Provisioned provisioned = provider.generateRootKey();
                 KmsSealedRootStore.write(sealedRoot, provisioned.wrapped()); // persist the sealed carrier (fsync)
@@ -1762,7 +1767,24 @@ public final class ConfigdServer {
         }
     }
 
-    
+    /**
+     * Refuses, before any KMS I/O, a sealed-root carrier written by a different provider than the configured
+     * one. Done here rather than trusted to each provider's {@code unwrap}, so every provider - including one
+     * that forgets the check - is covered, and the operator learns of the mismatch without the boot first
+     * contacting (and possibly authenticating to) a KMS that never held this carrier.
+     */
+    static void requireCarrierSealedBy(String configuredType, io.configd.common.kms.WrappedKey carrier,
+                                       Path sealedRoot) {
+        String sealedBy = carrier.keyId().providerType();
+        if (!configuredType.equals(sealedBy)) {
+            throw new IllegalStateException(
+                    "the KMS sealed-root carrier at " + sealedRoot + " was sealed by provider '" + sealedBy
+                            + "', but configd.raft.encryption.kms.provider is '" + configuredType + "' - refusing to"
+                            + " start before contacting any KMS. Only the provider that sealed a carrier can unseal"
+                            + " it: restore the original provider setting, or migrate custody deliberately.");
+        }
+    }
+
     private static final byte[] KEYRING_MAC_INFO =
             "configd/keyring-mac/v1".getBytes(java.nio.charset.StandardCharsets.UTF_8);
     

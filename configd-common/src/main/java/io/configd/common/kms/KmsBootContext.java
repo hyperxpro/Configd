@@ -9,7 +9,7 @@ import java.util.Objects;
  * <p>Today that is exactly one thing: the {@code nodeId} an external custodian binds the seal to as
  * AEAD associated-data (so a sealed-root blob copied to a different node fails to unseal). It is the
  * loggable node/cluster identity, never key material. A provider MAY let the operator override the
- * bound context via its own config key (e.g. {@code configd.kms.vault.aadContext}); this is the
+ * bound context via its own config key (e.g. {@code configd.kms.vault.aad.context}); this is the
  * default when they do not.
  *
  * <p>The built-in {@code local} provider needs no context (its custody secret is the already-loaded

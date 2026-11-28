@@ -8,8 +8,15 @@ import java.util.Map;
 /**
  * Minimal dependency-free JSON reader/writer. Recursive-descent parser (RFC 8259);
  * writer emits flat request objects for Vault. No JSON library needed.
+ *
+ * <p>The parser reads server-controlled bytes, so every failure is a {@link JsonException} (never a
+ * {@code NumberFormatException}, nor a {@code StackOverflowError} from deep nesting), and no message quotes
+ * the input: a body can echo request secrets.
  */
 final class Json {
+
+    /** Vault responses nest three or four levels; this bounds recursion far below the thread stack. */
+    static final int MAX_DEPTH = 32;
 
     private Json() {
     }
@@ -99,6 +106,7 @@ final class Json {
     private static final class Parser {
         private final String s;
         private int pos;
+        private int depth;
 
         Parser(String s) {
             this.s = s;
@@ -126,13 +134,24 @@ final class Json {
             }
             char c = s.charAt(pos);
             return switch (c) {
-                case '{' -> object();
-                case '[' -> array();
+                case '{' -> nested(true);
+                case '[' -> nested(false);
                 case '"' -> string();
                 case 't', 'f' -> bool();
                 case 'n' -> nul();
                 default -> number();
             };
+        }
+
+        private Object nested(boolean isObject) {
+            if (++depth > MAX_DEPTH) {
+                throw new JsonException("nesting deeper than " + MAX_DEPTH + " at " + pos);
+            }
+            try {
+                return isObject ? object() : array();
+            } finally {
+                depth--;
+            }
         }
 
         private Map<String, Object> object() {
@@ -210,10 +229,18 @@ final class Json {
                             if (pos + 4 > s.length()) {
                                 throw new JsonException("truncated \\u escape");
                             }
-                            sb.append((char) Integer.parseInt(s.substring(pos, pos + 4), 16));
+                            int cp = 0;
+                            for (int i = 0; i < 4; i++) {
+                                int digit = Character.digit(s.charAt(pos + i), 16);
+                                if (digit < 0) {
+                                    throw new JsonException("bad \\u escape at " + pos);
+                                }
+                                cp = (cp << 4) | digit;
+                            }
+                            sb.append((char) cp);
                             pos += 4;
                         }
-                        default -> throw new JsonException("bad escape \\" + e);
+                        default -> throw new JsonException("bad escape at " + (pos - 1));
                     }
                 } else {
                     sb.append(c);
@@ -257,7 +284,7 @@ final class Json {
             try {
                 return Double.parseDouble(s.substring(start, pos));
             } catch (NumberFormatException e) {
-                throw new JsonException("invalid number '" + s.substring(start, pos) + "'");
+                throw new JsonException("invalid number at " + start);
             }
         }
 
@@ -278,7 +305,7 @@ final class Json {
         private void expect(char c) {
             char got = next();
             if (got != c) {
-                throw new JsonException("expected '" + c + "' but got '" + got + "' at " + (pos - 1));
+                throw new JsonException("expected '" + c + "' at " + (pos - 1));
             }
         }
     }

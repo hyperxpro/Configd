@@ -101,8 +101,19 @@ public final class LocalDerivedKmsProvider implements KmsProvider {
                 Map.of("scheme", "hkdf-from-signing-key"));
     }
 
+    /**
+     * @throws IllegalArgumentException if {@code wrapped} was sealed by a different provider: re-deriving
+     *         would hand back the signing-key root in place of the external custodian's key, a silent
+     *         provider switch that R3 forbids. Unchecked, because this method is declared not to throw
+     *         {@link KmsUnavailableException} - nothing external is unavailable here.
+     */
     @Override
     public RootKey unwrap(WrappedKey wrapped) {
+        String sealedBy = wrapped.keyId().providerType();
+        if (!PROVIDER_TYPE.equals(sealedBy)) {
+            throw new IllegalArgumentException("refusing to unseal a carrier sealed by KMS provider '" + sealedBy
+                    + "' with provider '" + PROVIDER_TYPE + "': only the provider that sealed a carrier can unseal it");
+        }
         // Re-derive from the signing key. No external call -> never fails closed. The persisted
         // WrappedKey's ciphertext is ignored (it is a descriptor); the term comes from its keyId.
         return derive();

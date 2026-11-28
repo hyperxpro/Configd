@@ -78,8 +78,15 @@ public final class VaultTransitKmsProvider implements KmsProvider {
 
     @Override
     public RootKey unwrap(WrappedKey wrapped) throws KmsUnavailableException {
+        String sealedBy = wrapped.keyId().providerType();
+        if (!TYPE.equals(sealedBy)) {
+            throw new KmsUnavailableException("refusing to unseal a carrier sealed by KMS provider '" + sealedBy
+                    + "' with provider '" + TYPE + "': only the provider that sealed a carrier can unseal it"
+                    + " (no Vault request was made)");
+        }
         String ciphertext = new String(wrapped.ciphertext(), StandardCharsets.UTF_8);
         try (VaultTransitClient client = new VaultTransitClient(cfg)) {
+            VaultTransitClient.requireCarrierShape(ciphertext);
             String token = client.login();
             byte[] secret = client.decrypt(token, ciphertext);
             try {
@@ -114,6 +121,11 @@ public final class VaultTransitKmsProvider implements KmsProvider {
         // Non-secret, self-describing metadata persisted beside the carrier. The AAD actually enforced at
         // unseal is the CONFIGURED aadContext (so a relocated node with a different identity fails), not this.
         return Map.of("vaultMount", cfg.transitMount(), "vaultKey", cfg.keyName(), "aad", cfg.aadContext());
+    }
+
+    @Override
+    public String toString() {
+        return "VaultTransitKmsProvider[" + cfg + "]";
     }
 
     private KmsUnavailableException unavailable(String op, VaultException cause) {

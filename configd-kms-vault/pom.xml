@@ -28,6 +28,15 @@
             <artifactId>configd-common</artifactId>
             <version>${project.version}</version>
         </dependency>
+        <!-- Test-jar: the shared KmsProviderContract suite, its hostile-endpoint fixtures, and the
+             ENV-shaped config source used to prove every Vault key is reachable from the environment. -->
+        <dependency>
+            <groupId>io.configd</groupId>
+            <artifactId>configd-common</artifactId>
+            <version>${project.version}</version>
+            <type>test-jar</type>
+            <scope>test</scope>
+        </dependency>
 
         <!-- Real-Vault Testcontainers integration test (transit engine + AppRole proof). Test-scope, and the
              IT itself is guarded on -Dconfigd.it.containers=true so it does NOT run in the normal reactor - it

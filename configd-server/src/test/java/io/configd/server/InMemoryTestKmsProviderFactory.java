@@ -35,9 +35,22 @@ public final class InMemoryTestKmsProviderFactory implements KmsProviderFactory 
         return new InMemoryProvider();
     }
 
+    /**
+     * Every backend-shaped call (health, provision, wrap, unwrap) any instance has made: the stand-in for
+     * "KMS I/O" when a boot test must prove the boot refused before reaching the provider. This double
+     * deliberately does NOT check the carrier's provider type itself, so it also proves the boot-path guard
+     * covers a provider that forgets to.
+     */
+    static final java.util.concurrent.atomic.AtomicInteger BACKEND_CALLS = new java.util.concurrent.atomic.AtomicInteger();
+
     static final class InMemoryProvider implements KmsProvider {
 
         private final SecureRandom rng = new SecureRandom();
+
+        @Override
+        public void healthCheck() {
+            BACKEND_CALLS.incrementAndGet();
+        }
 
         @Override
         public String type() {
@@ -51,6 +64,7 @@ public final class InMemoryTestKmsProviderFactory implements KmsProviderFactory 
 
         @Override
         public Provisioned generateRootKey() {
+            BACKEND_CALLS.incrementAndGet();
             byte[] secret = new byte[32];
             rng.nextBytes(secret);
             WrappedKey wrapped = new WrappedKey(currentKeyId(), seal(secret), Map.of("scheme", "xor-test-double"));
@@ -61,12 +75,14 @@ public final class InMemoryTestKmsProviderFactory implements KmsProviderFactory 
 
         @Override
         public WrappedKey wrap(RootKey rootKey) {
+            BACKEND_CALLS.incrementAndGet();
             byte[] ct = rootKey.withMaterial(InMemoryProvider::seal);
             return new WrappedKey(currentKeyId(), ct, Map.of("scheme", "xor-test-double"));
         }
 
         @Override
         public RootKey unwrap(WrappedKey wrapped) {
+            BACKEND_CALLS.incrementAndGet();
             byte[] secret = seal(wrapped.ciphertext()); // XOR is its own inverse
             try {
                 return new RootKey(secret, wrapped.keyId());

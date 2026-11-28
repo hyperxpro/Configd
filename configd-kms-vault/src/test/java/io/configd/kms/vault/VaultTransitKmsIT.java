@@ -10,12 +10,8 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
-import org.testcontainers.containers.Container;
-import org.testcontainers.utility.DockerImageName;
-import org.testcontainers.vault.VaultContainer;
 
 import java.nio.charset.StandardCharsets;
-import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -37,64 +33,33 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @EnabledIfSystemProperty(named = "configd.it.containers", matches = "true")
 final class VaultTransitKmsIT {
 
-    private static final String ROOT_TOKEN = "root-dev-token";
-    private static final String MOUNT = "transit";
-    private static final String KEY = "configd-root-kek";
-    private static final String ROLE = "configd";
-
-    private static VaultContainer<?> vault;
-    private static String roleId;
-    private static String secretId;
+    private static VaultContainerFixture vault;
 
     @BeforeAll
     static void startVault() throws Exception {
-        vault = new VaultContainer<>(DockerImageName.parse("hashicorp/vault:1.13").asCompatibleSubstituteFor("vault"))
-                .withVaultToken(ROOT_TOKEN)
-                .withStartupTimeout(Duration.ofMinutes(3))
-                .withInitCommand(
-                        "secrets enable transit",
-                        "write -f " + MOUNT + "/keys/" + KEY + " type=aes256-gcm96",
-                        "auth enable approle");
-        vault.start();
-
-        exec("sh", "-c", "echo 'path \"" + MOUNT + "/*\" { capabilities = [\"create\",\"read\",\"update\"] }' "
-                + "| VAULT_ADDR=http://127.0.0.1:8200 VAULT_TOKEN=" + ROOT_TOKEN + " vault policy write configd -");
-        exec("vault", "write", "auth/approle/role/" + ROLE,
-                "token_policies=configd", "secret_id_ttl=60m", "token_ttl=60m", "token_max_ttl=60m");
-        roleId = exec("vault", "read", "-field=role_id", "auth/approle/role/" + ROLE + "/role-id").trim();
-        secretId = exec("vault", "write", "-f", "-field=secret_id", "auth/approle/role/" + ROLE + "/secret-id").trim();
-        assertTrue(!roleId.isEmpty() && !secretId.isEmpty(), "minted AppRole credentials");
+        vault = VaultContainerFixture.start();
     }
 
     @AfterAll
     static void stopVault() {
         if (vault != null) {
-            vault.stop();
+            vault.close();
         }
-    }
-
-    private static String exec(String... cmd) throws Exception {
-        Container.ExecResult r = vault.execInContainer(cmd);
-        if (r.getExitCode() != 0) {
-            throw new IllegalStateException("vault exec failed: " + String.join(" ", cmd)
-                    + " -> " + r.getStderr() + r.getStdout());
-        }
-        return r.getStdout();
     }
 
     private static VaultConfig config(String address, String aad) {
         Map<String, String> m = new HashMap<>();
         m.put("configd.kms.vault.address", address);
-        m.put("configd.kms.vault.transitMount", MOUNT);
-        m.put("configd.kms.vault.transitKeyName", KEY);
-        m.put("configd.kms.vault.auth.approle.roleId", roleId);
-        m.put("configd.kms.vault.auth.approle.secretId", secretId);
-        m.put("configd.kms.vault.timeoutMs", "5000");
+        m.put("configd.kms.vault.transit.mount", VaultContainerFixture.MOUNT);
+        m.put("configd.kms.vault.transit.key.name", VaultContainerFixture.KEY);
+        m.put("configd.kms.vault.auth.approle.role.id", vault.roleId());
+        m.put("configd.kms.vault.auth.approle.secret.id", vault.secretId());
+        m.put("configd.kms.vault.timeout.ms", "5000");
         return VaultConfig.parse(new MapConfig(m), new KmsBootContext(aad));
     }
 
     private static VaultTransitKmsProvider provider(String aad) {
-        return new VaultTransitKmsProvider(config(vault.getHttpHostAddress(), aad));
+        return new VaultTransitKmsProvider(config(vault.address(), aad));
     }
 
     @Test

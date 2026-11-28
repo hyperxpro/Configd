@@ -33,17 +33,17 @@ class VaultTransitKmsProviderTest {
     private static VaultConfig config(String baseUrl, String aad) {
         Map<String, String> m = new HashMap<>();
         m.put("configd.kms.vault.address", baseUrl);
-        m.put("configd.kms.vault.transitMount", MOUNT);
-        m.put("configd.kms.vault.transitKeyName", KEY);
-        m.put("configd.kms.vault.auth.approle.roleId", "role-1");
-        m.put("configd.kms.vault.auth.approle.secretId", "secret-1");
-        m.put("configd.kms.vault.timeoutMs", "2000");
+        m.put("configd.kms.vault.transit.mount", MOUNT);
+        m.put("configd.kms.vault.transit.key.name", KEY);
+        m.put("configd.kms.vault.auth.approle.role.id", FakeVaultTransit.ROLE_ID);
+        m.put("configd.kms.vault.auth.approle.secret.id", FakeVaultTransit.SECRET_ID);
+        m.put("configd.kms.vault.timeout.ms", "10000");
         return VaultConfig.parse(new MapConfig(m), new KmsBootContext(aad));
     }
 
     @Test
     void provisionThenUnsealRoundTripsTheSecret() throws Exception {
-        try (FakeVaultTransit vault = new FakeVaultTransit(MOUNT)) {
+        try (FakeVaultTransit vault = new FakeVaultTransit(MOUNT, KEY)) {
             VaultTransitKmsProvider provider = new VaultTransitKmsProvider(config(vault.baseUrl(), "node-A"));
             assertEquals("vault-transit", provider.type());
             provider.healthCheck();
@@ -65,7 +65,7 @@ class VaultTransitKmsProviderTest {
 
     @Test
     void aadMismatchFailsToUnseal() throws Exception {
-        try (FakeVaultTransit vault = new FakeVaultTransit(MOUNT)) {
+        try (FakeVaultTransit vault = new FakeVaultTransit(MOUNT, KEY)) {
             WrappedKey wrapped = new VaultTransitKmsProvider(config(vault.baseUrl(), "node-A"))
                     .generateRootKey().wrapped();
             // A different node identity (AAD) must NOT be able to unseal the carrier (relocation defence).
@@ -77,7 +77,7 @@ class VaultTransitKmsProviderTest {
 
     @Test
     void reSealUnderRotatedKekStillUnseals() throws Exception {
-        try (FakeVaultTransit vault = new FakeVaultTransit(MOUNT)) {
+        try (FakeVaultTransit vault = new FakeVaultTransit(MOUNT, KEY)) {
             VaultTransitKmsProvider provider = new VaultTransitKmsProvider(config(vault.baseUrl(), "node-A"));
             KmsProvider.Provisioned prov = provider.generateRootKey();
             byte[] original = prov.rootKey().withMaterial(byte[]::clone);

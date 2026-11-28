@@ -55,6 +55,37 @@ class KmsExternalProviderBootTest {
     }
 
     @Test
+    void carrierSealedByAnotherProviderIsRefusedBeforeAnyKmsCall(@TempDir Path root) throws Exception {
+        Path keyFile = root.resolve("secrets").resolve("signing-key.bin");
+        Path dataDir = root.resolve("data");
+        Files.createDirectories(dataDir);
+        Path sealedRoot = dataDir.resolve(KmsSealedRootStore.FILE_NAME);
+        // A carrier a vault-transit boot left behind, now booted with the test-kms provider configured.
+        WrappedKey foreign = new WrappedKey(new KeyId("vault-transit", "transit/configd-root-kek", 1),
+                "vault:v1:abc123DEF".getBytes(StandardCharsets.UTF_8), Map.of("aad", "node-9"));
+        KmsSealedRootStore.write(sealedRoot, foreign);
+        byte[] before = Files.readAllBytes(sealedRoot);
+        System.setProperty(ENABLE, "true");
+        System.setProperty(PROVIDER, InMemoryTestKmsProviderFactory.TYPE);
+        int callsBefore = InMemoryTestKmsProviderFactory.BACKEND_CALLS.get();
+        try {
+            IllegalStateException ex = assertThrows(IllegalStateException.class,
+                    () -> ConfigdServer.deriveRaftIntegrityEnvelope(
+                            SigningKeyStore.loadOrCreate(keyFile), keyFile, dataDir));
+            assertTrue(ex.getMessage().contains("sealed by provider 'vault-transit'")
+                            && ex.getMessage().contains("'" + InMemoryTestKmsProviderFactory.TYPE + "'")
+                            && ex.getMessage().contains("before contacting any KMS"),
+                    ex.getMessage());
+            assertEquals(callsBefore, InMemoryTestKmsProviderFactory.BACKEND_CALLS.get(),
+                    "the configured provider must not be called at all - not even healthCheck");
+            assertArrayEquals(before, Files.readAllBytes(sealedRoot), "the foreign carrier is left untouched");
+        } finally {
+            System.clearProperty(ENABLE);
+            System.clearProperty(PROVIDER);
+        }
+    }
+
+    @Test
     void localPostureWritesNoSealedRootFile(@TempDir Path root) throws Exception {
         // The byte-identical local posture must NOT create the external-only sealed-root artifact.
         Path keyFile = root.resolve("secrets").resolve("signing-key.bin");

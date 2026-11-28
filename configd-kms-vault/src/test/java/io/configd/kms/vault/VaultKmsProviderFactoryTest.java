@@ -36,7 +36,7 @@ class VaultKmsProviderFactoryTest {
     void createBuildsProviderFromValidConfig() {
         Map<String, String> m = Map.of(
                 "configd.kms.vault.address", "http://localhost:8200",
-                "configd.kms.vault.transitKeyName", "configd-root-kek",
+                "configd.kms.vault.transit.key.name", "configd-root-kek",
                 "configd.kms.vault.auth.method", "token",
                 "configd.kms.vault.auth.token", "s.dev");
         KmsProvider provider = new VaultKmsProviderFactory().create(new MapConfig(m), CTX);

@@ -209,22 +209,30 @@ before touching these.
 ### Vault Transit provider
 
 Prefix `configd.kms.vault.` (module `configd-kms-vault`), used when the provider is
-`vault-transit`. All (S).
+`vault-transit`. All (S). Every key is lowercase and dotted, so each one is settable from the
+environment too: the variable is the full key uppercased with `.` → `_`, as listed.
 
-| Suffix | Default | Meaning |
-|---|---|---|
-| `.address` | required | Vault address |
-| `.transitMount` | `transit` | Transit secrets-engine mount |
-| `.transitKeyName` | required | Transit key name (note: `transitKeyName`, not `keyName`) |
-| `.namespace` | none | Vault namespace |
-| `.tls.caFile` | JDK trust | PEM CA for the Vault connection |
-| `.aadContext` | node id | Base64 AAD context bound into wrap/unwrap |
-| `.bits` | `256` | Derived-key bits (128/256/512) |
-| `.timeoutMs` | `5000` | Vault call timeout |
-| `.auth.method` | `approle` | `approle` or `token` |
-| `.auth.approle.roleId` | required for approle | AppRole role id |
-| `.auth.approle.secretId` / `.secretIdFile` | one required | AppRole secret (inline or file) |
-| `.auth.token` / `.tokenFile` | one required for token | Vault token (inline or file) |
+| Suffix | Environment variable | Default | Meaning |
+|---|---|---|---|
+| `.address` | `CONFIGD_KMS_VAULT_ADDRESS` | required | Vault address, `http(s)://host[:port][/path]`; embedded credentials are refused |
+| `.transit.mount` | `CONFIGD_KMS_VAULT_TRANSIT_MOUNT` | `transit` | Transit secrets-engine mount (may be nested, e.g. `team-a/transit`) |
+| `.transit.key.name` | `CONFIGD_KMS_VAULT_TRANSIT_KEY_NAME` | required | Transit key name |
+| `.namespace` | `CONFIGD_KMS_VAULT_NAMESPACE` | none | Vault namespace |
+| `.tls.ca.file` | `CONFIGD_KMS_VAULT_TLS_CA_FILE` | JDK trust | PEM CA for the Vault connection |
+| `.aad.context` | `CONFIGD_KMS_VAULT_AAD_CONTEXT` | node id | AAD context bound into wrap/unwrap (sent base64-encoded); a different value cannot unseal |
+| `.bits` | `CONFIGD_KMS_VAULT_BITS` | `256` | Custody-secret bits (128/256/512) |
+| `.timeout.ms` | `CONFIGD_KMS_VAULT_TIMEOUT_MS` | `5000` | End-to-end deadline for each provider operation (AppRole login plus the transit call, including reading the response body); max `300000` |
+| `.auth.method` | `CONFIGD_KMS_VAULT_AUTH_METHOD` | `approle` | `approle` or `token` |
+| `.auth.approle.role.id` | `CONFIGD_KMS_VAULT_AUTH_APPROLE_ROLE_ID` | required for approle | AppRole role id |
+| `.auth.approle.secret.id` / `.auth.approle.secret.id.file` | `CONFIGD_KMS_VAULT_AUTH_APPROLE_SECRET_ID` / `..._SECRET_ID_FILE` | one required for approle | AppRole secret id (inline or file) |
+| `.auth.token` / `.auth.token.file` | `CONFIGD_KMS_VAULT_AUTH_TOKEN` / `..._TOKEN_FILE` | one required for token | Vault token (inline or file) |
+
+Failure messages from this provider carry the request path, the HTTP status and a fixed explanation
+only; Vault's response body is never quoted, because a proxy in the path can echo the request (and
+with it the secret id, token or plaintext) back into it.
+
+A sealed-root carrier (`raft-kms-root`) records the provider that sealed it. Booting with a different
+`configd.raft.encryption.kms.provider` is refused before any KMS is contacted.
 
 ## Write admission and public-bind guard
 
