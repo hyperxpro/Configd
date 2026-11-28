@@ -203,7 +203,7 @@ before touching these.
 |---|---|---|
 | `configd.raft.encryption.enabled` | `false` | AES-256-GCM at rest (default is HMAC integrity only, plaintext values) |
 | `configd.raft.encryption.requireEncrypted` | `false` | Refuse legacy unencrypted records once the plaintext prefix is gone |
-| `configd.raft.encryption.kms.provider` | `local` | Key custody: `local` (HKDF from the signing key), `vault-transit` or `aws-kms`; unknown values fail loudly |
+| `configd.raft.encryption.kms.provider` | `local` | Key custody: `local` (HKDF from the signing key), `vault-transit`, `aws-kms` or `azure-key-vault`; unknown values fail loudly |
 | `configd.security.allowColocatedSigningKey` | `false` | Dev-only opt-out of the "signing key must live off the data volume" boot refusal |
 
 ### Vault Transit provider
@@ -345,6 +345,114 @@ built by concatenating keys and values, it answers a wrong-key `Decrypt` with `A
 answers `IncorrectKeyException`, and its key rotation does not change key material. Neither has a real
 credential chain: IRSA is exercised against the fake's STS. Validate against a real KMS key in a
 non-production account before relying on it.
+
+### Azure Key Vault provider
+
+Prefix `configd.kms.azure.` (module `configd-kms-azure`), used when the provider is `azure-key-vault`. All (S).
+Every key is lowercase and dotted, so each one is settable from the environment too.
+
+| Suffix | Environment variable | Default | Meaning |
+|---|---|---|---|
+| `.key.id` | `CONFIGD_KMS_AZURE_KEY_ID` | required | Key Vault **key** identifier, `https://<vault>.vault.azure.net/keys/<name>[/<version>]`. RSA (`RSA` or `RSA-HSM`, 2048-4096 bits) with `wrapKey` and `unwrapKey` in its key operations. A `/secrets/` identifier and a Managed HSM (`*.managedhsm.*`) are refused |
+| `.aad.context` | `CONFIGD_KMS_AZURE_AAD_CONTEXT` | boot key id | Associated data bound into every seal; a different value cannot unseal. The default is the id the server boots with (the signing-key id), which nodes sharing one signing key have in common: set it per node for a per-node binding |
+| `.timeout.ms` | `CONFIGD_KMS_AZURE_TIMEOUT_MS` | `15000` | End-to-end deadline for each provider operation: the token exchange plus every Key Vault request, retries included; max `300000` |
+| `.attempt.timeout.ms` | `CONFIGD_KMS_AZURE_ATTEMPT_TIMEOUT_MS` | half of `.timeout.ms` | Per-attempt connect, response and read timeout, so a stalled attempt leaves budget for a retry; at most `.timeout.ms` |
+| `.proxy.url` | `CONFIGD_KMS_AZURE_PROXY_URL` | none | HTTP CONNECT proxy, `http://host:port` (no credentials), for Key Vault and the token endpoints. Without it no proxy is used, whatever the JVM or `HTTPS_PROXY` say |
+| `.tls.ca.file` | `CONFIGD_KMS_AZURE_TLS_CA_FILE` | JDK trust | PEM bundle that **replaces** the trust anchors for every TLS connection the provider makes (Key Vault and Entra ID alike): for Azure Stack Hub, a TLS-inspecting egress, or an emulator |
+| `.allow.insecure.http` | `CONFIGD_KMS_AZURE_ALLOW_INSECURE_HTTP` | `false` | Accept a plain `http://` managed-identity endpoint that is neither a literal loopback host nor the IMDS address `169.254.169.254`. Logs a WARNING at boot. Strict boolean. Key Vault itself is always https: the Azure SDK never sends a bearer token over http |
+| `.managed.identity.client.id` | `CONFIGD_KMS_AZURE_MANAGED_IDENTITY_CLIENT_ID` | `AZURE_CLIENT_ID`, else system-assigned | Client id of the user-assigned managed identity to use |
+| `.challenge.resource.verification` | `CONFIGD_KMS_AZURE_CHALLENGE_RESOURCE_VERIFICATION` | `true` | The SDK's check that Key Vault's authentication challenge names a resource the vault host belongs to. `false` is accepted only for a vault on a literal loopback host (an emulator) |
+| `.identity.instance.discovery` | `CONFIGD_KMS_AZURE_IDENTITY_INSTANCE_DISCOVERY` | `true` | Microsoft Entra instance discovery (authority validation) for workload identity. `false` for a private cloud or Azure Stack authority that Microsoft's discovery service does not know |
+
+**How it works.** RSA `wrapKey` takes no associated data, so on its own it could not bind a carrier to a node the way
+the Vault and AWS providers do. Each seal therefore draws a fresh 256-bit key K, has Key Vault wrap K with
+**RSA-OAEP-256**, and seals the 32-byte custody secret locally with **AES-256-GCM** under K. The GCM associated data is
+the carrier format, the versioned key id, the wrapped K and `.aad.context`, so a carrier copied to a node with another
+context, or with any part edited or spliced, fails its integrity check. K lives in memory only for one seal or unseal
+and is wiped afterwards; the custody secret itself never leaves the process. All of this sits inside the carrier blob
+(`raft-kms-root`); the KMS SPI is unchanged. Key caching is disabled, so every wrap and unwrap is a Key Vault operation
+(audited in the vault's logs) rather than a local public-key operation. The SDK clients and the identity library are
+warmed in memory (no network) before the deadline starts, and `healthCheck` is a no-op: Key Vault has no
+unauthenticated probe, and the unseal that follows reports the same failures.
+
+**Key versions.** The carrier records the **versioned** key identifier (`kid`) Key Vault reports for the wrap, and
+unseal names exactly that version and checks that Key Vault reports it back. With an unversioned `.key.id`, each seal
+first reads the key's current version (`keys/get`) and wraps under it; with a versioned `.key.id` it wraps under that
+version and needs no read permission. A carrier sealed under another key or vault than `.key.id` is refused before any
+request, by design.
+
+**Rotation, and the version-disable hazard.** Rotating the key (manually or by a rotation policy) adds a version.
+Existing carriers keep unsealing with the version that sealed them; nodes provisioned afterwards seal under the new
+current version; the keyring term stays `1`. Configd has no online re-seal: a node's carrier names its sealing version
+for as long as that node's data lives. **Disabling or purging an old version therefore breaks every carrier sealed
+under it**, and those nodes refuse to boot (fail closed, HTTP 403 or 404 from `unwrapKey`) until the version is
+enabled again. Keep every version that any carrier names enabled (each carrier's `azureKeyId` context entry and its
+`KeyId` reference say which). Turn on soft delete and purge protection on the vault: a purged key cannot be recovered,
+and neither can the data it custodies.
+
+**Credentials** come from an explicit chain: **workload identity**, then **managed identity**. Not
+`DefaultAzureCredential`, which also tries the environment's client secret or certificate, the shared token cache and
+the developer tools (Azure CLI, PowerShell, azd, IntelliJ, VS Code); on a server any of those can turn a credential that
+was never meant for Configd into its Key Vault identity. There is deliberately no client-secret or certificate setting.
+- *Workload identity* (AKS) reads `AZURE_FEDERATED_TOKEN_FILE`, `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and
+  `AZURE_AUTHORITY_HOST`, which the workload-identity webhook injects
+  ([Microsoft Learn](https://learn.microsoft.com/en-us/azure/aks/workload-identity-overview)), as azure-core does: system
+  property first, then environment variable. The step runs only when the token file is set; a token file without the
+  tenant or client id fails the boot rather than falling through to another identity. AKS identity bindings (the token
+  proxy) are not supported.
+- *Managed identity* uses whichever source msal4j detects from the environment: App Service (`IDENTITY_ENDPOINT` +
+  `IDENTITY_HEADER`), Cloud Shell (`MSI_ENDPOINT`), Azure Arc (`IDENTITY_ENDPOINT` + `IMDS_ENDPOINT`), else IMDS.
+  Service Fabric (`IDENTITY_SERVER_THUMBPRINT`) is refused: msal4j sends that request on its own HTTP client, outside the
+  provider's proxy and deadline controls.
+
+A configured step that fails (Entra rejects the assertion, say) ends the chain. The token is requested for the
+credential's own tenant: the tenant named in Key Vault's authentication challenge is dropped, so a vault cannot steer
+which tenant the node authenticates to. Every operation logs the chain it built, for example `Azure Key Vault provider:
+credential chain workload identity (client ..., tenant ..., authority https://login.microsoftonline.com from the Azure
+public cloud default), then managed identity (IMDS at http://169.254.169.254 from the IMDS default, system-assigned)`.
+
+**Ambient endpoints.** Key Vault's address comes only from `.key.id`. Every token endpoint the SDK would take from the
+process is resolved and validated by the provider first: `AZURE_AUTHORITY_HOST` must be `https://host[:port]/`;
+`AZURE_REGIONAL_AUTHORITY_NAME` (which azure-identity reads from the process whatever configuration a credential is
+given, and which re-points the token request at a regional host) is refused; and the managed-identity endpoint
+(`IDENTITY_ENDPOINT`, `MSI_ENDPOINT`, `IMDS_ENDPOINT`, `AZURE_POD_IDENTITY_AUTHORITY_HOST`) must be https, a literal
+loopback host, or the IMDS address, else `.allow.insecure.http=true`. No user-info, query or fragment anywhere.
+The managed-identity endpoint is checked even when workload identity is configured, because it is the chain's next
+step.
+Anything else fails the boot closed, naming the source but never the value. The SDK builders are given
+`Configuration.NONE`, so `AZURE_HTTP_LOG_DETAIL_LEVEL`, `AZURE_REQUEST_*_TIMEOUT`, `AZURE_REQUEST_RETRY_COUNT`,
+`HTTPS_PROXY` and the JDK's `https.proxyHost` family have no effect.
+
+**Logging.** HTTP logging is forced to `NONE` in code: `AZURE_HTTP_LOG_DETAIL_LEVEL=body_and_headers` would otherwise
+log the wrap request, which carries K. The Azure SDK's own loggers (azure-core, azure-identity, msal4j, reactor; all
+relocated under `io.configd.kms.azure.shaded`) are switched off, because azure-core logs an HTTP failure's message,
+which quotes the response body, before throwing it. The provider's own log lines and failure messages are the
+diagnostics.
+
+**Least-privilege RBAC.** Use a vault on the Azure RBAC permission model and assign the node's identity the built-in
+**Key Vault Crypto Service Encryption User** role (`e147488a-f6f5-4113-8e2d-b22465e65bf6`) on the one key: its data
+actions are exactly `Microsoft.KeyVault/vaults/keys/read`, `.../keys/wrap/action` and `.../keys/unwrap/action`
+([Microsoft Learn](https://learn.microsoft.com/en-us/azure/role-based-access-control/built-in-roles/security#key-vault-crypto-service-encryption-user)).
+**Key Vault Crypto User** also works but adds encrypt, decrypt, sign, verify, update and backup. With a versioned
+`.key.id`, a custom role with only `wrap/action` and `unwrap/action` suffices. Scope the assignment to the key, not the
+vault.
+
+**Failure messages** carry the operation (getKey, wrapKey or unwrapKey), the HTTP status, Key Vault's error code and
+inner code only if they are ones Key Vault uses (`Forbidden/ForbiddenByRbac`, `KeyNotFound`, `BadParameter`,
+`Throttled`, ...), a request id only if it is GUID-shaped, and a fixed explanation. Service, SDK, identity-library and
+transport messages are withheld and never chained, because an echoing endpoint or proxy can put K, the wrapped key or
+the bearer token in any of them. Configured URLs are quoted as `scheme://host[:port]` only.
+
+**Tested against Lowkey Vault, not real Azure.** The provider's contract suite runs per PR against an in-process fake
+(real https, the bearer-challenge handshake, real RSA-OAEP-256 under real RSA keys, versioned key ids) with the
+workload-identity step running against an in-process Entra token endpoint, and nightly against
+[Lowkey Vault](https://github.com/nagyesta/lowkey-vault) (`nagyesta/lowkey-vault:7.4.30`). Lowkey implements
+RSA-OAEP-256 wrap and unwrap, versions and rotation, and answers the bearer challenge; it **accepts any bearer token and
+has no RBAC**, so credential and permission failures are not judged by it (the bad-credential case is rejected by the
+fake Entra endpoint instead), and it requires `encrypt`/`decrypt` in a key's operations for wrap and unwrap, which Azure
+does not. Lowkey's challenge names `localhost`, so the ITs set `.challenge.resource.verification=false`, which real
+vaults never need. Managed HSM is untested and refused. Validate against a real vault in a non-production subscription
+before relying on it.
 
 A sealed-root carrier (`raft-kms-root`) records the provider that sealed it. Booting with a different
 `configd.raft.encryption.kms.provider` - including `local`, or encryption off - is refused before any KMS
