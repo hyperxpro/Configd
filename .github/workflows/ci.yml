@@ -390,7 +390,7 @@ jobs:
           set -euo pipefail
           mvn test --no-transfer-progress \
             -pl configd-kms-vault,configd-authn-oidc,configd-server \
-            -Dtest='VaultTransitKmsIT,KeycloakOidcIT,EncryptedClusterVaultKmsIT' \
+            -Dtest='VaultTransitKmsIT,VaultTransitKmsContractIT,KeycloakOidcIT,EncryptedClusterVaultKmsIT' \
             -Dconfigd.it.containers=true \
             -Dsurefire.failIfNoSpecifiedTests=false 2>&1 | tee "$RUNNER_TEMP/container-it.log"
           . gates/lib/assert-tests-ran.sh
