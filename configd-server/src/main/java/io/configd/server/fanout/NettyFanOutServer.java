@@ -89,6 +89,9 @@ public final class NettyFanOutServer implements FanOutEndpoint {
     
     private final WatchAuthorizer authorizer;
 
+    /** The key a full_chain_verify watch's shard_bound / signed_base statements are signed with (W8-4a/b). */
+    private volatile io.configd.store.ConfigSigner chainSigner;
+
     
     private final EdgeAuthConfig edgeAuth;
 
@@ -223,6 +226,15 @@ public final class NettyFanOutServer implements FanOutEndpoint {
     
     public String transportTier() {
         return transport.tier();
+    }
+
+    /**
+     * Arms full_chain_verify's signed sub-modes (W8-4a / W8-4b) with this node's cluster signing key. Call before
+     * {@link #start()}; without it such a watch is refused {@code BAD_SUBSCRIBE}.
+     */
+    public NettyFanOutServer withChainSigner(io.configd.store.ConfigSigner signer) {
+        this.chainSigner = signer;
+        return this;
     }
 
     @Override
@@ -501,7 +513,7 @@ public final class NettyFanOutServer implements FanOutEndpoint {
             started = true;
             this.driver = new FanOutConnectionDriver(shardSources, shardReplaySources, allGids,
                     shardResolver, topologyEpoch, this, config, metrics, clock, governor, identity, roles,
-                    this::teardown, authorizer);
+                    this::teardown, authorizer).withChainSigner(chainSigner);
             metrics.onSubscriberConnected();
             connectedCounted = true;
             Thread.ofVirtual().name("edge-netty-session-" + identity)

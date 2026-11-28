@@ -102,6 +102,9 @@ public final class FanOutServer implements FanOutEndpoint {
     
     private final WatchAuthorizer authorizer;
 
+    /** The key a full_chain_verify watch's shard_bound / signed_base statements are signed with (W8-4a/b). */
+    private volatile io.configd.store.ConfigSigner chainSigner;
+
     
     private final EdgeAuthConfig edgeAuth;
 
@@ -239,6 +242,15 @@ public final class FanOutServer implements FanOutEndpoint {
     }
 
     
+    /**
+     * Arms full_chain_verify's signed sub-modes (W8-4a / W8-4b) with this node's cluster signing key. Call before
+     * {@link #start()}; without it such a watch is refused {@code BAD_SUBSCRIBE}.
+     */
+    public FanOutServer withChainSigner(io.configd.store.ConfigSigner signer) {
+        this.chainSigner = signer;
+        return this;
+    }
+
     public void start() throws IOException {
         if (!running.compareAndSet(false, true)) {
             throw new IllegalStateException("FanOutServer already started");
@@ -504,7 +516,7 @@ public final class FanOutServer implements FanOutEndpoint {
         private void startSessionThreads(String identity, Set<String> roles) {
             this.driver = new FanOutConnectionDriver(shardSources, shardReplaySources, allGids,
                     shardResolver, topologyEpoch, this, config, metrics, clock, governor, identity, roles,
-                    this::teardown, authorizer);
+                    this::teardown, authorizer).withChainSigner(chainSigner);
             metrics.onSubscriberConnected();
             connectedCounted = true;
             this.writer = Thread.ofVirtual().name("edge-writer-" + identity).unstarted(this::writerLoop);

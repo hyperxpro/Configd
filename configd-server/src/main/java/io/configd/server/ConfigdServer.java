@@ -1308,7 +1308,8 @@ public final class ConfigdServer {
                     fanOutConfig,
                     io.configd.server.fanout.FanOutServer.DEFAULT_TRANSPORT_QUEUE_FRAMES,
                     io.configd.server.fanout.FanOutServer.DEFAULT_MAX_SESSIONS,
-                    slowConsumerGovernor, fanOutMetrics, clock, watchAuthorizer, edgeAuth, edgeCertGate);
+                    slowConsumerGovernor, fanOutMetrics, clock, watchAuthorizer, edgeAuth, edgeCertGate)
+                    .withChainSigner(configSigner);
             // Fail-closed: if TLS is enabled on the CLI but the edge endpoint did not receive a
             // TlsManager, refuse to start (no plaintext edge traffic in a TLS deployment).
             if (config.tlsEnabled() && tlsManager == null) {

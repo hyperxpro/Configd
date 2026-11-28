@@ -30,13 +30,17 @@ final class WatchTargetValidator {
 
     /**
      * The recognized {@code WATCH_CREATE} flag bits: {@code full_chain_verify} (bit0),
-     * {@code prev_value} (bit1), {@code with_initial_snapshot} (bit2). A driver MUST NOT set a flag
-     * it has not negotiated, and the server fails closed on an unrecognized bit - so a flags
-     * byte with any bit outside this mask is rejected {@code BAD_SUBSCRIBE}.
+     * {@code prev_value} (bit1), {@code with_initial_snapshot} (bit2), {@code signed_base} (bit3, W8-4b),
+     * {@code shard_bound} (bit4, W8-4a). A driver MUST NOT set a flag it has not negotiated, and the server
+     * fails closed on an unrecognized bit - so a flags byte with any bit outside this mask is rejected
+     * {@code BAD_SUBSCRIBE}. A server that predates bit3/bit4 rejects them the same way, which is what lets a
+     * driver require them.
      */
     static final int KNOWN_FLAGS_MASK = EdgeFrame.WATCH_FLAG_FULL_CHAIN_VERIFY
             | EdgeFrame.WATCH_FLAG_PREV_VALUE
-            | EdgeFrame.WATCH_FLAG_WITH_INITIAL_SNAPSHOT;
+            | EdgeFrame.WATCH_FLAG_WITH_INITIAL_SNAPSHOT
+            | EdgeFrame.WATCH_FLAG_SIGNED_BASE
+            | EdgeFrame.WATCH_FLAG_SHARD_BOUND;
 
     private WatchTargetValidator() {
     }
@@ -47,6 +51,16 @@ final class WatchTargetValidator {
         if ((flags & ~KNOWN_FLAGS_MASK) != 0) {
             return "unknown WATCH_CREATE flag bit(s) set (fail-closed on unrecognized, W5-4a): 0x"
                     + Integer.toHexString(flags & 0xFF);
+        }
+        boolean fullChain = (flags & EdgeFrame.WATCH_FLAG_FULL_CHAIN_VERIFY) != 0;
+        if (!fullChain && (flags & (EdgeFrame.WATCH_FLAG_SIGNED_BASE | EdgeFrame.WATCH_FLAG_SHARD_BOUND)) != 0) {
+            return "signed_base (bit3) and shard_bound (bit4) are full_chain_verify sub-modes and require bit0"
+                    + " (W5-4a)";
+        }
+        if (fullChain && (flags & EdgeFrame.WATCH_FLAG_WITH_INITIAL_SNAPSHOT) != 0
+                && (flags & EdgeFrame.WATCH_FLAG_SIGNED_BASE) == 0) {
+            return "full_chain_verify with with_initial_snapshot requires signed_base (bit3): an unsigned base"
+                    + " state cannot be verified (W8-4b)";
         }
         if (scope < 0 || scope > MAX_SCOPE) {
             return "scope out of range (0..2): " + scope;

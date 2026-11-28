@@ -37,12 +37,32 @@ class WatchTargetValidatorTest {
         assertNull(key("/a", EdgeFrame.WATCH_FLAG_FULL_CHAIN_VERIFY), "bit0 full_chain_verify");
         assertNull(key("/a", EdgeFrame.WATCH_FLAG_PREV_VALUE), "bit1 prev_value");
         assertNull(key("/a", EdgeFrame.WATCH_FLAG_WITH_INITIAL_SNAPSHOT), "bit2 with_initial_snapshot");
-        assertNull(key("/a", 0x07), "all three known bits");
-        assertNotNull(key("/a", 0x08), "bit3 (unknown) ⇒ reject");
+        assertNull(key("/a", EdgeFrame.WATCH_FLAG_PREV_VALUE | EdgeFrame.WATCH_FLAG_WITH_INITIAL_SNAPSHOT),
+                "bit1 + bit2");
+        assertNull(key("/a", 0x1F), "all five known bits");
+        assertNull(key("/a", EdgeFrame.WATCH_FLAG_FULL_CHAIN_VERIFY | EdgeFrame.WATCH_FLAG_SIGNED_BASE),
+                "bit0 + bit3 signed_base");
+        assertNull(key("/a", EdgeFrame.WATCH_FLAG_FULL_CHAIN_VERIFY | EdgeFrame.WATCH_FLAG_SHARD_BOUND),
+                "bit0 + bit4 shard_bound");
+        assertNotNull(key("/a", 0x20), "bit5 (unknown) ⇒ reject");
         assertNotNull(key("/a", 0x80), "bit7 (unknown) ⇒ reject");
         assertNotNull(key("/a", 0xFF), "any unknown bit set ⇒ reject");
-        assertNotNull(key("/a", EdgeFrame.WATCH_FLAG_FULL_CHAIN_VERIFY | 0x08),
+        assertNotNull(key("/a", EdgeFrame.WATCH_FLAG_FULL_CHAIN_VERIFY | 0x40),
                 "a known bit mixed with an unknown bit ⇒ reject");
+    }
+
+    @Test
+    @DisplayName("signed_base / shard_bound are full_chain_verify sub-modes; fcv + initial snapshot needs bit3")
+    void fullChainVerifySubModeRules() {
+        assertNotNull(key("/a", EdgeFrame.WATCH_FLAG_SIGNED_BASE), "bit3 without bit0 ⇒ reject");
+        assertNotNull(key("/a", EdgeFrame.WATCH_FLAG_SHARD_BOUND), "bit4 without bit0 ⇒ reject");
+        assertNotNull(key("/a", EdgeFrame.WATCH_FLAG_SIGNED_BASE | EdgeFrame.WATCH_FLAG_WITH_INITIAL_SNAPSHOT),
+                "bit3 without bit0 even with bit2 ⇒ reject");
+        assertNotNull(key("/a", EdgeFrame.WATCH_FLAG_FULL_CHAIN_VERIFY | EdgeFrame.WATCH_FLAG_WITH_INITIAL_SNAPSHOT),
+                "fcv + with_initial_snapshot without signed_base ⇒ reject (an unsigned base is unverifiable)");
+        assertNotNull(key("/a", 0x07), "the old all-three-bits combination is fcv + bit2 without bit3 ⇒ reject");
+        assertNull(key("/a", EdgeFrame.WATCH_FLAG_FULL_CHAIN_VERIFY | EdgeFrame.WATCH_FLAG_WITH_INITIAL_SNAPSHOT
+                | EdgeFrame.WATCH_FLAG_SIGNED_BASE), "fcv + bit2 + bit3 ⇒ accepted");
     }
 
     @Test

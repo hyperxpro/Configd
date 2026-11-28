@@ -289,20 +289,165 @@ class MultiShardCoordinatorTest {
         assertEquals(1, created.shards().get(0).gid());
     }
 
+    private static final int FCV_SIGNED = EdgeFrame.WATCH_FLAG_FULL_CHAIN_VERIFY
+            | EdgeFrame.WATCH_FLAG_SIGNED_BASE | EdgeFrame.WATCH_FLAG_SHARD_BOUND;
+
+    private static io.configd.store.ConfigSigner newSigner() {
+        try {
+            return new io.configd.store.ConfigSigner(
+                    java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair());
+        } catch (java.security.GeneralSecurityException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static EdgeFrame.WatchCreate fcvKeyCreate(long id, String path, int flags) {
+        return new EdgeFrame.WatchCreate(id, 0, EdgeFrame.WATCH_TARGET_KEY,
+                path.getBytes(StandardCharsets.UTF_8), WatchCursor.fromNow(), flags);
+    }
+
+    private List<CommitNotification> notified() {
+        List<CommitNotification> all = new ArrayList<>();
+        out.sentOfType(EdgeFrame.Notify.class).forEach(nf -> all.addAll(nf.notifications()));
+        return all;
+    }
+
+    private EdgeFrame.WatchCanceled rejection(long watchId) {
+        return out.sentOfType(EdgeFrame.WatchCanceled.class).stream().filter(c -> c.watchId() == watchId)
+                .findFirst().orElseThrow(() -> new AssertionError("no WATCH_CANCELED for " + watchId));
+    }
+
     @Test
-    void keyTargetCarryingFullChainVerifyCoversAllShardsAndDeliversFromEach() {
+    void keyTargetCarryingFullChainVerifyCoversAllShardsAndDeliversEachShardsSignedChain() throws Exception {
         setup(3, ALLOW);
-        feed(new EdgeFrame.WatchCreate(1, 0, EdgeFrame.WATCH_TARGET_KEY,
-                "/s1/key".getBytes(StandardCharsets.UTF_8), WatchCursor.fromNow(),
-                EdgeFrame.WATCH_FLAG_FULL_CHAIN_VERIFY));
+        io.configd.store.ConfigSigner signer = newSigner();
+        driver.withChainSigner(signer);
+        feed(fcvKeyCreate(1, "/s1/key", FCV_SIGNED));
         EdgeFrame.WatchCreated created = created(1L);
         assertArrayEquals(new int[]{0, 1, 2},
                 created.shards().stream().mapToInt(EdgeFrame.ShardMode::gid).toArray(),
                 "KEY+full_chain_verify seeds and advertises every shard, not just the one its path names");
         buffers[2].publish(put(1, "/unrelated/on/shard2", "v"));
         sweep();
-        assertTrue(eventsFor(1L).stream().anyMatch(e -> e.gid() == 2),
-                "a change on a shard the literal KEY path does not name is delivered (match-all fcv)");
+        assertTrue(eventsFor(1L).isEmpty(), "never an unsigned WATCH_EVENT to a full_chain_verify watch (W5-2)");
+        List<CommitNotification> sent = notified();
+        assertEquals(1, sent.size(), "the change on a shard the KEY path does not name is delivered (match-all)");
+        CommitNotification cn = sent.get(0);
+        assertEquals(2, io.configd.distribution.wire.ChainAttestation.shardHintGid(cn.delta().nonce()));
+        assertTrue(signer.verify(io.configd.distribution.wire.ChainAttestation.shardBoundPayload(2,
+                WatchCursor.INITIAL_TOPOLOGY_EPOCH, cn.commitTimestampMillis(), cn.delta()), cn.delta().signature()),
+                "re-signed over gid 2 by this node's key (W8-4a)");
+    }
+
+    @Test
+    void fullChainVerifyOverSeveralShardsRequiresShardBound() {
+        setup(2, ALLOW);
+        driver.withChainSigner(newSigner());
+        feed(fcvKeyCreate(1, "/s0/key", EdgeFrame.WATCH_FLAG_FULL_CHAIN_VERIFY | EdgeFrame.WATCH_FLAG_SIGNED_BASE));
+        assertEquals(ErrorCode.BAD_SUBSCRIBE, rejection(1L).code(),
+                "a verbatim NOTIFY names no shard: at N>1 the gid binding is mandatory");
+        assertTrue(out.sentOfType(EdgeFrame.WatchCreated.class).isEmpty());
+        buffers[0].publish(put(1, "/s0/key", "v"));
+        sweep();
+        assertTrue(notified().isEmpty() && eventsFor(1L).isEmpty(), "zero data frames after the reject");
+    }
+
+    @Test
+    void signedSubModesWithoutASigningKeyAreRejected() {
+        setup(1, ALLOW);
+        feed(fcvKeyCreate(1, "/s0/key", FCV_SIGNED));
+        assertEquals(ErrorCode.BAD_SUBSCRIBE, rejection(1L).code());
+        assertTrue(out.sentOfType(EdgeFrame.WatchCreated.class).isEmpty());
+    }
+
+    @Test
+    void fullChainVerifyWithoutSubModesIsTheVerbatimChainAtNEquals1() {
+        setup(1, ALLOW);
+        feed(fcvKeyCreate(1, "/s0/key", EdgeFrame.WATCH_FLAG_FULL_CHAIN_VERIFY));
+        assertEquals(1, out.sentOfType(EdgeFrame.WatchCreated.class).size());
+        CommitNotification published = put(1, "/s0/other", "v");
+        buffers[0].publish(published);
+        sweep();
+        assertEquals(List.of(published), notified(), "the leader-signed delta, verbatim");
+        assertTrue(eventsFor(1L).isEmpty());
+    }
+
+    @Test
+    void aFullChainVerifyWatchNeverSharesItsConnection() {
+        setup(2, ALLOW);
+        driver.withChainSigner(newSigner());
+        feed(fullCreate(1, WatchCursor.fromNow()));
+        feed(fcvKeyCreate(2, "/s0/key", FCV_SIGNED));
+        assertEquals(ErrorCode.BAD_SUBSCRIBE, rejection(2L).code(), "fcv on a connection that already has a watch");
+
+        setup(2, ALLOW); // a fresh connection (the recording sink is shared, so ids/counts are relative)
+        driver.withChainSigner(newSigner());
+        int createdBefore = out.sentOfType(EdgeFrame.WatchCreated.class).size();
+        feed(fcvKeyCreate(11, "/s0/key", FCV_SIGNED));
+        assertEquals(createdBefore + 1, out.sentOfType(EdgeFrame.WatchCreated.class).size());
+        feed(fullCreate(12, WatchCursor.fromNow()));
+        feed(fcvKeyCreate(13, "/s0/key", FCV_SIGNED));
+        assertEquals(ErrorCode.BAD_SUBSCRIBE, rejection(12L).code(), "no second watch on an fcv connection");
+        assertEquals(ErrorCode.BAD_SUBSCRIBE, rejection(13L).code());
+        assertEquals(createdBefore + 1, out.sentOfType(EdgeFrame.WatchCreated.class).size());
+    }
+
+    @Test
+    void signedBaseAttestsEachShardsCatchUpSnapshotOverItsWholeBody() throws Exception {
+        setup(2, ALLOW);
+        io.configd.store.ConfigSigner signer = newSigner();
+        driver.withChainSigner(signer);
+        for (int g = 0; g < 2; g++) {
+            ConfigDelta signed = new ConfigDelta(2, 3, List.of(new ConfigMutation.Put("/s" + g + "/a",
+                    "a".getBytes(StandardCharsets.UTF_8))), new byte[64], 40 + g, new byte[8]);
+            buffers[g].publish(put(1, "/s" + g + "/x", "x"));
+            buffers[g].publish(put(2, "/s" + g + "/y", "y"));
+            buffers[g].publish(new CommitNotification(3, 1_003L, signed));
+            snaps[g].set(3, "/s" + g + "/a", "a", "/s" + g + "/secret-elsewhere", "z");
+        }
+        feed(fcvKeyCreate(1, "/s0/a", FCV_SIGNED | EdgeFrame.WATCH_FLAG_WITH_INITIAL_SNAPSHOT));
+        for (int i = 0; i < 4; i++) {
+            sweep();
+        }
+        for (int g = 0; g < 2; g++) {
+            int gid = g;
+            List<EdgeFrame.WatchSnapshotChunk> chunks = out.sentOfType(EdgeFrame.WatchSnapshotChunk.class).stream()
+                    .filter(c -> c.gid() == gid).toList();
+            assertFalse(chunks.isEmpty(), "shard " + g + " sent a catch-up snapshot");
+            java.io.ByteArrayOutputStream body = new java.io.ByteArrayOutputStream();
+            for (EdgeFrame.WatchSnapshotChunk c : chunks) {
+                body.write(c.bytes());
+            }
+            byte[] bytes = body.toByteArray();
+            io.configd.distribution.wire.EdgeSnapshotCodec.Parsed parsed =
+                    io.configd.distribution.wire.EdgeSnapshotCodec.deserializeWithTrailer(bytes);
+            io.configd.distribution.wire.ChainAttestation.BaseAttestation a = parsed.baseAttestation();
+            assertEquals(gid, a.gid());
+            assertEquals(3L, a.snapshotSeq());
+            assertEquals(WatchCursor.INITIAL_TOPOLOGY_EPOCH, a.topologyEpoch());
+            assertEquals(40L + g, a.signingEpoch(), "the epoch of the retained delta that produced seq 3");
+            assertEquals(2, parsed.snapshot().size(), "match-all: the whole shard, not the KEY target");
+            assertTrue(signer.verify(a.signingPayload(io.configd.distribution.wire.ChainAttestation
+                    .sha256Prefix(bytes, parsed.trailerStart())), a.signature()), "W8-4b attestation verifies");
+        }
+    }
+
+    @Test
+    void withoutSignedBaseTheCatchUpBodyIsByteIdenticalToTheTrailerLessSerializer() throws Exception {
+        setup(1, ALLOW);
+        buffers[0].publish(put(1, "/s0/x", "x"));
+        snaps[0].set(1, "/s0/x", "x");
+        feed(new EdgeFrame.WatchCreate(1, 0, EdgeFrame.WATCH_TARGET_FULL, new byte[0], WatchCursor.fromNow(),
+                EdgeFrame.WATCH_FLAG_WITH_INITIAL_SNAPSHOT));
+        for (int i = 0; i < 3; i++) {
+            sweep();
+        }
+        java.io.ByteArrayOutputStream body = new java.io.ByteArrayOutputStream();
+        for (EdgeFrame.WatchSnapshotChunk c : out.sentOfType(EdgeFrame.WatchSnapshotChunk.class)) {
+            body.write(c.bytes());
+        }
+        assertArrayEquals(io.configd.distribution.wire.EdgeSnapshotCodec.serialize(snaps[0].get()),
+                body.toByteArray(), "no bit3 => no trailer, the body is exactly as before");
     }
 
     @Test

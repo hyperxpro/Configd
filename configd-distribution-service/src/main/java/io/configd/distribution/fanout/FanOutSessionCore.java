@@ -68,6 +68,16 @@ public final class FanOutSessionCore {
         CLOSED
     }
 
+    /**
+     * Rewrites a serialized catch-up snapshot body before it is chunked. The one installed decorator is the
+     * {@code signed_base} watch's base attestation (RFC 02 W8-4b), which appends the F7-2 TLV trailer; with no
+     * decorator the body is the trailer-less {@link EdgeSnapshotCodec#serialize} output, byte-identical to before.
+     */
+    @FunctionalInterface
+    interface SnapshotBodyDecorator {
+        byte[] decorate(ReplaySource.Replay replay, byte[] body) throws Exception;
+    }
+
     private final CommitNotificationSource source;
     private final ReplaySource replaySource;
     private final TransportSink sink;
@@ -76,6 +86,9 @@ public final class FanOutSessionCore {
     private final Clock clock;
 
     private final Consumer<DemotionEvent> demotionListener;
+
+    /** Session-thread-only; null = no decoration. */
+    private SnapshotBodyDecorator snapshotBodyDecorator;
 
     private SessionState state = SessionState.STREAMING;
     private boolean subscribed;
@@ -189,6 +202,11 @@ public final class FanOutSessionCore {
         this.demotionListener = demotionListener;
     }
 
+
+    /** Installs the catch-up body decorator (session thread, before the first snapshot transfer). */
+    void setSnapshotBodyDecorator(SnapshotBodyDecorator decorator) {
+        this.snapshotBodyDecorator = decorator;
+    }
 
     /**
      * Handles the edge's {@code SUBSCRIBE} and emits {@code SUBSCRIBE_OK}. The session
@@ -552,6 +570,16 @@ public final class FanOutSessionCore {
                 return true;
             }
             byte[] body = EdgeSnapshotCodec.serialize(replay.snapshot());
+            if (snapshotBodyDecorator != null) {
+                try {
+                    body = snapshotBodyDecorator.decorate(replay, body);
+                } catch (Exception e) {
+                    // An unattestable base must not go out unattested; the driver re-bootstraps on reconnect.
+                    catchupSnapshotOwed = false;
+                    closeWith(ErrorCode.GAP_UNRECOVERABLE, "snapshot attestation failed: " + e.getMessage());
+                    return true;
+                }
+            }
             pendingTransfer = new PendingSnapshotTransfer(replay.seq(),
                     EdgeSnapshotCodec.chunk(body, snapshotChunkBytes()), body.length);
         }

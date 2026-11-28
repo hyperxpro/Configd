@@ -1,11 +1,15 @@
 package io.configd.distribution.fanout;
 
 import io.configd.common.Clock;
+import io.configd.distribution.CommitNotification;
 import io.configd.distribution.CommitNotificationSource;
 import io.configd.distribution.ReplaySource;
+import io.configd.distribution.wire.ChainAttestation;
 import io.configd.distribution.wire.EdgeFrame;
+import io.configd.distribution.wire.EdgeSnapshotCodec;
 import io.configd.distribution.wire.ErrorCode;
 import io.configd.distribution.wire.WatchCursor;
+import io.configd.store.ConfigSigner;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -144,6 +148,19 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
 
     /** The per-connection watch table (session-thread-confined). */
     private final WatchRegistry watchRegistry;
+
+    /**
+     * The cluster signing key this serving node re-signs with for a {@code full_chain_verify} watch's
+     * {@code shard_bound} deltas and {@code signed_base} attestations (W8-4a / W8-4b), or {@code null}: such a watch
+     * is then refused {@code BAD_SUBSCRIBE}. Set once by the transport before the session thread starts.
+     */
+    private ConfigSigner chainSigner;
+
+    /**
+     * Session-thread-only: the connection's first watch was {@code full_chain_verify}, so the connection is
+     * dedicated to it - its signed chain, drain position and snapshot attestation belong to that one watch.
+     */
+    private boolean fullChainConnection;
 
     private final Map<Integer, FanOutSessionCore> cores = new LinkedHashMap<>();
 
@@ -325,6 +342,15 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
                 Math.min(1_000L, governor.config().queueWarnWindowMs() / 2));
         this.warnThreshold = config.queueWarnThresholdFrames();
         this.lastAckSeen = cores.get(primaryGid).lastAckedSeq();
+    }
+
+    /**
+     * Installs the signing key for {@code full_chain_verify} sub-modes (W8-4a / W8-4b). Must be called before the
+     * session loop starts (the transport calls it right after construction); {@code null} leaves them refused.
+     */
+    public FanOutConnectionDriver withChainSigner(ConfigSigner signer) {
+        this.chainSigner = signer;
+        return this;
     }
 
     private void buildCore(int g) {
@@ -630,10 +656,19 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
             }
         }
 
+        // (3d) full_chain_verify (W8-4a): the connection's shard drains stream their whole signed chain to that
+        // one watch, so it must be the only watch on its connection; its signed sub-modes need this node's key;
+        // and at N>1 the verbatim leader-signed NOTIFY names no shard, so the gid binding (bit4) is mandatory.
+        String fullChainError = fullChainAdmissionError(create, target);
+        if (fullChainError != null) {
+            rejectWatch(watchId, ErrorCode.BAD_SUBSCRIBE, fullChainError);
+            return;
+        }
+
         // (4) register with the target-driven covered set, then seed all cores or ack a subsequent
         // watch. Coverage is shardIds()-driven (never cursor-inferred): a KEY covers one shard, a
-        // PREFIX/FULL scatters to all.
-        int[] coveredGids = coveredGidsFor(target);
+        // PREFIX/FULL scatters to all. A full_chain_verify watch is match-all, so it covers every shard.
+        int[] coveredGids = target.fullChainVerify() ? allGids.clone() : coveredGidsFor(target);
         watchRegistry.register(new WatchRegistry.WatchEntry(
                 watchId, edgeIdentity, edgeRoles, target, coveredGids,
                 startCursorS(create.cursor(), primaryGid), create.flags()));
@@ -641,6 +676,10 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
             coreSubscribed = true;
             lastReauthVersion = versionAtCreate;
             materializeAllCores();
+            if (target.fullChainVerify()) {
+                fullChainConnection = true;
+                armFullChain(create);
+            }
             seedAllCores(create, target, coveredGids);
             emitCoalescedWatchCreated(watchId, coveredGids);
         } else {
@@ -649,6 +688,75 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
             // positions need a separate connection (the single-shared-drain boundary).
             emitSubsequentWatchCreated(watchId, coveredGids);
         }
+    }
+
+    private String fullChainAdmissionError(EdgeFrame.WatchCreate create, WatchTarget target) {
+        if (fullChainConnection) {
+            return "this connection is dedicated to a full_chain_verify watch (W8-4a); open another connection";
+        }
+        if (!target.fullChainVerify()) {
+            return null;
+        }
+        if (coreSubscribed) {
+            return "a full_chain_verify watch must be the only watch on its connection (W8-4a); open a new"
+                    + " connection for it";
+        }
+        if ((create.signedBase() || create.shardBound()) && chainSigner == null) {
+            return "this serving node has no signing key: signed_base / shard_bound are unavailable (W8-4a)";
+        }
+        if (allGids.length > 1 && !create.shardBound()) {
+            return "full_chain_verify over " + allGids.length + " shards requires shard_bound (bit4): a verbatim"
+                    + " NOTIFY carries no shard id and one key signs every shard (W8-4a)";
+        }
+        return null;
+    }
+
+    /** Wires every shard leg of a full_chain_verify watch to this node's key (W8-4a) and base attestor (W8-4b). */
+    private void armFullChain(EdgeFrame.WatchCreate create) {
+        for (int g : allGids) {
+            sinks.get(g).setChainSigning(chainSigner, topologyEpoch);
+            if (create.signedBase()) {
+                cores.get(g).setSnapshotBodyDecorator(baseAttestor(g));
+            }
+        }
+    }
+
+    /**
+     * The W8-4b attestor for shard {@code g}: signs {@code (gid, topologyEpoch, snapshotSeq, signingEpoch,
+     * commitTs, SHA-256(body))} and appends it as snapshot-trailer TLV 0x0002. The body is the whole shard
+     * (a full_chain_verify target is match-all, so {@link FilteringReplaySource} passes it through unfiltered).
+     */
+    private FanOutSessionCore.SnapshotBodyDecorator baseAttestor(int g) {
+        ConfigSigner signer = chainSigner;
+        return (replay, body) -> {
+            long seq = replay.seq();
+            long signingEpoch = signingEpochAt(g, seq);
+            long commitTs = replay.snapshot().timestamp();
+            byte[] payload = ChainAttestation.BaseAttestation.signingPayload(g, topologyEpoch, seq, signingEpoch,
+                    commitTs, ChainAttestation.sha256Prefix(body, body.length));
+            return EdgeSnapshotCodec.appendBaseAttestation(body, new ChainAttestation.BaseAttestation(
+                    g, topologyEpoch, seq, signingEpoch, commitTs, signer.sign(payload)));
+        };
+    }
+
+    /**
+     * The signing epoch of shard {@code g}'s delta that produced {@code seq}, read from the shard's own buffer, or
+     * 0 when it is no longer retained. The attested value is a floor for the driver's high-water, so an unknown
+     * epoch is reported as 0 rather than approximated: a value above the true one would make the driver reject the
+     * next genuine delta. Reading the state machine's live counter instead would race its sign-then-apply order.
+     */
+    private long signingEpochAt(int g, long seq) {
+        if (seq <= 0) {
+            return 0L;
+        }
+        if (sources.get(g).readSince(seq - 1) instanceof CommitNotificationSource.Result.Ok ok
+                && !ok.notifications().isEmpty()) {
+            CommitNotification first = ok.notifications().get(0);
+            if (first.seq() == seq) {
+                return first.delta().epoch();
+            }
+        }
+        return 0L;
     }
 
     /**

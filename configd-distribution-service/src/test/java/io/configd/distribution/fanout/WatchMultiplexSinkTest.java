@@ -43,14 +43,19 @@ class WatchMultiplexSinkTest {
     }
 
     private void singleWatch(WatchTarget target, int gid) {
+        singleWatch(target, gid, 0, null);
+    }
+
+    private void singleWatch(WatchTarget target, int gid, int flags, io.configd.store.ConfigSigner signer) {
         registry = new WatchRegistry();
         buffer = new FanOutBuffer(64);
         WatchMultiplexSink sink = new WatchMultiplexSink(out, registry, gid, coord);
         core = new FanOutSessionCore(buffer, snapshotAt(0), sink, FanOutConfig.defaults(),
                 FanOutSessionMetrics.NOOP, clock);
         sink.setWatchConnection(true);
+        sink.setChainSigning(signer, 1L);
         registry.register(new WatchRegistry.WatchEntry(1L, "edge", Set.of(), target,
-                new int[]{gid}, 0L, 0));
+                new int[]{gid}, 0L, flags));
         sink.setSnapshotOwner(1L);
         core.onSubscribe(new EdgeFrame.Subscribe(true, List.of(), 0L, -1L, "edge"));
     }
@@ -80,13 +85,60 @@ class WatchMultiplexSinkTest {
     }
 
     @Test
-    void fullChainVerifyTargetMatchesAllKeysLikeFull() {
-        // A root-gated full_chain_verify watch is served as the full key stream: matches()
-        // short-circuits to all keys regardless of the nominal targetKind.
+    void fullChainVerifyForwardsTheSignedNotifyVerbatimNeverAWatchEvent() {
+        // W5-2 / W8-4a: a full_chain_verify watch receives the shard's signed chain as NOTIFY, unfiltered (match-all
+        // regardless of the nominal KEY target) - never the unsigned, edge-filtered WATCH_EVENT the driver rejects.
         singleWatch(new WatchTarget(0, EdgeFrame.WATCH_TARGET_KEY, "/app/db/host", true));
+        CommitNotification published = threeKeys(1);
+        buffer.publish(published);
+        core.tick(clock.now());
+        assertTrue(out.sentOfType(EdgeFrame.WatchEvent.class).isEmpty(), "no unsigned WATCH_EVENT");
+        List<EdgeFrame.Notify> notifies = out.sentOfType(EdgeFrame.Notify.class);
+        assertEquals(1, notifies.size());
+        assertEquals(List.of(published), notifies.get(0).notifications(), "byte-for-byte the leader's delta");
+    }
+
+    @Test
+    void shardBoundReSignsEveryDeltaOverItsGidAndKeepsEverySignedField() throws Exception {
+        java.security.KeyPair kp = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        io.configd.store.ConfigSigner signer = new io.configd.store.ConfigSigner(kp);
+        singleWatch(new WatchTarget(0, EdgeFrame.WATCH_TARGET_FULL, "", true), 3,
+                EdgeFrame.WATCH_FLAG_FULL_CHAIN_VERIFY | EdgeFrame.WATCH_FLAG_SHARD_BOUND, signer);
+        CommitNotification a = threeKeys(1);
+        CommitNotification b = put(2, "/x", "y");
+        buffer.publish(a);
+        buffer.publish(b);
+        core.tick(clock.now());
+        assertTrue(out.sentOfType(EdgeFrame.WatchEvent.class).isEmpty());
+        List<CommitNotification> sent = new ArrayList<>();
+        out.sentOfType(EdgeFrame.Notify.class).forEach(n -> sent.addAll(n.notifications()));
+        assertEquals(2, sent.size());
+        for (int i = 0; i < 2; i++) {
+            CommitNotification orig = i == 0 ? a : b;
+            CommitNotification got = sent.get(i);
+            assertEquals(orig.seq(), got.seq());
+            assertEquals(orig.commitTimestampMillis(), got.commitTimestampMillis());
+            assertEquals(orig.delta().fromVersion(), got.delta().fromVersion());
+            assertEquals(orig.delta().toVersion(), got.delta().toVersion());
+            assertEquals(orig.delta().epoch(), got.delta().epoch());
+            assertEquals(orig.delta().mutations(), got.delta().mutations());
+            assertEquals(3, io.configd.distribution.wire.ChainAttestation.shardHintGid(got.delta().nonce()));
+            assertTrue(signer.verify(io.configd.distribution.wire.ChainAttestation.shardBoundPayload(3, 1L,
+                    got.commitTimestampMillis(), got.delta()), got.delta().signature()), "verifies for gid 3");
+            assertFalse(signer.verify(io.configd.distribution.wire.ChainAttestation.shardBoundPayload(0, 1L,
+                    got.commitTimestampMillis(), got.delta()), got.delta().signature()), "and for no other gid");
+        }
+    }
+
+    @Test
+    void shardBoundWithoutASigningKeyEndsTheWatchRatherThanForwardUnsigned() {
+        singleWatch(new WatchTarget(0, EdgeFrame.WATCH_TARGET_FULL, "", true), 0,
+                EdgeFrame.WATCH_FLAG_FULL_CHAIN_VERIFY | EdgeFrame.WATCH_FLAG_SHARD_BOUND, null);
         buffer.publish(threeKeys(1));
         core.tick(clock.now());
-        assertEquals(List.of("/app/db/host", "/app/db/port", "/app/web/port"), changedKeys(onlyEvent()));
+        assertTrue(out.sentOfType(EdgeFrame.Notify.class).isEmpty(), "nothing unbound leaks");
+        assertTrue(out.sentOfType(EdgeFrame.WatchEvent.class).isEmpty());
+        assertEquals(1, out.sentOfType(EdgeFrame.WatchCanceled.class).size(), "the watch is ended loudly");
     }
 
     @Test

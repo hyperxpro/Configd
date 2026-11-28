@@ -123,11 +123,12 @@ class RealHashCompletenessTest {
     void keyWatchCarryingFullChainVerifyCoversEveryShardOverTheRealResolver() {
         setup();
         // A KEY target with the full_chain_verify flag matches every key and is root-authorized, so
-        // the real ShardMapResolver must scatter it to ALL shards - never the single shard its path
-        // hashes to (which would silently miss the other shards' state).
+        // it must cover ALL shards - never the single shard its path hashes to (which would silently
+        // miss the other shards' state). At N>1 it must also negotiate shard_bound (W8-4a).
+        driver.withChainSigner(signer);
         driver.onInboundFrame(new EdgeFrame.WatchCreate(1, 0, EdgeFrame.WATCH_TARGET_KEY,
                 "/app/db/host".getBytes(StandardCharsets.UTF_8), WatchCursor.fromNow(),
-                EdgeFrame.WATCH_FLAG_FULL_CHAIN_VERIFY));
+                EdgeFrame.WATCH_FLAG_FULL_CHAIN_VERIFY | EdgeFrame.WATCH_FLAG_SHARD_BOUND));
         driver.drainInboundCommands();
 
         EdgeFrame.WatchCreated created = out.frames().stream()
@@ -141,10 +142,37 @@ class RealHashCompletenessTest {
             buffers[g].publish(put(1, keyHashingTo(g), "v"));
         }
         driver.sweep(clock.currentTimeMillis());
+        assertTrue(out.events().isEmpty(), "never an unsigned WATCH_EVENT to a full_chain_verify watch (W5-2)");
+        java.util.Set<Integer> shardsSeen = new java.util.HashSet<>();
+        for (EdgeFrame f : out.frames()) {
+            if (f instanceof EdgeFrame.Notify n) {
+                for (CommitNotification cn : n.notifications()) {
+                    int gid = io.configd.distribution.wire.ChainAttestation.shardHintGid(cn.delta().nonce());
+                    try {
+                        assertTrue(signer.verify(io.configd.distribution.wire.ChainAttestation.shardBoundPayload(
+                                gid, WatchCursor.INITIAL_TOPOLOGY_EPOCH, cn.commitTimestampMillis(), cn.delta()),
+                                cn.delta().signature()), "shard " + gid + " delta is bound to its real gid");
+                    } catch (java.security.GeneralSecurityException e) {
+                        throw new AssertionError(e);
+                    }
+                    shardsSeen.add(gid);
+                }
+            }
+        }
         for (int g = 0; g < N; g++) {
-            int shard = g;
-            assertTrue(out.events().stream().anyMatch(e -> e.gid() == shard),
-                    "shard " + shard + " change delivered under KEY+full_chain_verify (match-all)");
+            assertTrue(shardsSeen.contains(g),
+                    "shard " + g + " change delivered under KEY+full_chain_verify (match-all)");
+        }
+    }
+
+    private final io.configd.store.ConfigSigner signer = newSigner();
+
+    private static io.configd.store.ConfigSigner newSigner() {
+        try {
+            return new io.configd.store.ConfigSigner(
+                    java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair());
+        } catch (java.security.GeneralSecurityException e) {
+            throw new AssertionError(e);
         }
     }
 
