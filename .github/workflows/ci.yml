@@ -18,7 +18,8 @@ on:
 permissions:
   contents: read
 
-# Scoped to pull_request only so push-to-main and the nightly schedule always run to completion.
+# Only pull_request runs cancel an in-progress run. GitHub still keeps one pending run per group, so a
+# burst of pushes (or a dispatch right after a push) supersedes the pending one; the newest always runs.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -38,6 +39,13 @@ jobs:
           java-version: ${{ matrix.java }}
           distribution: 'corretto'
           cache: maven
+      # setup-java's maven cache covers ~/.m2/repository only; without this every job downloads Maven itself
+      # from Central through the wrapper, so a Central blip fails gates that have nothing to do with it.
+      - name: Cache the Maven wrapper distribution
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/.m2/wrapper
+          key: mvnw-${{ hashFiles('.mvn/wrapper/maven-wrapper.properties') }}
 
       - name: Build and unit test
         run: mvn clean install --no-transfer-progress -Dmaven.test.failure.ignore=false
@@ -183,6 +191,11 @@ jobs:
           java-version: '25'
           distribution: 'corretto'
           cache: maven
+      - name: Cache the Maven wrapper distribution
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/.m2/wrapper
+          key: mvnw-${{ hashFiles('.mvn/wrapper/maven-wrapper.properties') }}
 
       - name: Set up Go (builds the Porcupine linearizability checker)
         if: ${{ matrix.needs_go }}
@@ -229,6 +242,11 @@ jobs:
           java-version: '25'
           distribution: 'corretto'
           cache: maven
+      - name: Cache the Maven wrapper distribution
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/.m2/wrapper
+          key: mvnw-${{ hashFiles('.mvn/wrapper/maven-wrapper.properties') }}
 
       - name: Run security gate (push/PR subset; CVE/secret/full-repro skipped)
         if: github.event_name != 'schedule' && github.event.inputs.run_full_nightly != 'true'
@@ -341,6 +359,11 @@ jobs:
           java-version: '25'
           distribution: 'corretto'
           cache: maven
+      - name: Cache the Maven wrapper distribution
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/.m2/wrapper
+          key: mvnw-${{ hashFiles('.mvn/wrapper/maven-wrapper.properties') }}
 
       - name: Set up Go (builds the Porcupine linearizability checker)
         uses: actions/setup-go@v5.6.0
@@ -379,6 +402,11 @@ jobs:
           java-version: '25'
           distribution: 'corretto'
           cache: maven
+      - name: Cache the Maven wrapper distribution
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/.m2/wrapper
+          key: mvnw-${{ hashFiles('.mvn/wrapper/maven-wrapper.properties') }}
 
       - name: Build everything (skip tests; the IT step runs the container tests)
         run: mvn install -DskipTests --no-transfer-progress
