@@ -264,7 +264,7 @@ Every key is lowercase and dotted, so each one is settable from the environment 
 | `.proxy.url` | `CONFIGD_KMS_AWS_PROXY_URL` | none | HTTP CONNECT proxy, `http://host:port` (no credentials). Without it, no proxy is used, whatever the JVM or environment say |
 | `.timeout.ms` | `CONFIGD_KMS_AWS_TIMEOUT_MS` | `10000` | End-to-end deadline for each provider operation: credential resolution plus the KMS call with all retries; max `300000` |
 | `.attempt.timeout.ms` | `CONFIGD_KMS_AWS_ATTEMPT_TIMEOUT_MS` | half of `.timeout.ms` | Per-attempt limit (also the connect and read timeout), so a stalled attempt leaves budget for a retry; at most `.timeout.ms` |
-| `.aad.context` | `CONFIGD_KMS_AWS_AAD_CONTEXT` | node id | Value of the EncryptionContext `{"configd:node": <value>}` bound into every seal; a different value cannot unseal |
+| `.aad.context` | `CONFIGD_KMS_AWS_AAD_CONTEXT` | boot key id | Value of the EncryptionContext `{"configd:node": <value>}` bound into every seal; a different value cannot unseal. The default is the id the server boots with (the signing-key id), which nodes sharing one signing key have in common: set it per node for a per-node binding |
 
 **How it works.** On first boot the provider draws a 32-byte custody secret from `SecureRandom` and seals it
 with `Encrypt`; the carrier records the **key ARN that `Encrypt` reports**, never the alias. Every later boot
@@ -275,19 +275,32 @@ the IAM policy to two actions. `healthCheck` is a no-op: KMS has no unauthentica
 that follows reports the same failures. The SDK clients are built and warmed (in memory, no network) before
 the deadline starts, so `.timeout.ms` measures the network, not a cold JVM's class initialisation.
 
+**Ambient endpoint overrides.** With `.endpoint` unset, the AWS SDK would otherwise send to an endpoint taken
+from its surroundings, in this order: the system properties `aws.endpointUrlKms` then `aws.endpointUrl`, the
+environment variables `AWS_ENDPOINT_URL_KMS` then `AWS_ENDPOINT_URL`, the shared config file's `[services ...]`
+section (`kms = endpoint_url = ...`), then the profile properties `kms.endpoint_url` and `endpoint_url`; none of
+them when `aws.ignoreConfiguredEndpointUrls` / `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS` / the profile's
+`ignore_configured_endpoint_urls` is `true`. The provider resolves that endpoint itself, applies exactly the
+`.endpoint` rules to it (https or literal loopback, else `.allow.insecure.http=true`; no user-info, query or
+fragment), and passes it to the SDK explicitly; anything else fails the boot closed, naming the source but never
+the value. The IRSA STS client gets the same treatment for `aws.endpointUrlSts` / `AWS_ENDPOINT_URL_STS` /
+`sts.endpoint_url`. Every operation logs the endpoint it uses and where it came from, for example
+`AWS KMS provider: KMS endpoint https://vpce-0abc.kms.eu-west-1.vpce.amazonaws.com (from environment variable
+AWS_ENDPOINT_URL_KMS)`. A configured `.endpoint` always wins.
+
 **Credentials** come from the SDK default chain, in its order: JVM system properties
 (`aws.accessKeyId` / `aws.secretAccessKey`), environment (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` /
 `AWS_SESSION_TOKEN`), web identity (IRSA: `AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN`), the shared profile
 (`AWS_PROFILE`), the container credential endpoint (ECS / EKS Pod Identity), then EC2 instance metadata. There
 is deliberately no Configd setting for an access key: prefer IRSA or an instance or task role, so no long-lived
 key sits in Configd's configuration. The web-identity step's STS call uses the provider's own HTTP client, so
-it honours the same deadline and proxy rules (and `AWS_ENDPOINT_URL_STS` for a regional or VPC STS endpoint).
+it honours the same deadline, proxy and endpoint rules (an `AWS_ENDPOINT_URL_STS` for a regional or VPC STS endpoint is validated as above).
 A profile that itself assumes a role or uses SSO builds its STS/SSO client through the SDK defaults, which do
 honour JVM proxy settings; use IRSA or a role-bearing runtime instead.
 
 **Least-privilege IAM.** The node's principal needs exactly `kms:Encrypt` and `kms:Decrypt` on the one key
 (no `kms:DescribeKey`, no `kms:GenerateDataKey`). Pin the EncryptionContext so the role can only seal and
-unseal Configd custody secrets, and, with one role per node, only its own:
+unseal Configd custody secrets, and, with one role per node and a per-node `.aad.context`, only its own:
 
 ```json
 {
@@ -299,7 +312,7 @@ unseal Configd custody secrets, and, with one role per node, only its own:
     "Resource": "arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab",
     "Condition": {
       "StringEquals": {
-        "kms:EncryptionContext:configd:node": "<this node's aad.context, the node id by default>",
+        "kms:EncryptionContext:configd:node": "<this node's aad.context>",
         "kms:EncryptionAlgorithm": "SYMMETRIC_DEFAULT"
       },
       "ForAllValues:StringEquals": { "kms:EncryptionContextKeys": ["configd:node"] }
