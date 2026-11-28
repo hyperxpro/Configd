@@ -150,11 +150,19 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
     private final WatchRegistry watchRegistry;
 
     /**
-     * The cluster signing key this serving node re-signs with for a {@code full_chain_verify} watch's
-     * {@code shard_bound} deltas and {@code signed_base} attestations (W8-4a / W8-4b), or {@code null}: such a watch
-     * is then refused {@code BAD_SUBSCRIBE}. Set once by the transport before the session thread starts.
+     * This serving node's signing role for a {@code full_chain_verify} watch's shard-bound deltas, base attestations
+     * and signed progress (W8-4a / W8-4b / W8-4c), or {@code null}: such a watch is then refused
+     * {@code BAD_SUBSCRIBE}. Set once by the transport before the session thread starts.
      */
-    private ConfigSigner chainSigner;
+    private ServingNodeSigner chainSigner;
+
+    /** The default cadence of W8-4c signed progress, per covered shard, idle or not. */
+    public static final long DEFAULT_SIGNED_PROGRESS_INTERVAL_MS = 1_000L;
+
+    private long signedProgressIntervalMs = DEFAULT_SIGNED_PROGRESS_INTERVAL_MS;
+
+    /** Session-thread-only: when the next signed progress round is due. */
+    private long nextSignedProgressMillis = Long.MIN_VALUE;
 
     /**
      * Session-thread-only: the connection's first watch was {@code full_chain_verify}, so the connection is
@@ -349,7 +357,21 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
      * session loop starts (the transport calls it right after construction); {@code null} leaves them refused.
      */
     public FanOutConnectionDriver withChainSigner(ConfigSigner signer) {
+        return withChainSigner(signer == null ? null : new ServingNodeSigner(signer));
+    }
+
+    /** As {@link #withChainSigner(ConfigSigner)}, sharing one signer (and its signature cache) across connections. */
+    public FanOutConnectionDriver withChainSigner(ServingNodeSigner signer) {
         this.chainSigner = signer;
+        return this;
+    }
+
+    /** Sets the W8-4c signed progress cadence (before the session loop starts). */
+    public FanOutConnectionDriver withSignedProgressIntervalMs(long intervalMs) {
+        if (intervalMs <= 0) {
+            throw new IllegalArgumentException("signed progress interval must be positive: " + intervalMs);
+        }
+        this.signedProgressIntervalMs = intervalMs;
         return this;
     }
 
@@ -701,12 +723,14 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
             return "a full_chain_verify watch must be the only watch on its connection (W8-4a); open a new"
                     + " connection for it";
         }
-        if ((create.signedBase() || create.shardBound()) && chainSigner == null) {
-            return "this serving node has no signing key: signed_base / shard_bound are unavailable (W8-4a)";
+        // bit0 alone is the pre-W8-4a legacy mode with none of its guarantees; no in-repo caller uses it, so it is
+        // refused rather than served without the protection a full_chain_verify watch exists for (W5-4a).
+        if (!create.signedBase() || !create.shardBound() || !create.signedProgress()) {
+            return "full_chain_verify requires signed_base (bit3), shard_bound (bit4) and signed_progress (bit5);"
+                    + " the legacy bit0-only mode is refused (W5-4a)";
         }
-        if (allGids.length > 1 && !create.shardBound()) {
-            return "full_chain_verify over " + allGids.length + " shards requires shard_bound (bit4): a verbatim"
-                    + " NOTIFY carries no shard id and one key signs every shard (W8-4a)";
+        if (chainSigner == null) {
+            return "this serving node has no signing key: full_chain_verify is unavailable (W8-4a)";
         }
         return null;
     }
@@ -727,7 +751,7 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
      * (a full_chain_verify target is match-all, so {@link FilteringReplaySource} passes it through unfiltered).
      */
     private FanOutSessionCore.SnapshotBodyDecorator baseAttestor(int g) {
-        ConfigSigner signer = chainSigner;
+        ServingNodeSigner signer = chainSigner;
         return (replay, body) -> {
             long seq = replay.seq();
             // The state machine's epoch is exact and never 0 for a non-empty signed shard; the buffer may have
@@ -1164,6 +1188,54 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
             if (core.state() == FanOutSessionCore.SessionState.CLOSED) {
                 return;
             }
+        }
+        maybeEmitSignedProgress(nowMillis);
+    }
+
+    /**
+     * W8-4c: every {@link #signedProgressIntervalMs}, sends the full_chain_verify watch one signed progress statement
+     * per covered shard, idle or not. {@code latestSeq} is the shard's DRAINED cursor - every delta up to it was
+     * already offered to the transport ahead of this frame, so it never claims a commit the watch has not been sent
+     * (the W5-7 no-silent-gap clamp). A shard mid catch-up is skipped until its snapshot is fully on the wire. The
+     * statement is bound to the watch_id, which the driver picked at random as its client nonce.
+     */
+    private void maybeEmitSignedProgress(long nowMillis) {
+        if (!fullChainConnection || chainSigner == null || nowMillis < nextSignedProgressMillis) {
+            return;
+        }
+        WatchRegistry.WatchEntry entry = null;
+        for (WatchRegistry.WatchEntry e : watchRegistry.liveEntries()) {
+            entry = e;
+        }
+        if (entry == null || (entry.flags() & EdgeFrame.WATCH_FLAG_SIGNED_PROGRESS) == 0) {
+            return;
+        }
+        boolean sent = false;
+        for (int g : entry.coveredGids()) {
+            FanOutSessionCore core = cores.get(g);
+            if (core == null || core.state() != FanOutSessionCore.SessionState.STREAMING) {
+                continue;
+            }
+            long latest = Math.max(0L, core.cursor());
+            long epoch = signingEpochAt(g, latest);
+            byte[] sig;
+            try {
+                sig = chainSigner.sign(ChainAttestation.SignedProgress.signingPayload(g, topologyEpoch, latest, epoch,
+                        nowMillis, entry.watchId()));
+            } catch (java.security.GeneralSecurityException | RuntimeException e) {
+                LOG.warning("signed progress not sent for shard " + g + ": " + e.getMessage());
+                continue;
+            }
+            byte[] body = new ChainAttestation.SignedProgress(latest, epoch, nowMillis, sig).encodeValue();
+            if (!transportSink.offer(new EdgeFrame.WatchSnapshotChunk(entry.watchId(), g,
+                    ChainAttestation.PROGRESS_CHUNK_INDEX, body))) {
+                break; // backpressure: the next round retries; staleness is the driver's to judge
+            }
+            sent = true;
+        }
+        if (sent) {
+            // A round in which every shard was mid catch-up is retried on the next sweep, not an interval later.
+            nextSignedProgressMillis = nowMillis + signedProgressIntervalMs;
         }
     }
 

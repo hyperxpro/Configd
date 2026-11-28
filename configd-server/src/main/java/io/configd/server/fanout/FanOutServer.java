@@ -102,8 +102,11 @@ public final class FanOutServer implements FanOutEndpoint {
     
     private final WatchAuthorizer authorizer;
 
-    /** The key a full_chain_verify watch's shard_bound / signed_base statements are signed with (W8-4a/b). */
-    private volatile io.configd.store.ConfigSigner chainSigner;
+    /** One signing role (and signature cache) for every full_chain_verify connection (W8-4a/b/c). */
+    private volatile io.configd.distribution.fanout.ServingNodeSigner chainSigner;
+
+    private volatile long signedProgressIntervalMs =
+            io.configd.distribution.fanout.FanOutConnectionDriver.DEFAULT_SIGNED_PROGRESS_INTERVAL_MS;
 
     
     private final EdgeAuthConfig edgeAuth;
@@ -247,7 +250,16 @@ public final class FanOutServer implements FanOutEndpoint {
      * {@link #start()}; without it such a watch is refused {@code BAD_SUBSCRIBE}.
      */
     public FanOutServer withChainSigner(io.configd.store.ConfigSigner signer) {
-        this.chainSigner = signer;
+        this.chainSigner = signer == null ? null : new io.configd.distribution.fanout.ServingNodeSigner(signer);
+        return this;
+    }
+
+    /** The W8-4c signed progress cadence per covered shard (call before {@link #start()}). */
+    public FanOutServer withSignedProgressIntervalMs(long intervalMs) {
+        if (intervalMs <= 0) {
+            throw new IllegalArgumentException("signed progress interval must be positive: " + intervalMs);
+        }
+        this.signedProgressIntervalMs = intervalMs;
         return this;
     }
 
@@ -516,7 +528,8 @@ public final class FanOutServer implements FanOutEndpoint {
         private void startSessionThreads(String identity, Set<String> roles) {
             this.driver = new FanOutConnectionDriver(shardSources, shardReplaySources, allGids,
                     shardResolver, topologyEpoch, this, config, metrics, clock, governor, identity, roles,
-                    this::teardown, authorizer).withChainSigner(chainSigner);
+                    this::teardown, authorizer).withChainSigner(chainSigner)
+                    .withSignedProgressIntervalMs(signedProgressIntervalMs);
             metrics.onSubscriberConnected();
             connectedCounted = true;
             this.writer = Thread.ofVirtual().name("edge-writer-" + identity).unstarted(this::writerLoop);

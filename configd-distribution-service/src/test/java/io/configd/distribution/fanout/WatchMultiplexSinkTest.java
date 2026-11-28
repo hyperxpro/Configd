@@ -46,7 +46,7 @@ class WatchMultiplexSinkTest {
         singleWatch(target, gid, 0, null);
     }
 
-    private void singleWatch(WatchTarget target, int gid, int flags, io.configd.store.ConfigSigner signer) {
+    private void singleWatch(WatchTarget target, int gid, int flags, ServingNodeSigner signer) {
         registry = new WatchRegistry();
         buffer = new FanOutBuffer(64);
         WatchMultiplexSink sink = new WatchMultiplexSink(out, registry, gid, coord);
@@ -84,28 +84,45 @@ class WatchMultiplexSinkTest {
         assertEquals(List.of("/app/db/host", "/app/db/port", "/app/web/port"), changedKeys(onlyEvent()));
     }
 
-    @Test
-    void fullChainVerifyForwardsTheSignedNotifyVerbatimNeverAWatchEvent() {
-        // W5-2 / W8-4a: a full_chain_verify watch receives the shard's signed chain as NOTIFY, unfiltered (match-all
-        // regardless of the nominal KEY target) - never the unsigned, edge-filtered WATCH_EVENT the driver rejects.
-        singleWatch(new WatchTarget(0, EdgeFrame.WATCH_TARGET_KEY, "/app/db/host", true));
-        CommitNotification published = threeKeys(1);
-        buffer.publish(published);
-        core.tick(clock.now());
-        assertTrue(out.sentOfType(EdgeFrame.WatchEvent.class).isEmpty(), "no unsigned WATCH_EVENT");
-        List<EdgeFrame.Notify> notifies = out.sentOfType(EdgeFrame.Notify.class);
-        assertEquals(1, notifies.size());
-        assertEquals(List.of(published), notifies.get(0).notifications(), "byte-for-byte the leader's delta");
+    private static final int FCV_BOUND = EdgeFrame.WATCH_FLAG_FULL_CHAIN_VERIFY | EdgeFrame.WATCH_FLAG_SHARD_BOUND;
+
+    private static java.security.KeyPair ed25519() throws Exception {
+        return java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+    }
+
+    /** A leader-signed commit at {@code seq} (epoch = seq), as the state machine emits it. */
+    private static CommitNotification leaderSigned(java.security.KeyPair kp, long seq, String key, String val)
+            throws Exception {
+        List<io.configd.store.ConfigMutation> m =
+                List.of(new io.configd.store.ConfigMutation.Put(key, val.getBytes(StandardCharsets.UTF_8)));
+        byte[] nonce = java.nio.ByteBuffer.allocate(8).putLong(seq).array();
+        io.configd.store.ConfigDelta unsigned = new io.configd.store.ConfigDelta(seq - 1, seq, m, null, seq, nonce);
+        byte[] sig = new io.configd.store.ConfigSigner(kp).sign(unsigned.signingPayload());
+        return new CommitNotification(seq, 1_000L + seq,
+                new io.configd.store.ConfigDelta(seq - 1, seq, m, sig, seq, nonce));
     }
 
     @Test
-    void shardBoundReSignsEveryDeltaOverItsGidAndKeepsEverySignedField() throws Exception {
-        java.security.KeyPair kp = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+    void fullChainVerifyNeverGetsAWatchEventAndIsNeverSentAnUnboundDelta() {
+        // W5-2 / W8-4a: a full_chain_verify watch is never translated to an unsigned WATCH_EVENT, and the verbatim
+        // leader-signed NOTIFY names no shard, so without shard_bound the watch is ended rather than fed it.
+        singleWatch(new WatchTarget(0, EdgeFrame.WATCH_TARGET_KEY, "/app/db/host", true), 0,
+                EdgeFrame.WATCH_FLAG_FULL_CHAIN_VERIFY, null);
+        buffer.publish(threeKeys(1));
+        core.tick(clock.now());
+        assertTrue(out.sentOfType(EdgeFrame.WatchEvent.class).isEmpty(), "no unsigned WATCH_EVENT");
+        assertTrue(out.sentOfType(EdgeFrame.Notify.class).isEmpty(), "no unbound NOTIFY");
+        assertEquals(1, out.sentOfType(EdgeFrame.WatchCanceled.class).size(), "the watch is ended loudly");
+    }
+
+    @Test
+    void shardBoundReSignsEveryVerifiedDeltaOverItsGidAndKeepsEverySignedField() throws Exception {
+        java.security.KeyPair kp = ed25519();
         io.configd.store.ConfigSigner signer = new io.configd.store.ConfigSigner(kp);
-        singleWatch(new WatchTarget(0, EdgeFrame.WATCH_TARGET_FULL, "", true), 3,
-                EdgeFrame.WATCH_FLAG_FULL_CHAIN_VERIFY | EdgeFrame.WATCH_FLAG_SHARD_BOUND, signer);
-        CommitNotification a = threeKeys(1);
-        CommitNotification b = put(2, "/x", "y");
+        singleWatch(new WatchTarget(0, EdgeFrame.WATCH_TARGET_KEY, "/app/db/host", true), 3, FCV_BOUND,
+                new ServingNodeSigner(signer));
+        CommitNotification a = leaderSigned(kp, 1, "/app/db/port", "p"); // match-all: the KEY target is not a filter
+        CommitNotification b = leaderSigned(kp, 2, "/x", "y");
         buffer.publish(a);
         buffer.publish(b);
         core.tick(clock.now());
@@ -131,9 +148,27 @@ class WatchMultiplexSinkTest {
     }
 
     @Test
+    void anUnsignedLeaderDeltaIsRefusedNeverLaunderedIntoABoundOne() throws Exception {
+        assertRefusedNotReSigned(threeKeys(1)); // unsigned, epoch 0
+    }
+
+    @Test
+    void aForeignlySignedLeaderDeltaIsRefusedNeverLaunderedIntoABoundOne() throws Exception {
+        assertRefusedNotReSigned(leaderSigned(ed25519(), 1, "/app/x", "y")); // not this cluster's key
+    }
+
+    private void assertRefusedNotReSigned(CommitNotification bad) throws Exception {
+        singleWatch(new WatchTarget(0, EdgeFrame.WATCH_TARGET_FULL, "", true), 0, FCV_BOUND,
+                new ServingNodeSigner(new io.configd.store.ConfigSigner(ed25519())));
+        buffer.publish(bad);
+        core.tick(clock.now());
+        assertTrue(out.sentOfType(EdgeFrame.Notify.class).isEmpty(), "nothing re-signed");
+        assertEquals(1, out.sentOfType(EdgeFrame.WatchCanceled.class).size(), "the watch is ended loudly");
+    }
+
+    @Test
     void shardBoundWithoutASigningKeyEndsTheWatchRatherThanForwardUnsigned() {
-        singleWatch(new WatchTarget(0, EdgeFrame.WATCH_TARGET_FULL, "", true), 0,
-                EdgeFrame.WATCH_FLAG_FULL_CHAIN_VERIFY | EdgeFrame.WATCH_FLAG_SHARD_BOUND, null);
+        singleWatch(new WatchTarget(0, EdgeFrame.WATCH_TARGET_FULL, "", true), 0, FCV_BOUND, null);
         buffer.publish(threeKeys(1));
         core.tick(clock.now());
         assertTrue(out.sentOfType(EdgeFrame.Notify.class).isEmpty(), "nothing unbound leaks");

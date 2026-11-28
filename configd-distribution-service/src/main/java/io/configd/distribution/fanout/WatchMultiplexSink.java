@@ -6,7 +6,7 @@ import io.configd.distribution.wire.EdgeFrame;
 import io.configd.distribution.wire.EdgeFrameCodec;
 import io.configd.distribution.wire.ErrorCode;
 import io.configd.store.ConfigMutation;
-import io.configd.store.ConfigSigner;
+import io.configd.store.ConfigDelta;
 
 import java.security.GeneralSecurityException;
 import java.util.ArrayList;
@@ -47,9 +47,9 @@ import java.util.List;
  *                                         change matches, WATCH_EVENT(watchId, gid, seq, commitTs, changes)
  *                                         (one event per shard-commit; never split/coalesce)
  *                                         EXCEPT a full_chain_verify watch (W5-2 / W8-4a): the signed chain is
- *                                         forwarded as NOTIFY - verbatim (leader-signed, N = 1 only), or under
- *                                         shard_bound (bit4) with each delta re-signed over its gid
- *                                         (ChainAttestation.shardBoundPayload). Never an unsigned WATCH_EVENT.
+ *                                         forwarded as NOTIFY, each delta's leader signature verified and then
+ *                                         re-signed over its gid (ServingNodeSigner). Never an unsigned
+ *                                         WATCH_EVENT, never an unbound delta.
  *   HEARTBEAT(latestSeq, serverNow)    -&gt; Coordinator.onIdleProgress(serverNow) (the driver emits ONE
  *                                         coalesced N-component WATCH_PROGRESS per live watch; each
  *                                         component is that shard's drained cursor, clamped so it
@@ -139,8 +139,8 @@ final class WatchMultiplexSink implements TransportSink {
     /** Session-thread-only close-once guard (the core closes at most once; defensive). */
     private boolean closed;
 
-    /** Session-thread-only: the serving node's key for shard_bound re-signing (null = none). */
-    private ConfigSigner chainSigner;
+    /** Session-thread-only: the serving node's signing role for shard_bound re-signing (null = none). */
+    private ServingNodeSigner chainSigner;
 
     /** Session-thread-only: the topology epoch bound into every shard_bound signature. */
     private long topologyEpoch = io.configd.distribution.wire.WatchCursor.INITIAL_TOPOLOGY_EPOCH;
@@ -168,7 +168,7 @@ final class WatchMultiplexSink implements TransportSink {
     }
 
     /** Installs the key and topology epoch a shard_bound (bit4) watch's deltas are re-signed with (W8-4a). */
-    void setChainSigning(ConfigSigner signer, long topologyEpoch) {
+    void setChainSigning(ServingNodeSigner signer, long topologyEpoch) {
         this.chainSigner = signer;
         this.topologyEpoch = topologyEpoch;
     }
@@ -277,28 +277,22 @@ final class WatchMultiplexSink implements TransportSink {
      * delta grows by the signature and nonce.
      */
     private boolean forwardSignedChain(WatchRegistry.WatchEntry entry, EdgeFrame.Notify n) {
-        if ((entry.flags() & EdgeFrame.WATCH_FLAG_SHARD_BOUND) == 0) {
-            return delegate.offer(n);
-        }
-        if (chainSigner == null) {
-            close(ErrorCode.SERVER_SHUTDOWN, "shard_bound watch without a signing key");
+        if ((entry.flags() & EdgeFrame.WATCH_FLAG_SHARD_BOUND) == 0 || chainSigner == null) {
+            // Unreachable: the driver admits full_chain_verify only with bit4 and a key. Never forward unbound.
+            close(ErrorCode.SERVER_SHUTDOWN, "full_chain_verify watch without shard_bound signing");
             return false;
         }
         List<CommitNotification> batch = new ArrayList<>();
         int batchBytes = 4;
         for (CommitNotification cn : n.notifications()) {
-            byte[] payload = ChainAttestation.shardBoundPayload(gid, topologyEpoch, cn.commitTimestampMillis(),
-                    cn.delta());
-            byte[] signature;
+            ConfigDelta bound;
             try {
-                signature = chainSigner.sign(payload);
+                bound = chainSigner.shardBound(gid, topologyEpoch, cn);
             } catch (GeneralSecurityException | RuntimeException e) {
-                close(ErrorCode.SERVER_SHUTDOWN, "shard_bound re-signing failed: " + e.getMessage());
+                close(ErrorCode.SERVER_SHUTDOWN, "shard_bound re-signing refused: " + e.getMessage());
                 return false;
             }
-            CommitNotification bound = new CommitNotification(cn.seq(), cn.commitTimestampMillis(),
-                    ChainAttestation.shardBound(gid, cn.delta(), signature));
-            int bytes = notificationWireBytes(payload.length, signature.length);
+            int bytes = notificationWireBytes(bound);
             if (!batch.isEmpty() && (batch.size() == EdgeFrameCodec.MAX_NOTIFY_BATCH
                     || batchBytes + bytes > EdgeFrameCodec.MAX_NOTIFY_BATCH_BYTES)) {
                 if (!delegate.offer(new EdgeFrame.Notify(batch))) {
@@ -307,20 +301,20 @@ final class WatchMultiplexSink implements TransportSink {
                 batch = new ArrayList<>();
                 batchBytes = 4;
             }
-            batch.add(bound);
+            batch.add(new CommitNotification(cn.seq(), cn.commitTimestampMillis(), bound));
             batchBytes += bytes;
         }
         return batch.isEmpty() || delegate.offer(new EdgeFrame.Notify(batch));
     }
 
     /**
-     * The F6-3 encoded size of one re-signed notification: four u64 + batchLen + the batch + sigLen + the signature +
-     * epoch + nonceLen + the 8-byte nonce. The batch length is recovered from the shard-bound payload, which is the
-     * fixed header followed by exactly that batch.
+     * The F6-3 encoded size of one re-signed notification (four u64, batchLen + batch, sigLen + signature, epoch,
+     * nonceLen + nonce); an originally nonce-less delta grows by the 8-byte hint, hence the re-batching above.
      */
-    private static int notificationWireBytes(int shardBoundPayloadLen, int signatureLen) {
-        int batchLen = shardBoundPayloadLen - ChainAttestation.SHARD_DELTA_DOMAIN.length() - 4 - 5 * Long.BYTES;
-        return 4 * Long.BYTES + 4 + batchLen + 4 + signatureLen + Long.BYTES + 4 + 8;
+    private static int notificationWireBytes(ConfigDelta bound) {
+        int batchLen = io.configd.store.CommandCodec.encodeBatch(bound.mutations()).length;
+        return 4 * Long.BYTES + 4 + batchLen + 4 + ChainAttestation.SIGNATURE_LEN + Long.BYTES + 4
+                + io.configd.store.ConfigDelta.NONCE_LEN;
     }
 
     /**

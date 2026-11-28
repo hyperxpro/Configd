@@ -290,7 +290,21 @@ class MultiShardCoordinatorTest {
     }
 
     private static final int FCV_SIGNED = EdgeFrame.WATCH_FLAG_FULL_CHAIN_VERIFY
-            | EdgeFrame.WATCH_FLAG_SIGNED_BASE | EdgeFrame.WATCH_FLAG_SHARD_BOUND;
+            | EdgeFrame.WATCH_FLAG_SIGNED_BASE | EdgeFrame.WATCH_FLAG_SHARD_BOUND
+            | EdgeFrame.WATCH_FLAG_SIGNED_PROGRESS;
+
+    /** A leader-signed commit at {@code seq} (epoch = seq), as the state machine emits it. */
+    private static CommitNotification signedPut(io.configd.store.ConfigSigner key, long seq, String k, String v) {
+        try {
+            List<ConfigMutation> m = List.of(new ConfigMutation.Put(k, v.getBytes(StandardCharsets.UTF_8)));
+            byte[] nonce = java.nio.ByteBuffer.allocate(8).putLong(seq).array();
+            ConfigDelta unsigned = new ConfigDelta(seq - 1, seq, m, null, seq, nonce);
+            return new CommitNotification(seq, 1_000L + seq,
+                    new ConfigDelta(seq - 1, seq, m, key.sign(unsigned.signingPayload()), seq, nonce));
+        } catch (java.security.GeneralSecurityException e) {
+            throw new AssertionError(e);
+        }
+    }
 
     private static io.configd.store.ConfigSigner newSigner() {
         try {
@@ -327,7 +341,7 @@ class MultiShardCoordinatorTest {
         assertArrayEquals(new int[]{0, 1, 2},
                 created.shards().stream().mapToInt(EdgeFrame.ShardMode::gid).toArray(),
                 "KEY+full_chain_verify seeds and advertises every shard, not just the one its path names");
-        buffers[2].publish(put(1, "/unrelated/on/shard2", "v"));
+        buffers[2].publish(signedPut(signer, 1, "/unrelated/on/shard2", "v"));
         sweep();
         assertTrue(eventsFor(1L).isEmpty(), "never an unsigned WATCH_EVENT to a full_chain_verify watch (W5-2)");
         List<CommitNotification> sent = notified();
@@ -343,7 +357,7 @@ class MultiShardCoordinatorTest {
     void fullChainVerifyOverSeveralShardsRequiresShardBound() {
         setup(2, ALLOW);
         driver.withChainSigner(newSigner());
-        feed(fcvKeyCreate(1, "/s0/key", EdgeFrame.WATCH_FLAG_FULL_CHAIN_VERIFY | EdgeFrame.WATCH_FLAG_SIGNED_BASE));
+        feed(fcvKeyCreate(1, "/s0/key", FCV_SIGNED & ~EdgeFrame.WATCH_FLAG_SHARD_BOUND));
         assertEquals(ErrorCode.BAD_SUBSCRIBE, rejection(1L).code(),
                 "a verbatim NOTIFY names no shard: at N>1 the gid binding is mandatory");
         assertTrue(out.sentOfType(EdgeFrame.WatchCreated.class).isEmpty());
@@ -361,15 +375,67 @@ class MultiShardCoordinatorTest {
     }
 
     @Test
-    void fullChainVerifyWithoutSubModesIsTheVerbatimChainAtNEquals1() {
-        setup(1, ALLOW);
-        feed(fcvKeyCreate(1, "/s0/key", EdgeFrame.WATCH_FLAG_FULL_CHAIN_VERIFY));
-        assertEquals(1, out.sentOfType(EdgeFrame.WatchCreated.class).size());
-        CommitNotification published = put(1, "/s0/other", "v");
-        buffers[0].publish(published);
-        sweep();
-        assertEquals(List.of(published), notified(), "the leader-signed delta, verbatim");
-        assertTrue(eventsFor(1L).isEmpty());
+    void theLegacyBit0OnlyModeIsRefusedEvenAtNEquals1() {
+        // W5-4a mixed-version table: bit0 alone has none of the W8-4a/b/c guarantees, so an old client is refused
+        // loudly rather than told it is verified. Each sub-mode on its own is refused too.
+        for (int flags : new int[]{EdgeFrame.WATCH_FLAG_FULL_CHAIN_VERIFY,
+                FCV_SIGNED & ~EdgeFrame.WATCH_FLAG_SIGNED_BASE,
+                FCV_SIGNED & ~EdgeFrame.WATCH_FLAG_SHARD_BOUND,
+                FCV_SIGNED & ~EdgeFrame.WATCH_FLAG_SIGNED_PROGRESS}) {
+            setup(1, ALLOW);
+            driver.withChainSigner(newSigner());
+            long id = 100 + flags;
+            int createdBefore = out.sentOfType(EdgeFrame.WatchCreated.class).size();
+            feed(fcvKeyCreate(id, "/s0/key", flags));
+            assertEquals(ErrorCode.BAD_SUBSCRIBE, rejection(id).code(), "flags 0x" + Integer.toHexString(flags));
+            assertEquals(createdBefore, out.sentOfType(EdgeFrame.WatchCreated.class).size());
+        }
+    }
+
+    @Test
+    void signedProgressIsSentPerCoveredShardIdleOrNotAndBoundToTheWatchId() throws Exception {
+        setup(2, ALLOW);
+        io.configd.store.ConfigSigner signer = newSigner();
+        driver.withChainSigner(signer).withSignedProgressIntervalMs(500);
+        buffers[0].publish(signedPut(signer, 1, "/s0/a", "x"));
+        buffers[0].publish(signedPut(signer, 2, "/s0/b", "y"));
+        long watchId = 0x5EC2E7L;
+        feed(fcvKeyCreate(watchId, "/s0/a", FCV_SIGNED)); // from-now: shard 0 at 2, idle shard 1 at 0
+        sweepAt(10_000L);
+        buffers[0].publish(signedPut(signer, 3, "/s0/c", "z"));
+        sweepAt(10_100L); // inside the interval: no new statement
+        sweepAt(10_600L);
+        List<EdgeFrame.WatchSnapshotChunk> progress = out.sentOfType(EdgeFrame.WatchSnapshotChunk.class).stream()
+                .filter(c -> c.index() == io.configd.distribution.wire.ChainAttestation.PROGRESS_CHUNK_INDEX)
+                .toList();
+        assertEquals(4, progress.size(), "two rounds x two covered shards, the idle one included");
+        long[] expectedSeq = {2, 0, 3, 0};
+        long[] expectedNow = {10_000L, 10_000L, 10_600L, 10_600L};
+        for (int i = 0; i < 4; i++) {
+            EdgeFrame.WatchSnapshotChunk c = progress.get(i);
+            io.configd.distribution.wire.ChainAttestation.SignedProgress p =
+                    io.configd.distribution.wire.ChainAttestation.SignedProgress.decodeValue(c.bytes());
+            assertEquals(watchId, c.watchId());
+            assertEquals(i % 2, c.gid());
+            assertEquals(expectedSeq[i], p.latestSeq(), "the drained cursor - never ahead of what was sent");
+            assertEquals(expectedNow[i], p.serverNowMillis());
+            assertEquals(c.gid() == 0 ? expectedSeq[i] : 0L, p.signingEpoch(), "the epoch at latestSeq");
+            assertTrue(signer.verify(io.configd.distribution.wire.ChainAttestation.SignedProgress.signingPayload(
+                    c.gid(), WatchCursor.INITIAL_TOPOLOGY_EPOCH, p.latestSeq(), p.signingEpoch(),
+                    p.serverNowMillis(), watchId), p.signature()), "bound to this watch_id (the client nonce)");
+        }
+        int deltaAt = -1;
+        int progressAt = -1;
+        List<EdgeFrame> all = out.sent();
+        for (int i = 0; i < all.size(); i++) {
+            if (all.get(i) instanceof EdgeFrame.Notify) {
+                deltaAt = i;
+            }
+            if (all.get(i) == progress.get(2)) {
+                progressAt = i;
+            }
+        }
+        assertTrue(deltaAt >= 0 && deltaAt < progressAt, "the delta at 3 precedes the statement claiming it");
     }
 
     @Test
@@ -412,7 +478,9 @@ class MultiShardCoordinatorTest {
         for (int g = 0; g < 2; g++) {
             int gid = g;
             List<EdgeFrame.WatchSnapshotChunk> chunks = out.sentOfType(EdgeFrame.WatchSnapshotChunk.class).stream()
-                    .filter(c -> c.gid() == gid).toList();
+                    .filter(c -> c.gid() == gid
+                            && c.index() != io.configd.distribution.wire.ChainAttestation.PROGRESS_CHUNK_INDEX)
+                    .toList();
             assertFalse(chunks.isEmpty(), "shard " + g + " sent a catch-up snapshot");
             java.io.ByteArrayOutputStream body = new java.io.ByteArrayOutputStream();
             for (EdgeFrame.WatchSnapshotChunk c : chunks) {

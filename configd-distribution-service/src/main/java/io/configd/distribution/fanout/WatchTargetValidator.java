@@ -31,7 +31,7 @@ final class WatchTargetValidator {
     /**
      * The recognized {@code WATCH_CREATE} flag bits: {@code full_chain_verify} (bit0),
      * {@code prev_value} (bit1), {@code with_initial_snapshot} (bit2), {@code signed_base} (bit3, W8-4b),
-     * {@code shard_bound} (bit4, W8-4a). A driver MUST NOT set a flag it has not negotiated, and the server
+     * {@code shard_bound} (bit4, W8-4a), {@code signed_progress} (bit5, W8-4c). A driver MUST NOT set a flag it has not negotiated, and the server
      * fails closed on an unrecognized bit - so a flags byte with any bit outside this mask is rejected
      * {@code BAD_SUBSCRIBE}. A server that predates bit3/bit4 rejects them the same way, which is what lets a
      * driver require them.
@@ -40,22 +40,39 @@ final class WatchTargetValidator {
             | EdgeFrame.WATCH_FLAG_PREV_VALUE
             | EdgeFrame.WATCH_FLAG_WITH_INITIAL_SNAPSHOT
             | EdgeFrame.WATCH_FLAG_SIGNED_BASE
-            | EdgeFrame.WATCH_FLAG_SHARD_BOUND;
+            | EdgeFrame.WATCH_FLAG_SHARD_BOUND
+            | EdgeFrame.WATCH_FLAG_SIGNED_PROGRESS;
+
+    /**
+     * The mask every server before W8-4b shipped (bit0..bit2). Kept so the old-server reject can be exercised
+     * against the real check ({@link #validate(int, int, byte[], int, int)}) rather than a canned reply.
+     */
+    static final int V1_KNOWN_FLAGS_MASK = EdgeFrame.WATCH_FLAG_FULL_CHAIN_VERIFY
+            | EdgeFrame.WATCH_FLAG_PREV_VALUE
+            | EdgeFrame.WATCH_FLAG_WITH_INITIAL_SNAPSHOT;
+
+    private static final int FULL_CHAIN_SUB_MODES = EdgeFrame.WATCH_FLAG_SIGNED_BASE
+            | EdgeFrame.WATCH_FLAG_SHARD_BOUND | EdgeFrame.WATCH_FLAG_SIGNED_PROGRESS;
 
     private WatchTargetValidator() {
     }
 
     static String validate(int scope, int targetKind, byte[] pathBytes, int flags) {
+        return validate(scope, targetKind, pathBytes, flags, KNOWN_FLAGS_MASK);
+    }
+
+    /** {@link #validate(int, int, byte[], int)} against an explicit known-flags mask. */
+    static String validate(int scope, int targetKind, byte[] pathBytes, int flags, int knownFlagsMask) {
         // Fail closed on an unrecognized flag bit: a driver must not set a flag it
         // has not negotiated, so a bit outside the known mask is a malformed subscription.
-        if ((flags & ~KNOWN_FLAGS_MASK) != 0) {
+        if ((flags & ~knownFlagsMask) != 0) {
             return "unknown WATCH_CREATE flag bit(s) set (fail-closed on unrecognized, W5-4a): 0x"
                     + Integer.toHexString(flags & 0xFF);
         }
         boolean fullChain = (flags & EdgeFrame.WATCH_FLAG_FULL_CHAIN_VERIFY) != 0;
-        if (!fullChain && (flags & (EdgeFrame.WATCH_FLAG_SIGNED_BASE | EdgeFrame.WATCH_FLAG_SHARD_BOUND)) != 0) {
-            return "signed_base (bit3) and shard_bound (bit4) are full_chain_verify sub-modes and require bit0"
-                    + " (W5-4a)";
+        if (!fullChain && (flags & FULL_CHAIN_SUB_MODES) != 0) {
+            return "signed_base (bit3), shard_bound (bit4) and signed_progress (bit5) are full_chain_verify"
+                    + " sub-modes and require bit0 (W5-4a)";
         }
         if (fullChain && (flags & EdgeFrame.WATCH_FLAG_WITH_INITIAL_SNAPSHOT) != 0
                 && (flags & EdgeFrame.WATCH_FLAG_SIGNED_BASE) == 0) {

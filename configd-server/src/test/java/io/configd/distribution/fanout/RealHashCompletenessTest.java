@@ -128,7 +128,8 @@ class RealHashCompletenessTest {
         driver.withChainSigner(signer);
         driver.onInboundFrame(new EdgeFrame.WatchCreate(1, 0, EdgeFrame.WATCH_TARGET_KEY,
                 "/app/db/host".getBytes(StandardCharsets.UTF_8), WatchCursor.fromNow(),
-                EdgeFrame.WATCH_FLAG_FULL_CHAIN_VERIFY | EdgeFrame.WATCH_FLAG_SHARD_BOUND));
+                EdgeFrame.WATCH_FLAG_FULL_CHAIN_VERIFY | EdgeFrame.WATCH_FLAG_SIGNED_BASE
+                        | EdgeFrame.WATCH_FLAG_SHARD_BOUND | EdgeFrame.WATCH_FLAG_SIGNED_PROGRESS));
         driver.drainInboundCommands();
 
         EdgeFrame.WatchCreated created = out.frames().stream()
@@ -139,7 +140,7 @@ class RealHashCompletenessTest {
                 "KEY+full_chain_verify covers every shard over the real ShardMapResolver");
 
         for (int g = 0; g < N; g++) {
-            buffers[g].publish(put(1, keyHashingTo(g), "v"));
+            buffers[g].publish(leaderSigned(1, keyHashingTo(g), "v")); // the node re-signs only a verified delta
         }
         driver.sweep(clock.currentTimeMillis());
         assertTrue(out.events().isEmpty(), "never an unsigned WATCH_EVENT to a full_chain_verify watch (W5-2)");
@@ -166,6 +167,18 @@ class RealHashCompletenessTest {
     }
 
     private final io.configd.store.ConfigSigner signer = newSigner();
+
+    private CommitNotification leaderSigned(long seq, String key, String val) {
+        try {
+            List<ConfigMutation> m = List.of(new ConfigMutation.Put(key, val.getBytes(StandardCharsets.UTF_8)));
+            byte[] nonce = java.nio.ByteBuffer.allocate(8).putLong(seq).array();
+            ConfigDelta unsigned = new ConfigDelta(seq - 1, seq, m, null, seq, nonce);
+            return new CommitNotification(seq, 1_000L + seq,
+                    new ConfigDelta(seq - 1, seq, m, signer.sign(unsigned.signingPayload()), seq, nonce));
+        } catch (java.security.GeneralSecurityException e) {
+            throw new AssertionError(e);
+        }
+    }
 
     private static io.configd.store.ConfigSigner newSigner() {
         try {
