@@ -90,6 +90,10 @@ A fuller map is in [`docs/README.md`](docs/README.md).
 Contributions are welcome — read [CONTRIBUTING.md](CONTRIBUTING.md) first. The bar for correctness and
 operator-honesty is high, and the build runs the full reactor on every change.
 
+## Releases
+
+Versioning, what a release promises, and what blocks one are in [RELEASES.md](RELEASES.md).
+
 ## Security
 
 To report a vulnerability, use GitHub's private vulnerability reporting rather than a public issue; see
