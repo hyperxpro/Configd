@@ -60,6 +60,12 @@ public sealed interface EdgeFrame
      * re-signed by the serving node over a gid-bound payload ({@link ChainAttestation#shardBoundPayload}).
      */
     int WATCH_FLAG_SHARD_BOUND = 0x10;
+    /**
+     * {@link WatchCreate} flag bit5: signed_progress (W8-4c). Requires bit0. The serving node periodically sends each
+     * covered shard's signed progress statement ({@link ChainAttestation.SignedProgress}) bound to the watch_id,
+     * which the driver chooses at random as its client nonce.
+     */
+    int WATCH_FLAG_SIGNED_PROGRESS = 0x20;
 
     /** {@link WatchCreate} target_kind: a concrete key (one shard). */
     int WATCH_TARGET_KEY = 0;
@@ -531,6 +537,11 @@ public sealed interface EdgeFrame
         /** True iff flag bit4 (shard_bound) is set (W8-4a). */
         public boolean shardBound() {
             return (flags & WATCH_FLAG_SHARD_BOUND) != 0;
+        }
+
+        /** True iff flag bit5 (signed_progress) is set (W8-4c). */
+        public boolean signedProgress() {
+            return (flags & WATCH_FLAG_SIGNED_PROGRESS) != 0;
         }
 
         @Override

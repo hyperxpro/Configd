@@ -30,11 +30,26 @@ import java.util.Objects;
  */
 public final class ChainAttestation {
 
+    // Every domain string ends in NUL, so no domain is a prefix of another domain plus field bytes.
+
     /** Domain-separation prefix of the base attestation (W8-4b). */
-    public static final String BASE_ATTEST_DOMAIN = "configd/base-attest/v1";
+    public static final String BASE_ATTEST_DOMAIN = "configd/base-attest/v1\u0000";
 
     /** Domain-separation prefix of the shard-bound delta re-signature (W8-4a). */
-    public static final String SHARD_DELTA_DOMAIN = "configd/shard-delta/v1";
+    public static final String SHARD_DELTA_DOMAIN = "configd/shard-delta/v1\u0000";
+
+    /** Domain-separation prefix of the signed progress statement (W8-4c). */
+    public static final String SHARD_PROGRESS_DOMAIN = "configd/shard-progress/v1\u0000";
+
+    /**
+     * The {@code WATCH_SNAPSHOT_CHUNK.index} that marks a signed progress statement on a {@code signed_progress}
+     * (bit5) watch. No real transfer can reach it (a snapshot's chunk count is capped far below), and the frame is
+     * sent only on connections that set bit5 (upgrade contract C3a).
+     */
+    public static final int PROGRESS_CHUNK_INDEX = Integer.MAX_VALUE;
+
+    /** Length of a {@link SignedProgress} body: three u64 + the signature. */
+    public static final int PROGRESS_VALUE_LEN = 3 * Long.BYTES + 64;
 
     /** Snapshot-trailer TLV tag carrying a {@link BaseAttestation} (F7-2; 0x0001 is signing_epoch). */
     public static final int BASE_ATTEST_TLV_TAG = 0x0002;
@@ -50,6 +65,7 @@ public final class ChainAttestation {
 
     private static final byte[] BASE_DOMAIN_BYTES = BASE_ATTEST_DOMAIN.getBytes(StandardCharsets.US_ASCII);
     private static final byte[] SHARD_DOMAIN_BYTES = SHARD_DELTA_DOMAIN.getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] PROGRESS_DOMAIN_BYTES = SHARD_PROGRESS_DOMAIN.getBytes(StandardCharsets.US_ASCII);
     private static final int SHA256_LEN = 32;
 
     private ChainAttestation() {
@@ -77,7 +93,7 @@ public final class ChainAttestation {
     /**
      * The message the serving node signs for one forwarded delta under bit4:
      * <pre>
-     *   "configd/shard-delta/v1" || BE32(gid) || BE64(topologyEpoch) || BE64(commitTimestampMillis)
+     *   "configd/shard-delta/v1\0" || BE32(gid) || BE64(topologyEpoch) || BE64(commitTimestampMillis)
      *     || BE64(fromVersion) || BE64(toVersion) || BE64(epoch) || encodeBatch(mutations)
      * </pre>
      * The leader's nonce is not part of it (it is replaced by the shard hint); the mutation blob is the same
@@ -157,7 +173,7 @@ public final class ChainAttestation {
         /**
          * The signed message:
          * <pre>
-         *   "configd/base-attest/v1" || BE32(gid) || BE64(topologyEpoch) || BE64(snapshotSeq)
+         *   "configd/base-attest/v1\0" || BE32(gid) || BE64(topologyEpoch) || BE64(snapshotSeq)
          *     || BE64(signingEpoch) || BE64(commitTimestampMillis) || SHA-256(body[0, trailerStart))
          * </pre>
          */
@@ -230,6 +246,96 @@ public final class ChainAttestation {
             return "BaseAttestation[gid=" + Integer.toUnsignedString(gid) + ", topologyEpoch=" + topologyEpoch
                     + ", snapshotSeq=" + snapshotSeq + ", signingEpoch=" + signingEpoch
                     + ", commitTimestampMillis=" + commitTimestampMillis + "]";
+        }
+    }
+
+    /**
+     * A signed progress statement (W8-4c), the body of a {@code WATCH_SNAPSHOT_CHUNK} with index
+     * {@link #PROGRESS_CHUNK_INDEX} on a {@code signed_progress} watch:
+     * <pre>
+     *   [8 u64] latestSeq  [8 u64] signingEpoch  [8 u64] serverNowMillis  [64] Ed25519 signature   (88 bytes)
+     * </pre>
+     * The {@code gid} and the {@code clientNonce} (the watch's {@code watch_id}) come from the frame header; the
+     * topology epoch is the one the driver sent. The signature covers {@link #signingPayload}.
+     *
+     * @param latestSeq       every commit of the shard with {@code S <= latestSeq} was sent on this watch before it
+     * @param signingEpoch    the signing epoch of the delta at {@code latestSeq}, or 0 when not retained
+     * @param serverNowMillis the serving node's wall clock when it signed
+     */
+    public record SignedProgress(long latestSeq, long signingEpoch, long serverNowMillis, byte[] signature) {
+
+        public SignedProgress {
+            if (latestSeq < 0 || signingEpoch < 0 || serverNowMillis < 0) {
+                throw new IllegalArgumentException("latestSeq/signingEpoch/serverNowMillis must be >= 0");
+            }
+            Objects.requireNonNull(signature, "signature");
+            if (signature.length != SIGNATURE_LEN) {
+                throw new IllegalArgumentException("signature must be " + SIGNATURE_LEN + " bytes");
+            }
+            signature = signature.clone();
+        }
+
+        @Override
+        public byte[] signature() {
+            return signature.clone();
+        }
+
+        /**
+         * <pre>
+         *   "configd/shard-progress/v1\0" || BE32(gid) || BE64(topologyEpoch) || BE64(latestSeq)
+         *     || BE64(signingEpoch) || BE64(serverNowMillis) || BE64(clientNonce)
+         * </pre>
+         */
+        public static byte[] signingPayload(int gid, long topologyEpoch, long latestSeq, long signingEpoch,
+                                            long serverNowMillis, long clientNonce) {
+            return ByteBuffer.allocate(PROGRESS_DOMAIN_BYTES.length + 4 + 5 * Long.BYTES)
+                    .put(PROGRESS_DOMAIN_BYTES)
+                    .putInt(gid)
+                    .putLong(topologyEpoch)
+                    .putLong(latestSeq)
+                    .putLong(signingEpoch)
+                    .putLong(serverNowMillis)
+                    .putLong(clientNonce)
+                    .array();
+        }
+
+        public byte[] encodeValue() {
+            return ByteBuffer.allocate(PROGRESS_VALUE_LEN).putLong(latestSeq).putLong(signingEpoch)
+                    .putLong(serverNowMillis).put(signature).array();
+        }
+
+        /** Decodes a progress body; any length other than {@link #PROGRESS_VALUE_LEN} or a negative field throws. */
+        public static SignedProgress decodeValue(byte[] value) {
+            Objects.requireNonNull(value, "value");
+            if (value.length != PROGRESS_VALUE_LEN) {
+                throw new IllegalArgumentException("signed progress must be " + PROGRESS_VALUE_LEN + " bytes: "
+                        + value.length);
+            }
+            ByteBuffer buf = ByteBuffer.wrap(value);
+            long latestSeq = buf.getLong();
+            long signingEpoch = buf.getLong();
+            long serverNow = buf.getLong();
+            byte[] sig = new byte[SIGNATURE_LEN];
+            buf.get(sig);
+            return new SignedProgress(latestSeq, signingEpoch, serverNow, sig);
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            return o instanceof SignedProgress that && latestSeq == that.latestSeq
+                    && signingEpoch == that.signingEpoch && serverNowMillis == that.serverNowMillis
+                    && Arrays.equals(signature, that.signature);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(latestSeq, signingEpoch, serverNowMillis) * 31 + Arrays.hashCode(signature);
+        }
+
+        @Override
+        public String toString() {
+            return "SignedProgress[latestSeq=" + latestSeq + ", signingEpoch=" + signingEpoch
+                    + ", serverNowMillis=" + serverNowMillis + "]";
         }
     }
 }

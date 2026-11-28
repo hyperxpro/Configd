@@ -58,7 +58,7 @@ class ChainAttestationTest {
         List<ConfigMutation> muts = List.of(new ConfigMutation.Put("/k", "v".getBytes(StandardCharsets.UTF_8)));
         ConfigDelta d = new ConfigDelta(6, 7, muts, null, 9, new byte[0]);
         byte[] p = ChainAttestation.shardBoundPayload(3, 1, 1234, d);
-        byte[] domain = "configd/shard-delta/v1".getBytes(StandardCharsets.US_ASCII);
+        byte[] domain = "configd/shard-delta/v1\0".getBytes(StandardCharsets.US_ASCII);
         byte[] batch = CommandCodec.encodeBatch(muts);
         ByteBuffer expect = ByteBuffer.allocate(domain.length + 4 + 40 + batch.length)
                 .put(domain).putInt(3).putLong(1).putLong(1234).putLong(6).putLong(7).putLong(9).put(batch);
@@ -109,7 +109,7 @@ class ChainAttestationTest {
     void baseAttestationSigningPayloadLayoutIsPinned() {
         byte[] digest = filled(32, (byte) 0xD1);
         byte[] p = ChainAttestation.BaseAttestation.signingPayload(7, 1, 42, 41, 99, digest);
-        byte[] domain = "configd/base-attest/v1".getBytes(StandardCharsets.US_ASCII);
+        byte[] domain = "configd/base-attest/v1\0".getBytes(StandardCharsets.US_ASCII);
         ByteBuffer expect = ByteBuffer.allocate(domain.length + 4 + 32 + 32)
                 .put(domain).putInt(7).putLong(1).putLong(42).putLong(41).putLong(99).put(digest);
         assertArrayEquals(expect.array(), p);
@@ -127,6 +127,56 @@ class ChainAttestationTest {
                 () -> new ChainAttestation.BaseAttestation(0, 1, 1, 1, 1, new byte[63]));
         assertThrows(IllegalArgumentException.class,
                 () -> ChainAttestation.BaseAttestation.decodeValue(new byte[99]));
+    }
+
+    @Test
+    void everyDomainIsNulTerminatedAndNoneIsAPrefixOfAnother() {
+        List<String> domains = List.of(ChainAttestation.BASE_ATTEST_DOMAIN, ChainAttestation.SHARD_DELTA_DOMAIN,
+                ChainAttestation.SHARD_PROGRESS_DOMAIN);
+        for (String d : domains) {
+            assertEquals('\0', d.charAt(d.length() - 1), d);
+            for (String other : domains) {
+                if (!d.equals(other)) {
+                    assertFalse(other.startsWith(d), d + " is a prefix of " + other);
+                }
+            }
+        }
+    }
+
+    @Test
+    void signedProgressLayoutIsPinnedAndRoundTrips() {
+        ChainAttestation.SignedProgress p = new ChainAttestation.SignedProgress(42, 41, 99, SIG);
+        byte[] v = p.encodeValue();
+        assertEquals(ChainAttestation.PROGRESS_VALUE_LEN, v.length);
+        assertEquals(88, v.length);
+        assertEquals("000000000000002a" + "0000000000000029" + "0000000000000063" + "5a".repeat(64),
+                HexFormat.of().formatHex(v));
+        assertEquals(p, ChainAttestation.SignedProgress.decodeValue(v));
+        assertThrows(IllegalArgumentException.class, () -> ChainAttestation.SignedProgress.decodeValue(new byte[87]));
+        assertThrows(IllegalArgumentException.class, () -> new ChainAttestation.SignedProgress(-1, 0, 0, SIG));
+        assertEquals(Integer.MAX_VALUE, ChainAttestation.PROGRESS_CHUNK_INDEX);
+    }
+
+    @Test
+    void signedProgressPayloadLayoutIsPinnedAndBindsTheClientNonce() {
+        byte[] p = ChainAttestation.SignedProgress.signingPayload(7, 1, 42, 41, 99, 0x0123456789ABCDEFL);
+        byte[] domain = "configd/shard-progress/v1\0".getBytes(StandardCharsets.US_ASCII);
+        ByteBuffer expect = ByteBuffer.allocate(domain.length + 4 + 40)
+                .put(domain).putInt(7).putLong(1).putLong(42).putLong(41).putLong(99).putLong(0x0123456789ABCDEFL);
+        assertArrayEquals(expect.array(), p);
+        assertNotEquals(Arrays.toString(p), Arrays.toString(
+                ChainAttestation.SignedProgress.signingPayload(7, 1, 42, 41, 99, 0x0123456789ABCDEEL)));
+    }
+
+    @Test
+    void trailerFormIsReported() {
+        byte[] body = EdgeSnapshotCodec.serialize(snapshot(9, "/a", "1"));
+        assertEquals(EdgeSnapshotCodec.TrailerForm.NONE, EdgeSnapshotCodec.deserializeWithTrailer(body).form());
+        assertEquals(EdgeSnapshotCodec.TrailerForm.LEGACY_EPOCH, EdgeSnapshotCodec.deserializeWithTrailer(
+                ByteBuffer.allocate(body.length + 8).put(body).putLong(5).array()).form());
+        assertEquals(EdgeSnapshotCodec.TrailerForm.TLV, EdgeSnapshotCodec.deserializeWithTrailer(
+                EdgeSnapshotCodec.appendBaseAttestation(body,
+                        new ChainAttestation.BaseAttestation(0, 1, 9, 0, 0, SIG))).form());
     }
 
     @Test

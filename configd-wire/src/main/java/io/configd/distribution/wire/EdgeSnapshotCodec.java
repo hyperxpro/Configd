@@ -35,13 +35,21 @@ public final class EdgeSnapshotCodec {
     /** F7-2 TLV tag 0x0001: the signing epoch (8-byte BE long). */
     public static final int SIGNING_EPOCH_TLV_TAG = 0x0001;
 
+    /** Which of the three F7-2 trailer forms a body carried. */
+    public enum TrailerForm {
+        NONE,
+        LEGACY_EPOCH,
+        TLV
+    }
+
     /**
      * A body decoded together with its trailer.
      *
      * @param trailerStart    offset of the first byte after the entries (the attested prefix is {@code [0, it)})
+     * @param form            the trailer form found
      * @param baseAttestation the TLV {@link ChainAttestation#BASE_ATTEST_TLV_TAG} attestation, or {@code null}
      */
-    public record Parsed(ConfigSnapshot snapshot, int trailerStart,
+    public record Parsed(ConfigSnapshot snapshot, int trailerStart, TrailerForm form,
                          ChainAttestation.BaseAttestation baseAttestation) {
     }
 
@@ -219,7 +227,7 @@ public final class EdgeSnapshotCodec {
         int trailerStart = buf.position();
         int remaining = buf.remaining();
         if (remaining == 0) {
-            return new Parsed(snapshot, trailerStart, null);
+            return new Parsed(snapshot, trailerStart, TrailerForm.NONE, null);
         }
         if (remaining >= 8 && buf.getInt(trailerStart) == SNAPSHOT_TRAILER_MAGIC) {
             buf.getInt(); // magic
@@ -228,10 +236,10 @@ public final class EdgeSnapshotCodec {
                 throw new IllegalArgumentException("snapshot trailer payloadLen " + payloadLen
                         + " does not match the " + buf.remaining() + " trailing bytes");
             }
-            return new Parsed(snapshot, trailerStart, decodeTlvs(buf));
+            return new Parsed(snapshot, trailerStart, TrailerForm.TLV, decodeTlvs(buf));
         }
         if (remaining == 8) {
-            return new Parsed(snapshot, trailerStart, null); // ADR-0028 iter-1 raw signing epoch
+            return new Parsed(snapshot, trailerStart, TrailerForm.LEGACY_EPOCH, null); // ADR-0028 iter-1
         }
         throw new IllegalArgumentException("unrecognized snapshot trailer: " + remaining + " trailing bytes");
     }
