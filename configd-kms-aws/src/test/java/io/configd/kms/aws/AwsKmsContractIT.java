@@ -5,12 +5,14 @@ import io.configd.common.kms.KmsProvider;
 import io.configd.common.kms.KmsProviderContract;
 
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 
+import java.io.IOException;
 import java.net.URI;
 import java.security.SecureRandom;
 import java.time.Duration;
@@ -100,6 +102,27 @@ final class AwsKmsContractIT extends KmsProviderContract {
     @Override
     protected KmsProvider providerAt(URI endpoint) {
         return provider(endpoint, MotoContainerFixture.ALIAS, "node-A", moto.secretKey(), TIMEOUT);
+    }
+
+    /** Moto never echoes; the echoing fake stands in for the proxy or backend that would. Closed after each case. */
+    private FakeAwsKms echoing;
+
+    @AfterEach
+    void stopEchoing() {
+        if (echoing != null) {
+            echoing.close();
+            echoing = null;
+        }
+    }
+
+    @Override
+    protected KmsProvider materialEchoingProvider() throws IOException {
+        echoing = new FakeAwsKms(MotoContainerFixture.REGION);
+        echoing.alias(MotoContainerFixture.ALIAS, echoing.createKey());
+        echoing.credentials(moto.accessKeyId(), moto.secretKey());
+        echoing.echoAfterAuth("Encrypt");
+        echoing.echoAfterAuth("Decrypt");
+        return provider(echoing.endpoint(), MotoContainerFixture.ALIAS, "node-A", moto.secretKey(), BACKEND_TIMEOUT);
     }
 
     @Override

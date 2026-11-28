@@ -101,6 +101,14 @@ class AwsKmsProviderContractTest extends KmsProviderContract {
     }
 
     @Override
+    protected KmsProvider materialEchoingProvider() {
+        // The signature still verifies; only the calls that carry the custody secret or its carrier echo.
+        kms.echoAfterAuth("Encrypt");
+        kms.echoAfterAuth("Decrypt");
+        return provider();
+    }
+
+    @Override
     protected Duration configuredTimeout() {
         return TIMEOUT;
     }
