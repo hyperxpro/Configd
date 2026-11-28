@@ -16,6 +16,7 @@ import io.configd.distribution.wire.EdgeFrameCodec;
 import io.configd.distribution.wire.ErrorCode;
 import io.configd.distribution.wire.WatchCursor;
 import io.configd.netty.NettyTransport;
+import io.configd.netty.TrackedChannels;
 import io.configd.transport.TlsConfig;
 import io.configd.transport.TlsManager;
 import io.netty.bootstrap.ServerBootstrap;
@@ -101,6 +102,7 @@ public final class NettyFanOutServer implements FanOutEndpoint {
 
     private volatile EventLoopGroup boss;
     private volatile EventLoopGroup worker;
+    private final TrackedChannels accepted = new TrackedChannels();
     private volatile Channel serverChannel;
     
     private volatile java.util.concurrent.ExecutorService authWorker;
@@ -244,6 +246,7 @@ public final class NettyFanOutServer implements FanOutEndpoint {
                 .childHandler(new ChannelInitializer<Channel>() {
                     @Override
                     protected void initChannel(Channel ch) {
+                        accepted.add(ch);
                         // Construct the per-connection handler FIRST so the outbound encoder can read its
                         // negotiated wire version: a watch connection (first WATCH_CREATE)
                         // flips conn.wireVersion to 0x02 and the encoder stamps it on every outbound frame.
@@ -331,6 +334,16 @@ public final class NettyFanOutServer implements FanOutEndpoint {
         return new SslHandler(engine);
     }
 
+    /** Package-private for the close() regression test. */
+    EventLoopGroup workerGroup() {
+        return worker;
+    }
+
+    /** Package-private for the close() regression test. */
+    int acceptedConnections() {
+        return accepted.size();
+    }
+
     @Override
     public int localPort() {
         Channel ch = serverChannel;
@@ -342,10 +355,9 @@ public final class NettyFanOutServer implements FanOutEndpoint {
         if (!running.compareAndSet(true, false)) {
             return;
         }
-        Channel ch = serverChannel;
-        if (ch != null) {
-            ch.close();
-        }
+        // Close the listener and every subscriber connection ourselves: loop teardown can leak them open,
+        // and a leaked subscriber never sees the disconnect it needs to fail over.
+        accepted.closeAll(serverChannel, worker, 2, TimeUnit.SECONDS);
         if (boss != null) {
             boss.shutdownGracefully(0, 2, TimeUnit.SECONDS);
         }

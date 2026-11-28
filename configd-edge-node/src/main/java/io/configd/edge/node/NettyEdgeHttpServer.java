@@ -3,6 +3,7 @@ package io.configd.edge.node;
 import io.configd.edge.EdgeClientCore;
 import io.configd.edge.StrongReadKeyClass;
 import io.configd.netty.NettyTransport;
+import io.configd.netty.TrackedChannels;
 import io.configd.observability.PrometheusExporter;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.ByteBuf;
@@ -62,6 +63,7 @@ public final class NettyEdgeHttpServer {
     private EventLoopGroup boss;
     private EventLoopGroup worker;
     private Channel serverChannel;
+    private final TrackedChannels accepted = new TrackedChannels();
 
     public NettyEdgeHttpServer(int port, EdgeClientCore core,
                                StrongReadKeyClass strongReadKeyClass,
@@ -83,6 +85,16 @@ public final class NettyEdgeHttpServer {
         return transport.tier();
     }
 
+    /** Package-private for the stop() regression test. */
+    EventLoopGroup workerGroup() {
+        return worker;
+    }
+
+    /** Package-private for the stop() regression test. */
+    int acceptedConnections() {
+        return accepted.size();
+    }
+
     public void start() throws InterruptedException {
         IoHandlerFactory ioFactory = transport.ioHandlerFactory();
         boss = new MultiThreadIoEventLoopGroup(1, ioFactory);
@@ -97,6 +109,7 @@ public final class NettyEdgeHttpServer {
                 .childHandler(new ChannelInitializer<Channel>() {
                     @Override
                     protected void initChannel(Channel ch) {
+                        accepted.add(ch);
                         ch.pipeline().addLast(
                                 new HttpServerCodec(MAX_INITIAL_LINE, MAX_HEADER_SIZE, MAX_CHUNK));
                         if (idleTimeoutMillis > 0) {
@@ -122,9 +135,8 @@ public final class NettyEdgeHttpServer {
     }
 
     public void stop() {
-        if (serverChannel != null) {
-            serverChannel.close();
-        }
+        // Close the listener and every accepted connection ourselves: loop teardown can leak them open.
+        accepted.closeAll(serverChannel, worker, 2, TimeUnit.SECONDS);
         if (boss != null) {
             boss.shutdownGracefully(0, 2, TimeUnit.SECONDS);
         }

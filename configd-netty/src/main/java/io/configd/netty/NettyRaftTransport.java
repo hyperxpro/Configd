@@ -103,6 +103,8 @@ public final class NettyRaftTransport implements RaftTransportEndpoint {
             Integer.getInteger("configd.raft.outboundAckTimeoutMs", 10_000);
 
     private final ConcurrentHashMap<NodeId, PeerChannel> peers = new ConcurrentHashMap<>();
+    /** Every accepted and outbound channel, so close() can close them itself (see {@link TrackedChannels}). */
+    private final TrackedChannels channels = new TrackedChannels();
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicLong framesDropped = new AtomicLong();
     private final AtomicLong inboundConnectionsRefused = new AtomicLong();
@@ -198,6 +200,7 @@ public final class NettyRaftTransport implements RaftTransportEndpoint {
                 .childHandler(new ChannelInitializer<Channel>() {
                     @Override
                     protected void initChannel(Channel ch) {
+                        channels.add(ch);
                         if (tlsManager != null) {
                             ch.pipeline().addLast(newServerSslHandler());
                         }
@@ -281,6 +284,11 @@ public final class NettyRaftTransport implements RaftTransportEndpoint {
         return tlsManager;
     }
 
+    /** The worker event-loop group (null before start). Package-private for the shutdown regression test. */
+    EventLoopGroup workerGroup() {
+        return worker;
+    }
+
     @Override
     public long framesDropped() {
         return framesDropped.get();
@@ -301,16 +309,13 @@ public final class NettyRaftTransport implements RaftTransportEndpoint {
         if (!running.compareAndSet(true, false)) {
             return;
         }
-        Channel sc = serverChannel;
-        if (sc != null) {
-            // Await the listen-socket close BEFORE tearing down the event-loop groups. On the
-            // io_uring tier a fire-and-forget close is abandoned when the ring shuts down, so the
-            // listen FD lingers and a same-port rebind fails with EADDRINUSE. NIO and Epoll tolerate
-            // fire-and-forget (close() is synchronous there) but we await unconditionally so the
-            // semantics are identical across all tiers. close() is called from application threads
-            // (server shutdown / tests), never from an event loop, so the await cannot deadlock.
-            sc.close().awaitUninterruptibly(2, TimeUnit.SECONDS);
-        }
+        // Close the listener and every accepted/outbound channel, awaiting each, BEFORE tearing down the
+        // event-loop groups. Teardown can neither be trusted to close registered channels (a leaked
+        // accepted channel is a socket the peer keeps replicating into after we restart on the same
+        // port) nor, on io_uring, to release an un-awaited listen FD (a same-port rebind then fails with
+        // EADDRINUSE). close() is called from application threads (server shutdown / tests), never from
+        // an event loop, so the awaits cannot deadlock.
+        channels.closeAll(serverChannel, worker, 2, TimeUnit.SECONDS);
         for (PeerChannel pc : peers.values()) {
             pc.close();
         }
@@ -629,6 +634,7 @@ public final class NettyRaftTransport implements RaftTransportEndpoint {
                     .handler(new ChannelInitializer<Channel>() {
                         @Override
                         protected void initChannel(Channel ch) {
+                            channels.add(ch);
                             if (tlsManager != null) {
                                 ch.pipeline().addLast(newClientSslHandler(address));
                             }

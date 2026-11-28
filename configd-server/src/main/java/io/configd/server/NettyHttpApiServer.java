@@ -11,6 +11,7 @@ import io.configd.api.ReplayGuard;
 import io.configd.common.ConfigScope;
 import io.configd.common.NodeId;
 import io.configd.netty.NettyTransport;
+import io.configd.netty.TrackedChannels;
 import io.configd.observability.ConfigdMetrics;
 import io.configd.observability.MetricsRegistry;
 import io.configd.observability.PrometheusExporter;
@@ -98,6 +99,7 @@ public final class NettyHttpApiServer {
     private EventLoopGroup boss;
     private EventLoopGroup worker;
     private Channel serverChannel;
+    private final TrackedChannels accepted = new TrackedChannels();
     private ExecutorService blockingExecutor; // runs the (blocking) decision logic off-loop
 
     
@@ -229,6 +231,16 @@ public final class NettyHttpApiServer {
         return transport.tier();
     }
 
+    /** Package-private for the stop() regression test. */
+    EventLoopGroup workerGroup() {
+        return worker;
+    }
+
+    /** Package-private for the stop() regression test. */
+    int acceptedConnections() {
+        return accepted.size();
+    }
+
     public void start() throws InterruptedException {
         blockingExecutor = Executors.newVirtualThreadPerTaskExecutor();
         IoHandlerFactory ioFactory = transport.ioHandlerFactory();
@@ -244,6 +256,7 @@ public final class NettyHttpApiServer {
                 .childHandler(new ChannelInitializer<Channel>() {
                     @Override
                     protected void initChannel(Channel ch) {
+                        accepted.add(ch);
                         if (sslContext != null) {
                             SSLEngine engine = sslContext.createSSLEngine();
                             engine.setUseClientMode(false);
@@ -304,9 +317,8 @@ public final class NettyHttpApiServer {
 
     
     public void stop() {
-        if (serverChannel != null) {
-            serverChannel.close();
-        }
+        // Close the listener and every accepted connection ourselves: loop teardown can leak them open.
+        accepted.closeAll(serverChannel, worker, 2, TimeUnit.SECONDS);
         if (boss != null) {
             boss.shutdownGracefully(0, 2, TimeUnit.SECONDS);
         }
