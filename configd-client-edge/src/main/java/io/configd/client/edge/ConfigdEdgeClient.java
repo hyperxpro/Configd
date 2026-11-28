@@ -173,6 +173,9 @@ public final class ConfigdEdgeClient implements AutoCloseable {
         String cursorKey = options.persistenceKey().orElse(null);
         WatchSession ws = new WatchSession(target, verifier, config.limits(),
                 config.cursorStore(), cursorKey, options.resumeFrom());
+        if (target.fullChainVerify()) {
+            ws.enforceFreshness(config.fullChainMaxStaleness().toMillis(), System::currentTimeMillis, scheduler);
+        }
 
         if (options.shareConnectionOf().isPresent()) {
             return shareWatch(ws, options, options.shareConnectionOf().get());

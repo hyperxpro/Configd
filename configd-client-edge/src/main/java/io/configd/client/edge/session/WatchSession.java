@@ -41,7 +41,10 @@ import java.util.concurrent.atomic.AtomicReference;
  * must link to it ({@code fromVersion == cursor[gid]}), and (b) catch-up snapshots whose base attestation
  * verifies. {@code WATCH_EVENT} and an unattested snapshot are terminal {@link ChainVerificationException}s;
  * {@code WATCH_PROGRESS} never moves the cursor (it is unsigned). A redelivered delta ({@code S <= cursor[gid]})
- * is dropped before any check. The cursor is persisted before the epoch high-water.
+ * is dropped before any check. The cursor is persisted before the epoch high-water. A forced re-bootstrap keeps
+ * each shard's pre-re-bootstrap position as a floor no base may fall below (W8-4b). Freshness comes only from
+ * {@code signed_progress} (bit5, W8-4c): a shard that has not been caught up with a verified, nonce-bound progress
+ * statement within the maximum staleness ends the watch with {@link io.configd.client.StaleStreamException}.
  */
 public final class WatchSession implements InboundFrameHandler, Flow.Publisher<WatchEvent> {
 
@@ -72,6 +75,26 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
     private volatile long topologyEpoch = WatchCursor.INITIAL_TOPOLOGY_EPOCH;
     /** Reader-thread-only: WATCH_CREATED seen on the current connection. */
     private boolean createdOnConnection;
+
+    /**
+     * full_chain_verify: per shard, the position held before the last forced re-bootstrap cleared the cursor. Until a
+     * base at or above it is accepted, no base below it and no delta is accepted for that shard (W8-4b).
+     */
+    private final Map<Integer, Long> rebootstrapFloor = new ConcurrentHashMap<>();
+
+    // W8-4c signed progress. Per connection: the last verified statement per shard (monotonic). Per watch: the
+    // wall-clock instant each covered shard stops being fresh, and a statement the cursor has not caught up with yet.
+    private final Map<Integer, Long> progressLatestSeq = new ConcurrentHashMap<>();
+    private final Map<Integer, Long> progressServerNow = new ConcurrentHashMap<>();
+    private final Map<Integer, ChainAttestation.SignedProgress> pendingProgress = new ConcurrentHashMap<>();
+    private final Map<Integer, Long> freshUntil = new ConcurrentHashMap<>();
+    private volatile long maxStalenessMs = io.configd.client.ConfigdClientConfig.DEFAULT_FULL_CHAIN_MAX_STALENESS
+            .toMillis();
+    private volatile java.util.function.LongSupplier wallClock = System::currentTimeMillis;
+    /** Until the first WATCH_CREATED, the whole watch's freshness deadline. */
+    private volatile long watchFreshUntil = Long.MAX_VALUE;
+    private final AtomicBoolean staleFired = new AtomicBoolean(false);
+    private volatile java.util.concurrent.ScheduledFuture<?> freshnessTask;
 
     private final ConcurrentHashMap<Integer, Long> cursor = new ConcurrentHashMap<>();
     private final Map<Integer, SnapshotReassembler> catchUp = new ConcurrentHashMap<>();
@@ -104,6 +127,9 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
         }
         if (fullChain) {
             verifier.bindWatchScope(cursorKey);
+            // The watch_id doubles as the W8-4c client nonce, so it must be unpredictable, not a counter.
+            java.security.SecureRandom nonces = new java.security.SecureRandom();
+            this.watchIdMinter = nonces::nextLong;
         }
         // Seed the cursor: an explicit resume, else the persisted cursor, else from-now (empty). A persisted
         // cursor that exists but cannot be read is NOT from-now: resuming at "now" would silently skip every change
@@ -289,13 +315,31 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
         onWatchIdAssigned.accept(watchId); // register for demux BEFORE sending, so the reply routes race-free
         int flags = target.flagBits();
         if (fullChain) {
-            // Always: any catch-up (initial, gap or demotion) must be attested, and every delta gid-bound.
-            flags |= EdgeFrame.WATCH_FLAG_SIGNED_BASE | EdgeFrame.WATCH_FLAG_SHARD_BOUND;
+            // Always: any catch-up (initial, gap or demotion) must be attested, every delta gid-bound, and
+            // freshness signed.
+            flags |= EdgeFrame.WATCH_FLAG_SIGNED_BASE | EdgeFrame.WATCH_FLAG_SHARD_BOUND
+                    | EdgeFrame.WATCH_FLAG_SIGNED_PROGRESS;
+            progressLatestSeq.clear();
+            progressServerNow.clear();
+            pendingProgress.clear();
         }
         WatchCursor resume;
         if (forceRebootstrap) {
             // Re-bootstrap: drop the cursor, ask for a fresh snapshot + tail (the watch-plane-native recovery).
             forceRebootstrap = false;
+            if (fullChain) {
+                // An unsigned GAP/STALE terminal or a broken snapshot can trigger this; it must never let an older
+                // (genuine) base roll the watch back, so remember where it was, live or persisted.
+                cursor.forEach((g, s) -> rebootstrapFloor.merge(g, s, Math::max));
+                if (cursorKey != null) {
+                    CursorStore.Loaded persisted = cursorStore.loadChecked(cursorKey);
+                    if (persisted.status() == CursorStore.Status.PRESENT) {
+                        for (WatchCursor.Component c : persisted.cursor().components()) {
+                            rebootstrapFloor.merge(c.gid(), c.s(), Math::max);
+                        }
+                    }
+                }
+            }
             cursor.clear();
             resume = WatchCursor.fromNow();
             flags |= EdgeFrame.WATCH_FLAG_WITH_INITIAL_SNAPSHOT;
@@ -359,6 +403,10 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
                 }
                 createdOnConnection = true;
                 handleWatchCreated(wc);
+                long deadline = wallClock.getAsLong() + maxStalenessMs;
+                for (EdgeFrame.ShardMode sm : wc.shards()) {
+                    freshUntil.putIfAbsent(sm.gid(), deadline);
+                }
             }
             case EdgeFrame.WatchEvent we -> throw new ChainVerificationException(
                     "WATCH_EVENT on a full_chain_verify watch (shard " + Integer.toUnsignedString(we.gid())
@@ -372,6 +420,8 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
                 reassemblerFor(b.gid()).begin(new EdgeFrame.SnapshotBegin(b.snapshotSeq(), b.chunkCount(),
                         b.totalBytes()));
             }
+            case EdgeFrame.WatchSnapshotChunk c when c.index() == ChainAttestation.PROGRESS_CHUNK_INDEX ->
+                    handleSignedProgress(c);
             case EdgeFrame.WatchSnapshotChunk c -> {
                 requireSignedBaseFor(c.gid(), "WATCH_SNAPSHOT_CHUNK");
                 reassemblerFor(c.gid()).chunk(new EdgeFrame.SnapshotChunk(c.index(), c.bytes()));
@@ -384,6 +434,113 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
             default -> {
                 // SUBSCRIBE_OK etc. do not belong to the watch plane; ignore benignly.
             }
+        }
+        checkFreshness();
+    }
+
+    /**
+     * Arms W8-4c freshness enforcement: a shard not caught up with a verified signed progress statement within
+     * {@code maxStalenessMs} (measured as {@code serverNowMillis + maxStalenessMs} against {@code wallClock}) ends
+     * the watch. Checked on every frame and every {@code period} on {@code scheduler}, so a stream that goes
+     * completely silent is caught too.
+     */
+    public void enforceFreshness(long maxStalenessMs, java.util.function.LongSupplier wallClock,
+                                 java.util.concurrent.ScheduledExecutorService scheduler) {
+        if (!fullChain) {
+            return;
+        }
+        this.maxStalenessMs = maxStalenessMs;
+        this.wallClock = wallClock;
+        this.watchFreshUntil = wallClock.getAsLong() + maxStalenessMs;
+        long period = Math.max(20L, Math.min(1_000L, maxStalenessMs / 4));
+        this.freshnessTask = scheduler.scheduleAtFixedRate(() -> {
+            try {
+                checkFreshness();
+            } catch (ConfigdException stale) {
+                onWatchTerminal.accept(stale);
+            }
+        }, period, period, java.util.concurrent.TimeUnit.MILLISECONDS);
+        watchTerminal.whenComplete((v, ex) -> freshnessTask.cancel(false));
+    }
+
+    private void checkFreshness() {
+        if (!fullChain || closed.get()) {
+            return;
+        }
+        long now = wallClock.getAsLong();
+        String staleShard = null;
+        if (freshUntil.isEmpty()) {
+            if (now > watchFreshUntil) {
+                staleShard = "(none created yet)";
+            }
+        } else {
+            for (Map.Entry<Integer, Long> e : freshUntil.entrySet()) {
+                if (now > e.getValue()) {
+                    staleShard = Integer.toUnsignedString(e.getKey());
+                    break;
+                }
+            }
+        }
+        if (staleShard != null && staleFired.compareAndSet(false, true)) {
+            throw new io.configd.client.StaleStreamException("full_chain_verify watch is stale: shard " + staleShard
+                    + " has had no verified signed progress it caught up with for more than " + maxStalenessMs
+                    + " ms (W8-4c) - the stream may be withheld, frozen or replayed");
+        }
+    }
+
+    /**
+     * W8-4c: verify one signed progress statement - signature over (gid, topologyEpoch, latestSeq, signingEpoch,
+     * serverNowMillis, watch_id), latestSeq never regressing and serverNowMillis strictly advancing on this
+     * connection - then mark the shard fresh once the cursor has reached latestSeq. A from-now shard with no
+     * position yet is anchored at latestSeq: that is the signed meaning of "now".
+     */
+    private void handleSignedProgress(EdgeFrame.WatchSnapshotChunk c) {
+        int gid = c.gid();
+        if ((negotiatedFlags & EdgeFrame.WATCH_FLAG_SIGNED_PROGRESS) == 0) {
+            throw new ChainVerificationException("signed progress on a watch that did not negotiate signed_progress");
+        }
+        requireCovered(gid, "signed progress");
+        ChainAttestation.SignedProgress p;
+        try {
+            p = ChainAttestation.SignedProgress.decodeValue(c.bytes());
+        } catch (IllegalArgumentException malformed) {
+            throw new ChainVerificationException("malformed signed progress for shard "
+                    + Integer.toUnsignedString(gid) + ": " + malformed.getMessage(), malformed);
+        }
+        if (c.watchId() != watchId) {
+            throw new ChainVerificationException("signed progress for another watch_id");
+        }
+        verifier.verifyProgress(gid, topologyEpoch, p, watchId);
+        Long prevSeq = progressLatestSeq.get(gid);
+        if (prevSeq != null && p.latestSeq() < prevSeq) {
+            throw new ChainVerificationException("signed progress of shard " + Integer.toUnsignedString(gid)
+                    + " regressed: latestSeq " + p.latestSeq() + " < " + prevSeq);
+        }
+        Long prevNow = progressServerNow.get(gid);
+        if (prevNow != null && p.serverNowMillis() <= prevNow) {
+            throw new ChainVerificationException("signed progress of shard " + Integer.toUnsignedString(gid)
+                    + " did not advance (serverNowMillis " + p.serverNowMillis() + " <= " + prevNow + "): replayed");
+        }
+        progressLatestSeq.put(gid, p.latestSeq());
+        progressServerNow.put(gid, p.serverNowMillis());
+        long known = cursor.get(gid);
+        boolean fromNow = known == 0L && (negotiatedFlags & EdgeFrame.WATCH_FLAG_WITH_INITIAL_SNAPSHOT) == 0
+                && !rebootstrapFloor.containsKey(gid);
+        if (fromNow && p.latestSeq() > 0L) {
+            cursor.put(gid, p.latestSeq());
+            verifier.advance(gid, p.signingEpoch());
+            persistCursorThenEpochs();
+        }
+        pendingProgress.put(gid, p);
+        settleProgress(gid);
+    }
+
+    /** Marks {@code gid} fresh if its cursor has reached the latest pending signed progress statement. */
+    private void settleProgress(int gid) {
+        ChainAttestation.SignedProgress p = pendingProgress.get(gid);
+        if (p != null && cursor.getOrDefault(gid, 0L) >= p.latestSeq()) {
+            pendingProgress.remove(gid, p);
+            freshUntil.merge(gid, p.serverNowMillis() + maxStalenessMs, Math::max);
         }
     }
 
@@ -520,6 +677,11 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
                 if (notification.seq() <= known) {
                     continue; // at-least-once redelivery (W6-1)
                 }
+                if (known == 0L && rebootstrapFloor.getOrDefault(gid, 0L) > 0L) {
+                    throw new ChainVerificationException("delta for shard " + Integer.toUnsignedString(gid)
+                            + " before the base requested by a re-bootstrap from position "
+                            + rebootstrapFloor.get(gid));
+                }
                 // Only a pure from-now component may be anchored by a delta. Once a base was requested the shard
                 // starts at the attested base (or at version 0 if it is empty), so a delta cannot stand in for it.
                 boolean anchoring = known == 0L
@@ -554,14 +716,19 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
         } finally {
             if (advanced) {
                 persistCursorThenEpochs();
+                for (Integer g : List.copyOf(pendingProgress.keySet())) {
+                    settleProgress(g);
+                }
             }
         }
     }
 
     /**
      * W8-4b: a catch-up snapshot on a full_chain_verify watch is accepted only with a base attestation whose
-     * signature verifies and whose (gid, topologyEpoch, snapshotSeq) are exactly this substream's. A base older than
-     * the cursor is discarded (never regress). The snapshot is whole-shard (match-all); the target filters locally.
+     * signature verifies and whose (gid, topologyEpoch, snapshotSeq) are exactly this substream's, in the TLV trailer
+     * form. An older base on a live position is discarded. Otherwise a base below the position held before a forced
+     * re-bootstrap, or attesting a signing epoch below the watch's or the client-wide high-water, is never applied
+     * and the watch re-bootstraps. The snapshot is whole-shard (match-all); the target filters locally.
      */
     private void handleSignedBaseEnd(EdgeFrame.WatchSnapshotEnd e) {
         SnapshotReassembler r = reassemblerFor(e.gid());
@@ -577,6 +744,10 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
         }
         ChainAttestation.BaseAttestation a = parsed.baseAttestation();
         String where = "shard " + Integer.toUnsignedString(e.gid()) + " seq " + e.snapshotSeq();
+        if (parsed.form() != EdgeSnapshotCodec.TrailerForm.TLV) {
+            throw new ChainVerificationException("snapshot for " + where + " has trailer form " + parsed.form()
+                    + "; a full_chain_verify base must carry the TLV trailer with a base attestation");
+        }
         if (a == null) {
             throw new ChainVerificationException("snapshot for " + where + " carries no base attestation");
         }
@@ -588,20 +759,24 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
         }
         verifier.verifyBase(a, ChainAttestation.sha256Prefix(body, parsed.trailerStart()));
         long seq = e.snapshotSeq();
-        if (seq < cursor.get(e.gid())) {
-            return; // an older (genuine) base: never regress
+        long live = cursor.get(e.gid());
+        if (seq < live && !rebootstrapFloor.containsKey(e.gid())) {
+            return; // an older (genuine) base on a live position: discarded, never a regression
         }
-        // The cursor alone cannot catch a stale base: a re-bootstrap (forced by an unsigned GAP_UNRECOVERABLE, an
-        // unreadable cursor, or a fresh watch) starts it at 0. The epoch high-water survives all of those, so a base
-        // must attest a floor at or above it. Not terminal - a lagging serving node sends such a base honestly - but
-        // never applied: re-bootstrap on a new connection.
-        long floor = verifier.baseFloor(e.gid());
-        if (a.signingEpoch() < floor) {
+        // A base starts a shard afresh, and every re-bootstrap path (an unsigned GAP/STALE, a broken snapshot, an
+        // unreadable cursor, a fresh watch) has cleared the cursor. Two floors survive that: the position held before
+        // the re-bootstrap and the epoch high-water (watch and client-wide). A base below either is a captured older
+        // state. Not terminal - a lagging serving node sends one honestly - but never applied: re-bootstrap on a new
+        // connection; a relay that keeps offering it ends the watch through the bounded reconnect budget.
+        long seqFloor = Math.max(live, rebootstrapFloor.getOrDefault(e.gid(), 0L));
+        long epochFloor = verifier.baseFloor(e.gid());
+        if (seq < seqFloor || a.signingEpoch() < epochFloor) {
             forceRebootstrap = true;
-            throw new UnavailableException("base for " + where + " attests signing epoch " + a.signingEpoch()
-                    + ", below the " + floor + " this client already holds for the shard: a stale or replayed base"
-                    + " is never applied (W8-4b)");
+            throw new UnavailableException("base for " + where + " (signing epoch " + a.signingEpoch()
+                    + ") is below what this client already holds for the shard (position " + seqFloor
+                    + ", epoch " + epochFloor + "): a stale or replayed base is never applied (W8-4b)");
         }
+        rebootstrapFloor.remove(e.gid());
         cursor.put(e.gid(), seq);
         verifier.advance(e.gid(), a.signingEpoch());
         List<ConfigChange> changes = new ArrayList<>();
@@ -614,6 +789,7 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
             emit(new WatchEvent(e.gid(), seq, a.commitTimestampMillis(), changes));
         }
         persistCursorThenEpochs();
+        settleProgress(e.gid());
     }
 
     private void persistCursorThenEpochs() {

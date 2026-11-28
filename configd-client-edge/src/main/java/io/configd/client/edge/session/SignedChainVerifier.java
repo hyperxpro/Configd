@@ -232,6 +232,21 @@ public final class SignedChainVerifier {
         return cached;
     }
 
+    /**
+     * Verifies a W8-4c signed progress statement for {@code gid}, bound to {@code topologyEpoch} and to the watch's
+     * {@code clientNonce} (its random watch_id), so a statement recorded on any other watch never verifies here.
+     */
+    public void verifyProgress(int gid, long topologyEpoch, ChainAttestation.SignedProgress progress,
+                               long clientNonce) {
+        requireVerifying();
+        byte[] payload = ChainAttestation.SignedProgress.signingPayload(gid, topologyEpoch, progress.latestSeq(),
+                progress.signingEpoch(), progress.serverNowMillis(), clientNonce);
+        if (!ed25519Verify(payload, progress.signature())) {
+            throw new ChainVerificationException("signed progress verification failed for shard "
+                    + Integer.toUnsignedString(gid) + " (wrong key, wrong watch, or tampered)");
+        }
+    }
+
     /** Raises shard {@code gid}'s watch and client-wide high-water; durable only after {@link #persistEpochs}. */
     public void advance(int gid, long epoch) {
         requireVerifying();

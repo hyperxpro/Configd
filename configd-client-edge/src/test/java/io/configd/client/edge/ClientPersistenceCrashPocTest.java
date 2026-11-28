@@ -105,15 +105,20 @@ class ClientPersistenceCrashPocTest {
         assertEquals(List.of("newer-still"), values(rolledBack.events),
                 "rolled-back epoch.lock: replay still dropped");
 
-        // Arm B: zero-length target after power loss => load() demotes to 0; the cursor still drops the replay.
+        // Arm B: a zero-length epoch.lock is no longer read as 0 (which would reopen the replay window): the store
+        // fails closed, and the watch refuses to start rather than run without its replay floor.
         Files.write(lock, new byte[0]);
-        assertEquals(0L, new FileEpochStore(dir).load());
-        Restart torn = restartAndServe(dir, leader, d1, d6);
-        assertEquals(List.of("newest"), values(torn.events), "torn epoch.lock: replay still dropped");
+        assertThrows(IllegalStateException.class, () -> new FileEpochStore(dir).load());
+        try (MockEdgeServer server = MockEdgeServer.startPlaintext(MockEdgeServer.Conn::parkUntilClosed);
+             ConfigdEdgeClient client = ConfigdEdgeClient.open(verifyingConfig(server.port(), leader, dir))) {
+            assertThrows(IllegalStateException.class, () -> fullChainWatch(client), "torn epoch.lock: fail closed");
+        }
+        Files.write(lock, epochLockBytes(5L));
+        Restart restored = restartAndServe(dir, leader, d1, d6);
+        assertEquals(List.of("newest"), values(restored.events), "restored floor: replay dropped, tail delivered");
 
-        // Arm C: both sidecars torn. The unreadable cursor forces a re-bootstrap that asks for a signed base; the
-        // hostile edge offers the replayed delta instead, which can never stand in for the base.
-        Files.write(lock, new byte[0]);
+        // Arm C: a torn cursor. It forces a re-bootstrap that asks for a signed base; the hostile edge offers the
+        // replayed delta instead, which can never stand in for the base.
         Files.write(cursorFile(dir, "fc"), new byte[0]);
         Restart bothLost = restartAndServe(dir, leader, d2);
         assertTrue(bothLost.create.withInitialSnapshot(), "an unreadable cursor re-bootstraps (W8-4a rule 9)");
