@@ -498,7 +498,7 @@ jobs:
           set -euo pipefail
           # One list feeds both the selector and the assertion, so an IT added to one cannot be missing
           # from the other.
-          ITS='VaultTransitKmsIT,VaultTransitKmsContractIT,AwsKmsContractIT,AzureKeyVaultContractIT,KeycloakOidcIT,EncryptedClusterVaultKmsIT,EncryptedClusterAwsKmsIT'
+          ITS='VaultTransitKmsIT,VaultTransitKmsContractIT,AwsKmsContractIT,AzureKeyVaultContractIT,KeycloakOidcIT,EncryptedClusterVaultKmsIT,EncryptedClusterAwsKmsIT,EncryptedClusterAzureKeyVaultIT'
           mvn test --no-transfer-progress \
             -pl configd-kms-vault,configd-kms-aws,configd-kms-azure,configd-authn-oidc,configd-server \
             -Dtest="$ITS" \
