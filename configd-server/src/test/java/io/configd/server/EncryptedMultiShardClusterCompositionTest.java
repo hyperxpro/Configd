@@ -66,10 +66,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * properties to the ratio proven stable by {@code NettyConsensusLivenessTest} so scheduling jitter
  * on a busy box cannot manufacture spurious churn.
  */
-// Pure hang detection: set ABOVE the sum of the internal deadline-poll budgets (2x STABILIZE + the
-// REPLICATE calls + WATCH + 2x RESTART ~= 735s worst-case) so a genuinely slow-but-progressing run on
-// the throttled box is not aborted as a hang before its own deadline-polls conclude.
-@Timeout(780)
+// Pure hang detection: set ABOVE the sum of the internal deadline-poll budgets of the longer method
+// (6x STABILIZE + 6x REPLICATE + WATCH + 2x RESTART = 1215s worst-case) so a genuinely
+// slow-but-progressing run on the throttled box is not aborted as a hang before its own deadline-polls
+// conclude. A healthy run spends a fraction of a second in each stable-leader re-confirmation.
+@Timeout(1260)
 class EncryptedMultiShardClusterCompositionTest {
 
     private static final int NODES = 3;
@@ -204,7 +205,11 @@ class EncryptedMultiShardClusterCompositionTest {
         long committed1 = commitAndAwaitReplication(servers, 1, "cfg/beta", "v-beta");
         assertTrue(committed1 > 0, "shard-1 write must reach a committed index");
 
-        int leader0 = leaderFor(servers, 0);
+        // A single mid-election read returns -1, and firstFollower(-1) could then pick the leader itself,
+        // so the watch would no longer be proven on a follower.
+        int leader0 = awaitStableLeader(servers, 0, STABILIZE_MS);
+        assertTrue(leader0 >= 0, "shard 0 must have a single stable leader before picking a follower: "
+                + leadershipSnapshot(servers, 0));
         int follower0 = firstFollower(servers, 0, leader0);
         assertTrue(follower0 >= 0, "shard 0 must have at least one follower node");
         CopyOnWriteArrayList<WatchEvent> events = new CopyOnWriteArrayList<>();
@@ -225,6 +230,12 @@ class EncryptedMultiShardClusterCompositionTest {
         // Pick a node that leads NEITHER shard, so dropping it triggers no re-election (the two
         // survivors keep their leadership and still form a 2-of-3 commit quorum). With <=2 leaders
         // across 3 nodes such a node always exists.
+        // A CANDIDATE mid-election reads as "leads nothing" in a single sample; settle both shards first.
+        for (int gid = 0; gid < SHARDS; gid++) {
+            assertTrue(awaitStableLeader(servers, gid, STABILIZE_MS) >= 0,
+                    "shard " + gid + " must have a stable leader before choosing the restart target: "
+                            + leadershipSnapshot(servers, gid));
+        }
         int restartTarget = nodeFollowingAllShards(servers);
         assertTrue(restartTarget >= 0, "a node following every shard must exist to restart cleanly: "
                 + leadershipSnapshot(servers, 0) + " " + leadershipSnapshot(servers, 1));
@@ -295,7 +306,9 @@ class EncryptedMultiShardClusterCompositionTest {
         long preKill0 = commitAndAwaitReplication(servers, 0, "cfg/kill-alpha", "v-alpha");
         long preKill1 = commitAndAwaitReplication(servers, 1, "cfg/kill-beta", "v-beta");
 
-        int victim = leaderFor(servers, 0);
+        // Re-await stability rather than sampling once: the commits above can straddle a term bump, and a
+        // single read landing mid-election reports no leader even though one is about to settle.
+        int victim = awaitStableLeader(servers, 0, STABILIZE_MS);
         assertTrue(victim >= 0, "shard 0 must have a single stable leader to kill: " + leadershipSnapshot(servers, 0));
         servers[victim].shutdown();
         running.remove(servers[victim]);

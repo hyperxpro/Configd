@@ -196,7 +196,9 @@ class LeadershipAutoBalanceE2ETest {
         assertFalse(awaitSpreadAtMost(servers, BALANCED_SPREAD, OBSERVE_MS),
                 "without the auto-balance loop the concentrated cluster must NOT self-balance within "
                         + OBSERVE_MS + "ms; " + distribution(servers));
-        int endSpread = settledSpread(servers);
+        // One instantaneous sample reads -1 ("unsettled") whenever it lands on a group's heartbeat-jitter
+        // election, which says nothing about the distribution; wait for a reading that holds steady.
+        int endSpread = awaitSettledSpread(servers, REPLICATE_MS);
         assertTrue(endSpread >= 2,
                 "the un-balanced cluster must remain concentrated (spread " + endSpread + "): "
                         + distribution(servers));
@@ -396,6 +398,29 @@ class LeadershipAutoBalanceE2ETest {
             Thread.sleep(POLL_MS);
         }
         return false;
+    }
+
+    /**
+     * A spread that reads the same across {@link #STABLE_OBSERVATIONS} consecutive settled polls, or -1 if
+     * none holds within {@code budgetMs}.
+     */
+    private static int awaitSettledSpread(ConfigdServer[] servers, long budgetMs) throws InterruptedException {
+        long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budgetMs);
+        int candidate = -1;
+        int stable = 0;
+        while (System.nanoTime() < end) {
+            int s = settledSpread(servers);
+            if (s >= 0 && s == candidate) {
+                if (++stable >= STABLE_OBSERVATIONS) {
+                    return s;
+                }
+            } else {
+                candidate = s;
+                stable = (s >= 0) ? 1 : 0;
+            }
+            Thread.sleep(POLL_MS);
+        }
+        return -1;
     }
 
     private static long totalTransfersInitiated(ConfigdServer[] servers) {
