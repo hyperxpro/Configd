@@ -2039,24 +2039,6 @@
     },
     {
       "type" : "library",
-      "bom-ref" : "pkg:maven/io.configd/configd-kms-vault@0.1.0-SNAPSHOT?type=jar",
-      "group" : "io.configd",
-      "name" : "configd-kms-vault",
-      "version" : "0.1.0-SNAPSHOT",
-      "licenses" : [ ],
-      "purl" : "pkg:maven/io.configd/configd-kms-vault@0.1.0-SNAPSHOT?type=jar"
-    },
-    {
-      "type" : "library",
-      "bom-ref" : "pkg:maven/io.configd/configd-server@0.1.0-SNAPSHOT?type=jar",
-      "group" : "io.configd",
-      "name" : "configd-server",
-      "version" : "0.1.0-SNAPSHOT",
-      "licenses" : [ ],
-      "purl" : "pkg:maven/io.configd/configd-server@0.1.0-SNAPSHOT?type=jar"
-    },
-    {
-      "type" : "library",
       "bom-ref" : "pkg:maven/org.yaml/snakeyaml@2.4?type=jar",
       "group" : "org.yaml",
       "name" : "snakeyaml",
@@ -2123,6 +2105,24 @@
           "url" : "https://bitbucket.org/snakeyaml/snakeyaml/src"
         }
       ]
+    },
+    {
+      "type" : "library",
+      "bom-ref" : "pkg:maven/io.configd/configd-kms-vault@0.1.0-SNAPSHOT?type=jar",
+      "group" : "io.configd",
+      "name" : "configd-kms-vault",
+      "version" : "0.1.0-SNAPSHOT",
+      "licenses" : [ ],
+      "purl" : "pkg:maven/io.configd/configd-kms-vault@0.1.0-SNAPSHOT?type=jar"
+    },
+    {
+      "type" : "library",
+      "bom-ref" : "pkg:maven/io.configd/configd-server@0.1.0-SNAPSHOT?type=jar",
+      "group" : "io.configd",
+      "name" : "configd-server",
+      "version" : "0.1.0-SNAPSHOT",
+      "licenses" : [ ],
+      "purl" : "pkg:maven/io.configd/configd-server@0.1.0-SNAPSHOT?type=jar"
     },
     {
       "type" : "library",
