@@ -219,7 +219,7 @@ environment too: the variable is the full key uppercased with `.` → `_`, as li
 | `.transit.key.name` | `CONFIGD_KMS_VAULT_TRANSIT_KEY_NAME` | required | Transit key name |
 | `.namespace` | `CONFIGD_KMS_VAULT_NAMESPACE` | none | Vault namespace |
 | `.tls.ca.file` | `CONFIGD_KMS_VAULT_TLS_CA_FILE` | JDK trust | PEM CA for the Vault connection |
-| `.aad.context` | `CONFIGD_KMS_VAULT_AAD_CONTEXT` | node id | AAD context bound into wrap/unwrap (sent base64-encoded); a different value cannot unseal |
+| `.aad.context` | `CONFIGD_KMS_VAULT_AAD_CONTEXT` | the cluster signing key's id | AAD context bound into wrap/unwrap (sent base64-encoded); a different value cannot unseal. The default is shared by every node of a cluster; set a distinct value per node to bind each carrier to its node |
 | `.bits` | `CONFIGD_KMS_VAULT_BITS` | `256` | Custody-secret bits (128/256/512) |
 | `.timeout.ms` | `CONFIGD_KMS_VAULT_TIMEOUT_MS` | `5000` | End-to-end deadline for each provider operation (AppRole login plus the transit call, including reading the response body); max `300000` |
 | `.auth.method` | `CONFIGD_KMS_VAULT_AUTH_METHOD` | `approle` | `approle` or `token` |
