@@ -31,18 +31,15 @@
 
         <!-- Real-Vault Testcontainers integration test (transit engine + AppRole proof). Test-scope, and the
              IT itself is guarded on -Dconfigd.it.containers=true so it does NOT run in the normal reactor - it
-             needs a Docker daemon and pulls the hashicorp/vault image. Versions pinned locally to this module,
-             matching the Keycloak IT's testcontainers 1.20.4. -->
+             needs a Docker daemon and pulls the hashicorp/vault image. -->
         <dependency>
             <groupId>org.testcontainers</groupId>
             <artifactId>testcontainers</artifactId>
-            <version>1.20.4</version>
             <scope>test</scope>
         </dependency>
         <dependency>
             <groupId>org.testcontainers</groupId>
-            <artifactId>vault</artifactId>
-            <version>1.20.4</version>
+            <artifactId>testcontainers-vault</artifactId>
             <scope>test</scope>
         </dependency>
     </dependencies>
