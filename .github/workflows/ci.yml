@@ -401,7 +401,7 @@ jobs:
     # These ITs are guarded on -Dconfigd.it.containers=true and skip themselves everywhere else, so
     # this job is the only place they get a signal. Named explicitly with -Dtest because surefire does
     # not pick up *IT classes by name pattern; failIfNoSpecifiedTests=false lets one selector span the
-    # three modules where a given IT may be absent. Excluded from ci-success so a slow image pull or
+    # modules where a given IT may be absent. Excluded from ci-success so a slow image pull or
     # registry hiccup can never block a PR.
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
@@ -423,16 +423,16 @@ jobs:
       - name: Build everything (skip tests; the IT step runs the container tests)
         run: mvn install -DskipTests --no-transfer-progress
 
-      - name: Run real-Vault + real-Keycloak container integration tests
+      - name: Run real-Vault + moto (AWS KMS) + real-Keycloak container integration tests
         # Each IT is guarded as a whole class, so one whose guard never arrived reports Skipped
         # under BUILD SUCCESS; requiring Skipped: 0 per class is what proves the containers ran.
         run: |
           set -euo pipefail
           # One list feeds both the selector and the assertion, so an IT added to one cannot be missing
           # from the other.
-          ITS='VaultTransitKmsIT,VaultTransitKmsContractIT,KeycloakOidcIT,EncryptedClusterVaultKmsIT'
+          ITS='VaultTransitKmsIT,VaultTransitKmsContractIT,AwsKmsContractIT,KeycloakOidcIT,EncryptedClusterVaultKmsIT'
           mvn test --no-transfer-progress \
-            -pl configd-kms-vault,configd-authn-oidc,configd-server \
+            -pl configd-kms-vault,configd-kms-aws,configd-authn-oidc,configd-server \
             -Dtest="$ITS" \
             -Dconfigd.it.containers=true \
             -Dsurefire.failIfNoSpecifiedTests=false 2>&1 | tee "$RUNNER_TEMP/container-it.log"
