@@ -483,16 +483,16 @@ jobs:
       - name: Build everything (skip tests; the IT step runs the container tests)
         run: mvn install -DskipTests --no-transfer-progress
 
-      - name: Run real-Vault + moto (AWS KMS) + real-Keycloak container integration tests
+      - name: Run real-Vault + moto (AWS KMS) + Lowkey (Azure Key Vault) + real-Keycloak container integration tests
         # Each IT is guarded as a whole class, so one whose guard never arrived reports Skipped
         # under BUILD SUCCESS; requiring Skipped: 0 per class is what proves the containers ran.
         run: |
           set -euo pipefail
           # One list feeds both the selector and the assertion, so an IT added to one cannot be missing
           # from the other.
-          ITS='VaultTransitKmsIT,VaultTransitKmsContractIT,AwsKmsContractIT,KeycloakOidcIT,EncryptedClusterVaultKmsIT,EncryptedClusterAwsKmsIT'
+          ITS='VaultTransitKmsIT,VaultTransitKmsContractIT,AwsKmsContractIT,AzureKeyVaultContractIT,KeycloakOidcIT,EncryptedClusterVaultKmsIT,EncryptedClusterAwsKmsIT'
           mvn test --no-transfer-progress \
-            -pl configd-kms-vault,configd-kms-aws,configd-authn-oidc,configd-server \
+            -pl configd-kms-vault,configd-kms-aws,configd-kms-azure,configd-authn-oidc,configd-server \
             -Dtest="$ITS" \
             -Dconfigd.it.containers=true \
             -Dsurefire.failIfNoSpecifiedTests=false 2>&1 | tee "$RUNNER_TEMP/container-it.log"
