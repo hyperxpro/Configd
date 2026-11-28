@@ -183,7 +183,7 @@ public final class SignedChainVerifier {
         if (!ed25519Verify(payload, signature)) {
             throw new ChainVerificationException("shard-bound delta signature verification failed " + where);
         }
-        long hw = anchors ? Math.max(watchHighWater(gid), highestSeenEpoch(gid)) : watchHighWater(gid);
+        long hw = anchors ? Math.max(watchHighWater(gid), clientWideNow(gid)) : watchHighWater(gid);
         if (delta.epoch() <= hw) {
             throw new ChainVerificationException("epoch replay rejected " + where + ": epoch " + delta.epoch()
                     + " <= highest-seen " + hw);
@@ -208,7 +208,28 @@ public final class SignedChainVerifier {
      */
     public long baseFloor(int gid) {
         requireVerifying();
-        return Math.max(watchHighWater(gid), highestSeenEpoch(gid));
+        return Math.max(watchHighWater(gid), clientWideNow(gid));
+    }
+
+    /**
+     * Shard {@code gid}'s client-wide high-water re-read from the shared {@link EpochStore}, merged into this
+     * verifier's own. Each watch has its own verifier, so the cached value can lag what another watch in this
+     * process has raised and persisted since; a fresh start (a base, an anchoring delta) is held to the current one.
+     */
+    private long clientWideNow(int gid) {
+        long cached = highestSeenEpoch(gid);
+        long stored;
+        try {
+            stored = epochStore.load(gid);
+        } catch (RuntimeException e) {
+            throw new ChainVerificationException("cannot load the epoch high-water of shard "
+                    + Integer.toUnsignedString(gid) + ": " + e.getMessage(), e);
+        }
+        if (stored > cached) {
+            highWater.put(gid, stored);
+            return stored;
+        }
+        return cached;
     }
 
     /** Raises shard {@code gid}'s watch and client-wide high-water; durable only after {@link #persistEpochs}. */

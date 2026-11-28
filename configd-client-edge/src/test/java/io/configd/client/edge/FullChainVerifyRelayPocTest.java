@@ -172,6 +172,25 @@ class FullChainVerifyRelayPocTest {
         assertEquals(List.of("v10-current", "v10-base", "v11"), healed.values());
     }
 
+    /**
+     * Attack on the fix: each watch has its own verifier, and the client-wide high-water was cached at first load.
+     * Watch B, already running, would keep judging a re-bootstrap base against the floor it loaded, even after
+     * watch A in the same process has raised and persisted it.
+     */
+    @Test
+    void regression_aRunningWatchSeesTheClientWideFloorAnotherWatchRaised() throws Exception {
+        KeyPair key = StreamFixtures.ed25519();
+        InMemoryEpochStore shared = new InMemoryEpochStore();
+        io.configd.client.edge.session.SignedChainVerifier a =
+                io.configd.client.edge.session.SignedChainVerifier.verifying(key.getPublic(), shared);
+        io.configd.client.edge.session.SignedChainVerifier b =
+                io.configd.client.edge.session.SignedChainVerifier.verifying(key.getPublic(), shared);
+        assertEquals(0L, b.baseFloor(0), "B loads the floor (and caches it)");
+        a.advance(0, 10L);
+        a.persistEpochs();
+        assertEquals(10L, b.baseFloor(0), "B must not judge a base against the floor it cached earlier");
+    }
+
     // ======================================================================================================
     // HELD probes
     // ======================================================================================================
