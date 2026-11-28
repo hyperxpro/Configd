@@ -137,6 +137,20 @@ class RaftNodeTest {
             deliverAllMessages(10);
         }
 
+        /**
+         * Partitions leader {@code id}: it ticks with everything it sends dropped until CheckQuorum
+         * demotes it. A leader that still holds its quorum denies PreVote (leader stickiness), so a
+         * test that wants a successor must take the old leader's quorum away first.
+         */
+        void isolateLeaderUntilStepDown(NodeId id) {
+            RaftNode node = nodes.get(id);
+            for (int i = 0; i < 200 && node.role() == RaftRole.LEADER; i++) {
+                node.tick();
+                transports.get(id).clear();
+            }
+            assertEquals(RaftRole.FOLLOWER, node.role(), "precondition: isolated leader must step down");
+        }
+
         /** Ticks the leader past a heartbeat interval so it propagates its advanced
          *  commitIndex to followers, then delivers the resulting messages. */
         void tickLeaderHeartbeatAndDeliver() {
@@ -226,6 +240,7 @@ class RaftNodeTest {
             long firstTerm = cluster.nodes.get(NodeId.of(1)).currentTerm();
             assertTrue(firstTerm > 0);
 
+            cluster.isolateLeaderUntilStepDown(NodeId.of(1));
             cluster.electLeader(NodeId.of(2));
 
             RaftNode newLeader = cluster.findLeader();
@@ -289,6 +304,7 @@ class RaftNodeTest {
             }
             cluster.deliverAllMessages(5);
 
+            cluster.isolateLeaderUntilStepDown(NodeId.of(1));
             cluster.electLeader(NodeId.of(2));
             RaftNode leader2 = cluster.findLeader();
             assertNotNull(leader2);
@@ -410,6 +426,77 @@ class RaftNodeTest {
             assertTrue(resp.preVote());
             assertFalse(resp.voteGranted(),
                     "Follower with recent leader should reject PreVote");
+        }
+
+        /** A PreVote from node 3 that is up to date with {@code node}'s log, at the term it would run. */
+        private RequestVoteRequest upToDatePreVoteFrom3(TestCluster cluster, NodeId node) {
+            RaftLog log = cluster.logs.get(node);
+            return new RequestVoteRequest(cluster.nodes.get(node).currentTerm() + 1, NodeId.of(3),
+                    log.lastIndex(), log.lastTerm(), true);
+        }
+
+        @Test
+        void leaderWithActiveQuorumRejectsUpToDatePreVote() {
+            // Node 3 cannot hear the leader but can reach it. If the leader granted, node 3 plus the
+            // leader would be a PreVote majority of three, and the real election that follows would
+            // depose a leader whose quorum (1, 2) is intact.
+            TestCluster cluster = new TestCluster(3);
+            cluster.electLeader(NodeId.of(1));
+            RaftNode leader = cluster.nodes.get(NodeId.of(1));
+            long term = leader.currentTerm();
+            cluster.transports.get(NodeId.of(1)).clear();
+
+            leader.handleMessage(upToDatePreVoteFrom3(cluster, NodeId.of(1)));
+
+            List<RequestVoteResponse> responses =
+                    cluster.transports.get(NodeId.of(1)).messagesOfType(RequestVoteResponse.class);
+            assertEquals(1, responses.size());
+            assertTrue(responses.getFirst().preVote());
+            assertFalse(responses.getFirst().voteGranted(), "an in-lease leader must reject PreVote");
+            assertEquals(term, responses.getFirst().term());
+            assertEquals(RaftRole.LEADER, leader.role());
+            assertEquals(term, leader.currentTerm(), "a PreVote must never move the receiver's term");
+        }
+
+        @Test
+        void leaderThatLostQuorumGrantsPreVoteAfterCheckQuorumStepDown() {
+            TestCluster cluster = new TestCluster(3);
+            cluster.electLeader(NodeId.of(1));
+            RaftNode leader = cluster.nodes.get(NodeId.of(1));
+            cluster.isolateLeaderUntilStepDown(NodeId.of(1));
+            assertNull(leader.leaderId(), "step-down must clear leaderId, ending the PreVote lease");
+
+            leader.handleMessage(upToDatePreVoteFrom3(cluster, NodeId.of(1)));
+
+            List<RequestVoteResponse> responses =
+                    cluster.transports.get(NodeId.of(1)).messagesOfType(RequestVoteResponse.class);
+            assertEquals(1, responses.size());
+            assertTrue(responses.getFirst().voteGranted(),
+                    "a leader that lost its quorum must not keep blocking a replacement");
+        }
+
+        @Test
+        void leaderStillStepsDownOnRealHigherTermRequestVote() {
+            // Stickiness is PreVote-only. RequestVote has no transfer flag on the wire, so a real
+            // higher-term vote must still depose the leader, or TimeoutNow-driven transfer breaks.
+            TestCluster cluster = new TestCluster(3);
+            cluster.electLeader(NodeId.of(1));
+            RaftNode leader = cluster.nodes.get(NodeId.of(1));
+            long term = leader.currentTerm();
+            RaftLog log = cluster.logs.get(NodeId.of(1));
+            cluster.transports.get(NodeId.of(1)).clear();
+
+            leader.handleMessage(new RequestVoteRequest(term + 1, NodeId.of(3),
+                    log.lastIndex(), log.lastTerm(), false));
+
+            assertEquals(RaftRole.FOLLOWER, leader.role());
+            assertEquals(term + 1, leader.currentTerm());
+            assertEquals(NodeId.of(3), leader.votedFor());
+            List<RequestVoteResponse> responses =
+                    cluster.transports.get(NodeId.of(1)).messagesOfType(RequestVoteResponse.class);
+            assertEquals(1, responses.size());
+            assertTrue(responses.getFirst().voteGranted());
+            assertFalse(responses.getFirst().preVote());
         }
     }
 

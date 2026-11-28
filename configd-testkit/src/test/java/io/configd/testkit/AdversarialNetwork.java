@@ -2,7 +2,9 @@ package io.configd.testkit;
 
 import io.configd.common.NodeId;
 
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.function.BiConsumer;
@@ -43,6 +45,7 @@ final class AdversarialNetwork {
 
     private final PriorityQueue<Pending> queue = new PriorityQueue<>();
     private final Set<Long> partitions = new HashSet<>();
+    private final Map<Long, Double> linkDropRates = new HashMap<>();
     private final RandomGenerator rng;
     private final int minLatencyMs;
     private final int maxLatencyMs;
@@ -104,8 +107,18 @@ final class AdversarialNetwork {
         addPartition(b, a);
     }
 
+    /**
+     * Gray failure on one directed link: drops {@code rate} of the messages {@code from -> to}, on
+     * top of the global drop rate. The RNG is consumed only on a configured link, so adding this
+     * left every existing seed's stream unchanged.
+     */
+    void setLinkDropRate(NodeId from, NodeId to, double rate) {
+        linkDropRates.put(encode(from, to), rate);
+    }
+
     void healAll() {
         partitions.clear();
+        linkDropRates.clear();
     }
 
     double dropRateForTest() {
@@ -121,6 +134,10 @@ final class AdversarialNetwork {
             return;
         }
         if (rng.nextDouble() < dropRate) {
+            return;
+        }
+        Double linkDropRate = linkDropRates.get(encode(from, to));
+        if (linkDropRate != null && rng.nextDouble() < linkDropRate) {
             return;
         }
         int latency = minLatencyMs + rng.nextInt(maxLatencyMs - minLatencyMs + 1);

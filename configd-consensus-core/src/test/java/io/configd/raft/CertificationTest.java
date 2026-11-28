@@ -367,6 +367,13 @@ class CertificationTest {
             cluster.deliverMessagesTo(Set.of(n1));
 
             cluster.dropAllMessages();
+            // n1 is partitioned before n2 times out: everything it sends is dropped until CheckQuorum
+            // demotes it. A leader still holding its quorum would rightly deny n2's PreVote.
+            for (int i = 0; i < 200 && leader.role() == RaftRole.LEADER; i++) {
+                leader.tick();
+                cluster.dropAllMessages();
+            }
+            assertEquals(RaftRole.FOLLOWER, leader.role(), "precondition: isolated n1 must step down");
             cluster.triggerElectionTimeout(n2);
             cluster.deliverAllMessages(10);
 

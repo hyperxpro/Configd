@@ -2112,17 +2112,24 @@ public final class RaftNode {
         //
         // Reject if:
         //  (a) req.term < currentTerm - the candidate is stale
-        //  (b) we have a current leader and our election timer has not expired
-        //      (meaning we recently heard from a leader, so the cluster is healthy
-        //      and this candidate is likely partitioned)
+        //  (b) we are the leader, or a follower whose election timer has not expired since it
+        //      last heard one (the cluster is healthy and this candidate is likely partitioned)
         //  (c) the candidate's log is not at least as up-to-date as ours
         boolean wouldGrantPreVote;
         if (req.term() < currentTerm) {
             wouldGrantPreVote = false;
         } else {
-            boolean hasRecentLeader = role == RaftRole.FOLLOWER
-                    && leaderId != null
-                    && electionTicksElapsed < electionTimeoutTicks;
+            // Leader stickiness (Raft dissertation section 4.2.3; etcd's in-lease check under checkQuorum):
+            // a follower losing only the leader's heartbeats (lossy link, per-peer coalescer drop) would
+            // otherwise win PreVote with the leader's own grant (a majority at N=3) and depose a leader
+            // whose quorum is intact, over and over. CheckQuorum demotes a quorum-less leader within two
+            // heartbeats, inside the 3-heartbeat minimum election timeout RaftConfig enforces, so this
+            // cannot block a needed election. Real RequestVote stays
+            // unguarded: it has no transfer flag on the frozen wire, and TimeoutNow transfer relies on it.
+            boolean hasRecentLeader = role == RaftRole.LEADER
+                    || (role == RaftRole.FOLLOWER
+                            && leaderId != null
+                            && electionTicksElapsed < electionTimeoutTicks);
             boolean logOk = log.isAtLeastAsUpToDate(req.lastLogTerm(), req.lastLogIndex());
             wouldGrantPreVote = !hasRecentLeader && logOk;
         }
