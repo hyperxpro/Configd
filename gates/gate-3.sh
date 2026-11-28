@@ -23,6 +23,9 @@ export GATE3_LOG_DIR="$LOGDIR"
 MVN="$ROOT/mvnw -B"
 MAP="$ROOT/gates/contract-test-map.md"
 EXPECT="$ROOT/gates/gate3-map-expectation.txt"
+# shellcheck source-path=SCRIPTDIR source=lib/assert-tests-ran.sh
+. "$ROOT/gates/lib/assert-tests-ran.sh"
+ASSERT_TESTS_RAN_PREFIX="GATE-3   "
 
 step_gate2() {
   if [ "${GATE3_SKIP_GATE2:-0}" = "1" ]; then
@@ -77,6 +80,8 @@ step_edgeseeds() {
   grep -E "EDGE-GATE-SUMMARY|Tests run|BUILD" "$LOGDIR/edgeseeds.log" | tail -6 || true
   grep -q "BUILD SUCCESS" "$LOGDIR/edgeseeds.log" \
     || { echo "GATE-3 edgeseeds: FAILED (see $LOGDIR/edgeseeds.log)"; return 1; }
+  assert_tests_ran "$LOGDIR/edgeseeds.log" EdgeAdversarialGateSeedSweepTest EdgeSeedCompatTest \
+    || { echo "GATE-3 edgeseeds: a named test did not execute (see $LOGDIR/edgeseeds.log)"; return 1; }
   grep -q "safetyViolations=0" "$LOGDIR/edgeseeds.log" \
     || { echo "GATE-3 edgeseeds: EDGE-GATE-SUMMARY missing or non-zero safety violations"; return 1; }
   echo "GATE-3 edgeseeds: OK (507 seeds, 0 safety violations, digest byte-identical)"
@@ -94,6 +99,8 @@ step_probe() {
   grep -E "Tests run|BUILD" "$LOGDIR/probe-sim.log" | tail -3 || true
   grep -q "BUILD SUCCESS" "$LOGDIR/probe-sim.log" \
     || { echo "GATE-3 probe: sim mode FAILED"; return 1; }
+  assert_tests_ran "$LOGDIR/probe-sim.log" ProbeMechanismTest EdgeStalenessDistributionSimTest \
+    || { echo "GATE-3 probe: a named sim test did not execute (see $LOGDIR/probe-sim.log)"; return 1; }
 
   # Live modes (wall time — both halves; honest-caveat output, NOT a perf gate).
   # benchmarks.jar carries the probe main; package it fresh (shaded-jar trap).
@@ -136,6 +143,8 @@ step_walk() {
   grep -E "Tests run|BUILD" "$LOGDIR/walk.log" | tail -3 || true
   grep -q "BUILD SUCCESS" "$LOGDIR/walk.log" \
     || { echo "GATE-3 walk: slow-consumer state machine walk FAILED"; return 1; }
+  assert_tests_ran "$LOGDIR/walk.log" SlowConsumerStateMachineWalkTest \
+    || { echo "GATE-3 walk: SlowConsumerStateMachineWalkTest did not execute (see $LOGDIR/walk.log)"; return 1; }
   echo "GATE-3 walk: OK (full machine in recorded order + replay determinism + flap scenario)"
 }
 

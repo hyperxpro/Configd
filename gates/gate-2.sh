@@ -16,8 +16,11 @@
 #                   SnapshotCrashRecoveryTest
 #                   TcpRaftTransportBlackholeTest +
 #                          NoBlockingConnectOnConsensusPathTest
-#                   TimingConversionTests   StrongReadFailClosedTest
+#                   RaftNodeTest$TimingConversionTests
+#                   StrongReadPolicyTest + JdkAdminApiServerContractTest
+#                          (strong-read fail-closed)
 #                   ReconfigurationTest     SimulationDeterminismTest
+#                   Every named class must EXECUTE >= 1 test (gates/lib/assert-tests-ran.sh).
 #   (c) seeds       the committed adversarial gate seed set (>= 500 seeds,
 #                   gates/../configd-testkit/src/test/resources/gate/
 #                   adversarial-gate-seeds.txt) with FULL invariant checking,
@@ -54,6 +57,16 @@ mkdir -p "$LOGDIR"
 export GATE2_LOG_DIR="$LOGDIR"
 
 MVN="$ROOT/mvnw -B"
+# shellcheck source-path=SCRIPTDIR source=lib/assert-tests-ran.sh
+. "$ROOT/gates/lib/assert-tests-ran.sh"
+ASSERT_TESTS_RAN_PREFIX="GATE-2   "
+
+# BUILD SUCCESS under failIfNoSpecifiedTests=false also passes a selector that matched nothing.
+# Usage: tests_ran <step> <log> <class[:N]>...
+tests_ran() {
+  local step="$1" log="$2"; shift 2
+  assert_tests_ran "$log" "$@" || { echo "GATE-2 $step: a named test did not execute (see $log)"; return 1; }
+}
 
 step_gate1() {
   if [ "${GATE2_SKIP_GATE1:-0}" = "1" ]; then
@@ -80,22 +93,32 @@ step_p0tests() {
   # logs retain the surefire summary for diagnosis.
   if ! $MVN install -DskipTests 2>&1 | tee "$LOGDIR/p0-install.log" | tail -2; then
     echo "GATE-2 p0tests: reactor install failed (see $LOGDIR/p0-install.log)"; return 1; fi
+  # TimingConversionTests is @Nested in RaftNodeTest, so the selector names the outer class
+  # (a bare nested-class name matches nothing) and the assertion names the nested one.
   if ! $MVN -pl configd-consensus-core -am test \
-    -Dtest='CommitOutcomeSeamTest,SnapshotCrashRecoveryTest,TimingConversionTests,ReconfigurationTest' \
+    -Dtest='CommitOutcomeSeamTest,SnapshotCrashRecoveryTest,RaftNodeTest,ReconfigurationTest' \
     -Dsurefire.failIfNoSpecifiedTests=false 2>&1 | tee "$LOGDIR/p0-consensus.log" | tail -4; then
     echo "GATE-2 p0tests: consensus-core FAILED (see $LOGDIR/p0-consensus.log)"; return 1; fi
+  tests_ran p0tests "$LOGDIR/p0-consensus.log" \
+    CommitOutcomeSeamTest SnapshotCrashRecoveryTest 'RaftNodeTest$TimingConversionTests' ReconfigurationTest || return 1
   if ! $MVN -pl configd-transport -am test \
     -Dtest='TcpRaftTransportBlackholeTest,NoBlockingConnectOnConsensusPathTest' \
     -Dsurefire.failIfNoSpecifiedTests=false 2>&1 | tee "$LOGDIR/p0-transport.log" | tail -4; then
     echo "GATE-2 p0tests: transport FAILED (see $LOGDIR/p0-transport.log)"; return 1; fi
+  tests_ran p0tests "$LOGDIR/p0-transport.log" TcpRaftTransportBlackholeTest NoBlockingConnectOnConsensusPathTest || return 1
+  # The strong-read fail-closed cases live in AbstractAdminApiServerContract; the JDK transport
+  # subclass carries them here (gate-7 re-proves them on the Netty transports).
   if ! $MVN -pl configd-server -am test \
-    -Dtest='RaftProposerCommitConfirmTest,StrongReadFailClosedTest' \
+    -Dtest='RaftProposerCommitConfirmTest,StrongReadPolicyTest,JdkAdminApiServerContractTest' \
     -Dsurefire.failIfNoSpecifiedTests=false 2>&1 | tee "$LOGDIR/p0-server.log" | tail -4; then
     echo "GATE-2 p0tests: server FAILED (see $LOGDIR/p0-server.log)"; return 1; fi
+  tests_ran p0tests "$LOGDIR/p0-server.log" \
+    RaftProposerCommitConfirmTest StrongReadPolicyTest JdkAdminApiServerContractTest || return 1
   if ! $MVN -pl configd-testkit -am test \
     -Dtest='AckEqualsCommitTest,SimulationDeterminismTest' -Dconfigd.seedSweep.count=100 \
     -Dsurefire.failIfNoSpecifiedTests=false 2>&1 | tee "$LOGDIR/p0-testkit.log" | tail -4; then
     echo "GATE-2 p0tests: testkit FAILED (see $LOGDIR/p0-testkit.log)"; return 1; fi
+  tests_ran p0tests "$LOGDIR/p0-testkit.log" AckEqualsCommitTest SimulationDeterminismTest || return 1
   echo "GATE-2 p0tests: OK (all named discriminating tests green)"
 }
 
@@ -104,6 +127,7 @@ step_seeds() {
   if ! $MVN -pl configd-testkit -am test -Dtest='AdversarialGateSeedSweepTest' \
     -Dsurefire.failIfNoSpecifiedTests=false 2>&1 | tee "$LOGDIR/seeds.log" | tail -4; then
     echo "GATE-2 seeds: gate seed set FAILED (see $LOGDIR/seeds.log)"; return 1; fi
+  tests_ran seeds "$LOGDIR/seeds.log" AdversarialGateSeedSweepTest || return 1
   echo "GATE-2 seeds: OK (committed gate seed set, full invariants, zero violations)"
 }
 
@@ -126,10 +150,13 @@ step_linzgate() {
   if grep -qE "Skipped: [1-9]" "$LOGDIR/linz-selftests.log"; then
     echo "GATE-2 linzgate: self-tests SKIPPED tests (PORCUPINE_BIN gating?) — failing"; return 1
   fi
+  assert_tests_ran_unskipped "$LOGDIR/linz-selftests.log" CheckerSelfTest HistoryWriterUnitTest \
+    || { echo "GATE-2 linzgate: a self-test class did not execute (see $LOGDIR/linz-selftests.log)"; return 1; }
   # (ii) sim-history linearizability over the gate seed (cheap, no cluster, no sudo).
   if ! $MVN -pl configd-testkit -am test -Dtest='OpHistoryTest' \
     -Dsurefire.failIfNoSpecifiedTests=false 2>&1 | tee "$LOGDIR/linz-simhist-gen.log" | tail -4; then
     echo "GATE-2 linzgate: sim-history generation FAILED (see $LOGDIR/linz-simhist-gen.log)"; return 1; fi
+  tests_ran linzgate "$LOGDIR/linz-simhist-gen.log" OpHistoryTest || return 1
   local hist
   hist="$(ls "$ROOT"/configd-testkit/target/sim-histories/history-*.jsonl 2>/dev/null | head -1 || true)"
   [ -n "$hist" ] || { echo "GATE-2 linzgate: no sim history emitted"; return 1; }
@@ -269,6 +296,8 @@ step_assertions() {
     -Dtest='AssertionTwinFiringTest' -Dsurefire.failIfNoSpecifiedTests=false \
     2>&1 | tee "$LOGDIR/assertions.log" | tail -4; then
     echo "GATE-2 assertions: twin firing tests FAILED (see $LOGDIR/assertions.log)"; return 1; fi
+  # Package-qualified: the two same-named classes are separate proofs, so each must run.
+  tests_ran assertions "$LOGDIR/assertions.log" raft.AssertionTwinFiringTest store.AssertionTwinFiringTest || return 1
   echo "GATE-2 assertions: OK (every twin observed firing)"
 }
 

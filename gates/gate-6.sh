@@ -27,15 +27,14 @@ echo "=== GATE-6 (Session 6: operability & deployment readiness) — logs in $LO
 
 fail() { echo "GATE-6 FAIL [$1]: $2" >&2; exit 1; }
 
-# Asserts a surefire class ran with >=1 test and zero failures/errors (non-vacuity).
+# shellcheck source-path=SCRIPTDIR source=lib/assert-tests-ran.sh
+. "$ROOT/gates/lib/assert-tests-ran.sh"
+ASSERT_TESTS_RAN_PREFIX="GATE-6   "
+
+# Asserts a surefire class EXECUTED >=1 test (run minus skipped) with zero failures/errors
+# (non-vacuity: a test skipped by a guard nobody set still reports "Tests run: 1").
 assert_class_green() {
-  local log="$1" cls="$2"
-  local line
-  line="$(grep -E "Tests run: [0-9]+, Failures: [0-9]+, Errors: [0-9]+.* -- in .*${cls}$" "$log" | tail -1 || true)"
-  [ -n "$line" ] || { tail -30 "$log"; fail tests "non-vacuity: ${cls} did not run (renamed/skipped?)"; }
-  echo "$line" | grep -qE "Tests run: [1-9][0-9]*, Failures: 0, Errors: 0" \
-    || { echo "  $line"; fail tests "${cls} did not pass with >=1 test and 0 failures/errors"; }
-  echo "GATE-6   ✓ ${cls}: ${line#*-- in }"
+  assert_tests_ran "$1" "$2" || fail tests "non-vacuity: $2 did not execute >=1 test with 0 failures/errors (see $1)"
 }
 
 # 2-vCPU box discipline: never overlap another Maven workload.

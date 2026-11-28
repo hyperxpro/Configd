@@ -49,7 +49,15 @@ jobs:
         run: mvn test -pl configd-testkit -am --no-transfer-progress -Dtest="*Simulation*,*EndToEnd*,*Consistency*" -Dsurefire.failIfNoSpecifiedTests=false
 
       - name: Seed sweep (10k seeds)
-        run: mvn test -pl configd-testkit -am --no-transfer-progress -Dtest="SeedSweepTest" -Dconfigd.seedSweep.count=10000 -Dsurefire.failIfNoSpecifiedTests=false
+        # pipefail because a bare `run:` is `bash -e`, so the tee would hide Maven's exit code. The
+        # assertion fails the step if SeedSweepTest was renamed or skipped, which BUILD SUCCESS
+        # under failIfNoSpecifiedTests=false does not; :10000 pins the seed count actually executed.
+        run: |
+          set -euo pipefail
+          mvn test -pl configd-testkit -am --no-transfer-progress -Dtest="SeedSweepTest" -Dconfigd.seedSweep.count=10000 -Dsurefire.failIfNoSpecifiedTests=false \
+            2>&1 | tee "$RUNNER_TEMP/seed-sweep.log"
+          . gates/lib/assert-tests-ran.sh
+          assert_tests_ran "$RUNNER_TEMP/seed-sweep.log" SeedSweepTest:10000
 
       - name: Upload test reports
         uses: actions/upload-artifact@v4.6.2
@@ -376,12 +384,17 @@ jobs:
         run: mvn install -DskipTests --no-transfer-progress
 
       - name: Run real-Vault + real-Keycloak container integration tests
+        # Each IT is guarded as a whole class, so one whose guard never arrived reports Skipped
+        # under BUILD SUCCESS; requiring Skipped: 0 per class is what proves the containers ran.
         run: |
+          set -euo pipefail
           mvn test --no-transfer-progress \
             -pl configd-kms-vault,configd-authn-oidc,configd-server \
             -Dtest='VaultTransitKmsIT,KeycloakOidcIT,EncryptedClusterVaultKmsIT' \
             -Dconfigd.it.containers=true \
-            -Dsurefire.failIfNoSpecifiedTests=false
+            -Dsurefire.failIfNoSpecifiedTests=false 2>&1 | tee "$RUNNER_TEMP/container-it.log"
+          . gates/lib/assert-tests-ran.sh
+          assert_tests_ran_unskipped "$RUNNER_TEMP/container-it.log" VaultTransitKmsIT KeycloakOidcIT EncryptedClusterVaultKmsIT
         timeout-minutes: 45
 
       - name: Upload container-integration logs

@@ -4,7 +4,8 @@
 # Cumulative with gates 1+2+3: a green gate-4 REQUIRES a green gate-3 (step a;
 # gate-3 runs gate-2 which runs gate-1). Exits non-zero on ANY failure; no
 # silent placeholders. A gate that is wired but never executed is the
-# phantom-CI failure mode — every step asserts a real BUILD SUCCESS.
+# phantom-CI failure mode — every step asserts a real BUILD SUCCESS and that each named
+# test class executed (gates/lib/assert-tests-ran.sh).
 #
 #
 # Environment knobs (CI must not set the skips on the nightly full run):
@@ -23,13 +24,23 @@ export GATE4_LOG_DIR="$LOGDIR"
 
 MVN="$ROOT/mvnw -B"
 NOSPEC="-Dsurefire.failIfNoSpecifiedTests=false"
+# shellcheck source-path=SCRIPTDIR source=lib/assert-tests-ran.sh
+. "$ROOT/gates/lib/assert-tests-ran.sh"
+ASSERT_TESTS_RAN_PREFIX="GATE-4   "
 
-# Run a scoped test invocation, log it, and assert a real BUILD SUCCESS.
+# Run a scoped test invocation, log it, assert a real BUILD SUCCESS, and assert every class in
+# the selector executed: under $NOSPEC a class from another module just matches nothing.
 # Usage: run_tests <label> <module> <comma-test-list> [extra mvn args...]
-run_tests() {
-  local label="$1" module="$2" tests="$3"; shift 3
-  local log="$LOGDIR/$label.log"
+run_tests() { _run_tests assert_tests_ran "$@"; }
+# For property-gated sweeps: a sweep whose guard property never reached the test JVM reports
+# Skipped, which fails here instead of passing as a green no-op.
+run_sweep() { _run_tests assert_tests_ran_unskipped "$@"; }
+
+_run_tests() {
+  local check="$1" label="$2" module="$3" tests="$4"; shift 4
+  local log="$LOGDIR/$label.log" classes
   cd "$ROOT"
+  classes="$(tests_in_selector "$tests")" || return 1
   # Inside `if`: under set -e a bare failing pipeline would exit before naming the failed step.
   # The diagnostic greps get `|| true` because set -e still applies in the branch bodies.
   if ! $MVN -pl "$module" test -Dtest="$tests" $NOSPEC "$@" >"$log" 2>&1; then
@@ -38,6 +49,8 @@ run_tests() {
   fi
   grep -E "Tests run|BUILD" "$log" | tail -4 || true
   grep -q "BUILD SUCCESS" "$log" || { echo "GATE-4 $label: FAILED, no BUILD SUCCESS (see $log)"; return 1; }
+  # shellcheck disable=SC2086 # one word per class by construction
+  "$check" "$log" $classes || { echo "GATE-4 $label: FAILED, a selected test did not execute (see $log)"; return 1; }
 }
 
 step_gate3() {
@@ -65,8 +78,8 @@ step_install() {
 }
 
 step_liveness() {
-  run_tests liveness configd-consensus-core \
-    "Rr103InflightWindowRecoveryTest,LivenessBoundedProgressSweepTest,Rr095StallSeedDiagnosisTest"
+  run_tests liveness configd-consensus-core "Rr103InflightWindowRecoveryTest"
+  run_tests liveness-testkit configd-testkit "LivenessBoundedProgressSweepTest,Rr095StallSeedDiagnosisTest"
   echo "GATE-4 liveness: OK (RR-103 fix + bounded-progress sweep + RR-095 7-seed diagnosis)"
 }
 
@@ -119,10 +132,10 @@ step_nightly() {
     echo "GATE-4 nightly: SKIPPED by GATE4_SKIP_NIGHTLY=1 (LOUD: heavy integrated sweeps NOT run this run)"
     return 0
   fi
-  run_tests nightly-edge configd-testkit "EdgeIntegratedNightlySweepTest" -Dconfigd.edge.nightly=true
-  run_tests nightly-rr095 configd-testkit "Rr095StallSeedsIntegratedRerunTest" -Dconfigd.rr095.rerun=true
+  run_sweep nightly-edge configd-testkit "EdgeIntegratedNightlySweepTest" -Dconfigd.edge.nightly=true
+  run_sweep nightly-rr095 configd-testkit "Rr095StallSeedsIntegratedRerunTest" -Dconfigd.rr095.rerun=true
   # Sustained mini-Jepsen (mixed-fault, long horizon) against the fully-fixed system.
-  run_tests nightly-jepsen configd-testkit "MiniJepsenSweepTest" \
+  run_sweep nightly-jepsen configd-testkit "MiniJepsenSweepTest" \
     -Dconfigd.minijepsen.seeds=16 -Dconfigd.minijepsen.horizon=20000
   echo "GATE-4 nightly: OK (integrated edge 10k sweep + RR-095 integrated rerun + mini-Jepsen, 0 safety violations)"
 }
