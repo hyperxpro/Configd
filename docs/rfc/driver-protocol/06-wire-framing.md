@@ -366,6 +366,14 @@ the **2 MiB frame cap** (F3-2); a driver MAY additionally apply its own tighter 
 > (the position fields and the signature are already on the wire), so it does **not** bump the wire version
 > or rebaseline any golden fixture. A verifying driver **MUST** reject a signature carried on an `epoch == 0`
 > delta (production never emits that shape).
+>
+> **Shard-bound re-signature (§02 W8-4a, WATCH_CREATE bit4).** The payload above does **not** bind the shard
+> `gid`, and one cluster key signs every shard. On a `full_chain_verify` watch that negotiated `shard_bound`, the
+> serving node therefore replaces each forwarded delta's `nonce` with the 8-byte shard hint
+> `BE32(0x47494431) || BE32(gid)` and its `signature` with an Ed25519 signature over the domain-separated,
+> gid-bound message of W8-4a. The F6-3 **layout is unchanged** (`sigLen = 64`, `nonceLen = 8`, every other field
+> carried as is), and nothing changes for any connection that did not set bit4 — no existing byte, golden, or
+> the meaning of the epoch > 0 payload above.
 
 **F6-4 `SNAPSHOT_BEGIN` (`0x04`)** — *server→client*; golden `snapshot_begin.bin`:
 
@@ -395,21 +403,27 @@ mismatched snapshot — it **MUST NOT** apply a partial snapshot as complete (si
 
 **F6-6a (the hydration snapshot is transport-authenticated, not signed — a normative trust boundary).** The
 reassembled snapshot body (F7-2) carries **no per-snapshot signature or MAC** — unlike the `NOTIFY` delta chain,
-whose per-delta Ed25519 signatures (F6-3) are end-to-end authenticity **above** the transport. A driver
-hydrating from a snapshot therefore **trusts the server's base-state bytes on the strength of the authenticated
-transport** (the mTLS server identity, F9) plus the frame CRC (transport integrity, F2-2) — **not** a
-cryptographic signature. The signed delta chain is the tamper-evidence on every **increment** applied over that
-trusted base. Three consequences a conforming driver **MUST** internalize:
+whose per-delta Ed25519 signatures (F6-3) are end-to-end authenticity **above** the transport — **except** a
+`full_chain_verify` watch's snapshot under `signed_base` (§02 W8-4b), which carries a base attestation in
+trailer TLV `0x0002` (F7-2). Without it a driver hydrating from a snapshot **trusts the base-state bytes on the
+strength of the authenticated transport** (the mTLS server identity, F9) plus the frame CRC (transport integrity,
+F2-2) — **not** a cryptographic signature. The signed delta chain is the tamper-evidence on every **increment**
+applied over that base. Four consequences a conforming driver **MUST** internalize:
 
-1. Signature verification (`full_chain_verify` / a configured verifier) applies to the **delta chain**, **not**
-   the snapshot: a verifying driver verifies deltas and **trusts** the snapshot base — this is **correct and
-   deliberate**, not an unverified-input gap.
-2. The snapshot's authenticity is **only as strong as the transport**. A driver **MUST NOT** accept and rely on
-   a hydration snapshot over an unauthenticated / plaintext transport (F9, OV7-1) — nothing else binds the base
-   state to the real leader.
-3. A driver **MUST** still bound the snapshot **structurally** (exactly `chunkCount` chunks, reassembled length
-   == `totalBytes`, and its own accumulation ceilings) so a hostile or buggy server cannot amplify allocation —
-   even though it cannot **forge** the base state without also defeating mTLS.
+1. Outside `full_chain_verify`, signature verification applies to the **delta chain**, **not** the snapshot: a
+   verifying driver verifies deltas and **trusts** the snapshot base on the strength of the transport.
+2. The snapshot's authenticity is **only as strong as the transport, and only as strong as the trust in the
+   transport's endpoint**. mTLS authenticates **whoever terminates it**: when the edge, a proxy, or any relay is
+   that endpoint, mTLS proves the snapshot came from *that relay*, not from a key holder, and the relay can forge
+   the base state outright. An unsigned base is therefore acceptable **only** when the mTLS endpoint is itself a
+   trusted Configd node (the trusted-edge mode, §02 W8-4); a driver that does not trust its endpoint **MUST** use
+   `full_chain_verify`, where an unattested base is rejected (§02 W8-4a/W8-4b). (This corrects the earlier claim
+   that a base "cannot be forged without also defeating mTLS" — false when the untrusted edge is the mTLS
+   endpoint.)
+3. A driver **MUST NOT** accept and rely on an unattested hydration snapshot over an unauthenticated / plaintext
+   transport (F9, OV7-1) — nothing else binds the base state to the real leader.
+4. A driver **MUST** still bound the snapshot **structurally** (exactly `chunkCount` chunks, reassembled length
+   == `totalBytes`, and its own accumulation ceilings) so a hostile or buggy server cannot amplify allocation.
 
 **F6-7 `CURSOR_ACK` (`0x07`)** — *client→server*; golden `cursor_ack.bin`: `[8 u64] seq` (`[0,2^63)` — F5-1;
 **client-emitted**). This is **mandatory flow-control**, not optional progress: see F10-3.
@@ -597,13 +611,25 @@ length is a **signed `i32`** bounded to `[0, 1 MiB]`.
     if the remaining bytes begin with magic 0xC0FD7A11:
         [4 u32 magic=0xC0FD7A11][4 u32 payloadLen][payloadLen bytes of TLV records]
             each TLV record: [2 u16 tag][4 u32 valueLen][value]
-            defined: tag 0x0001 = signing_epoch (8-byte BE long); a reader MUST SKIP unknown tags (≥ 0x0002)
+            defined: tag 0x0001 = signing_epoch (8-byte BE long)  [durable state-machine snapshot]
+                     tag 0x0002 = base attestation (100 bytes, §02 W8-4b)  [edge serializer, signed_base only]
+            a reader MUST SKIP unknown tags (≥ 0x0003)
     else if EXACTLY 8 bytes remain (no magic):
         a legacy raw [8-byte BE long] signing_epoch (ADR-0028 iter-1 form)
     else (no bytes remain):
         no trailer
 ```
 
+> **TLV `0x0002` — the base attestation (§02 W8-4b).** Value (100 bytes, big-endian):
+> `[4 u32 gid][8 u64 topologyEpoch][8 u64 snapshotSeq][8 u64 signingEpoch][8 u64 commitTimestampMillis]`
+> `[64 Ed25519 signature]`, the signature covering
+> `"configd/base-attest/v1" || BE32(gid) || BE64(topologyEpoch) || BE64(snapshotSeq) || BE64(signingEpoch) ||
+> BE64(commitTimestampMillis) || SHA-256(body[0, trailerStart))`, where `trailerStart` is the first byte after the
+> entries. The edge serializer emits the trailer **only** for a `full_chain_verify` watch that set `signed_base`
+> (WATCH_CREATE bit3), as `[magic][payloadLen = 106][tag 0x0002][valueLen = 100][value]`; every other edge snapshot
+> stays trailer-less, byte-identical to before. The durable state-machine snapshot never carries tag `0x0002`. A
+> reader that predates the tag skips it (the rule above), so registering it changes no existing reader.
+>
 > **Three-way trailer detection (ADR-0028 backward-compat):** `magic ⇒ TLV` / `exactly 8 bytes, no magic ⇒
 > raw epoch long` / `else ⇒ none`. The edge typically serves **freshly-produced** snapshots (TLV or none); a
 > defensive driver **SHOULD** implement all three so a legacy on-disk snapshot does not mis-parse. Bound

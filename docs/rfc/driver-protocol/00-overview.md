@@ -186,9 +186,12 @@ is available** — opt-in AES-256-GCM, **off by default** — so a driver **MUST
 encrypted at rest on the strength of the protocol — §04 D3-5b); the optional **replay guard** is
 **passive-replay-only**, not request integrity (§04 D11-3); the **edge hydration snapshot** is
 **transport-authenticated (mTLS), not cryptographically signed** — only the incremental delta chain carries
-per-delta Ed25519 tamper-evidence, so a driver trusts the snapshot base state on the strength of the
-authenticated transport and **MUST NOT** accept a hydration snapshot over an unauthenticated transport (§06
-F6-6a). A driver **MUST NOT** over-rely on any of these.
+per-delta Ed25519 tamper-evidence, so outside `full_chain_verify` a driver trusts the snapshot base state on the
+strength of the authenticated transport and **MUST NOT** accept a hydration snapshot over an unauthenticated
+transport (§06 F6-6a). mTLS authenticates **its endpoint**, so this trust is only as good as that endpoint: an
+untrusted edge or relay that terminates the client's mTLS **can** forge the base state, and the only defence
+against it is `full_chain_verify` with its signed base (§02 W8-4a/W8-4b). A driver **MUST NOT** over-rely on any
+of these.
 
 **OV7-3 (fail closed on unknown — normative, all surfaces).** A driver **MUST** fail closed on anything it
 does not recognize: an unknown HTTP status / header / `?scope=` value; an unknown edge wire version, frame

@@ -286,7 +286,10 @@ per-shard progress.
 
 **W4-4 (idle watchers MUST advance on bookmarks).** A cursor component advances over **all** of a shard's
 commits, but a filtered watcher receives **only matching** events. A driver **MUST** advance the relevant
-cursor component on a `WATCH_PROGRESS` bookmark (§5.5), **even with no delivered events**. *(Rationale: an
+cursor component on a `WATCH_PROGRESS` bookmark (§5.5), **even with no delivered events** — except on a
+`full_chain_verify` watch, whose cursor advances **only** by a verified delta's signed `toVersion` or an
+attested base (W8-4a): the bookmark is unsigned, and every commit of a covered shard arrives as a signed
+delta anyway, so nothing is lost by ignoring it. *(Rationale: an
 idle prefix-watcher on a **busy** shard receives no matching events; if its component does not advance over
 the non-matching commits, the shard compacts past it and forces an avoidable snapshot resync on reconnect.
 This is etcd's `progress_notify`/"Bookmarkable" property — and it matters **more** under sharding because
@@ -331,9 +334,13 @@ of writing is `0x0A`; §2 assigns `0x0A`..`0x12`.
 
 **W5-2 (reused existing frames).** §2 also **reuses** these existing frames unchanged: `ERROR_CLOSE`
 (`0x09`) for **connection-level** (not per-watch) terminal close; and, **only in `full_chain_verify` mode**
-(W8-4), `NOTIFY` (`0x03`) to deliver the verbatim signed chain (the client then verifies and filters
-locally). All other existing frames remain the connection-level fan-out vocabulary and are not part of the
-client-facing watch surface.
+(W8-4), `NOTIFY` (`0x03`) to deliver the signed chain (the client then verifies and filters locally). For a
+`full_chain_verify` watch the server **MUST** deliver every commit of every covered shard as `NOTIFY` and
+**MUST NOT** translate it into a `WATCH_EVENT` (an unsigned, edge-filtered frame the driver cannot verify;
+W8-4a rejects it). Without `shard_bound` (W5-4a bit4) the `NOTIFY` is forwarded verbatim (leader-signed; legal
+only at N = 1, W8-4a); with `shard_bound` each delta is re-signed by the serving node over its `gid` (W8-4a)
+— the `NOTIFY` byte layout (F6-3) is unchanged either way. All other existing frames remain the
+connection-level fan-out vocabulary and are not part of the client-facing watch surface.
 
 **W5-3 (why §2 adds watch-scoped snapshot frames rather than reusing `SNAPSHOT_*`).** The existing
 `SNAPSHOT_{BEGIN,CHUNK,END}` (`0x04`..`0x06`) are **connection-level** and carry **no** `watch_id`/`gid`.
@@ -355,7 +362,8 @@ WATCH_CREATE payload:
   [ target_kind:u8 ]             # 0=KEY, 1=PREFIX, 2=FULL
   [ path_len:u32 ][ path:bytes ] # UTF-8 canonical path (§1 §3); path_len==0 for FULL
   [ cursor_vector ]              # W3-5 encoding; count==0 ⇒ "from now per shard"
-  [ flags:u8 ]                   # bit0=full_chain_verify, bit1=prev_value, bit2=with_initial_snapshot (W5-4a)
+  [ flags:u8 ]                   # bit0=full_chain_verify, bit1=prev_value, bit2=with_initial_snapshot,
+                                 # bit3=signed_base, bit4=shard_bound (W5-4a); bits 5-7 undefined
 ```
 
 **W5-4.** `WATCH_CREATE` creates a new watch, or **resumes** an existing logical watch after reconnect (a
@@ -378,10 +386,22 @@ or progress frame for it. `watch_id` **MUST** be unique per connection (W2-8). F
   (§5.8) **before** the first tail event, then resumes tailing. This is the **only** way to request existing
   state; **cursor `0` alone means "from now per shard," not "replay"** (W3-4). A driver that wants a
   watch-plus-current-state **MUST** set this bit (the v1-mandated snapshot-then-tail path).
+- **`bit3 = signed_base`** — a `full_chain_verify` sub-mode (W8-4b): every catch-up snapshot the server sends
+  to the watch (initial, gap, or demotion) **MUST** carry a base attestation in snapshot-trailer TLV `0x0002`
+  (§06 F7-2). Requires bit0. `full_chain_verify` **with** `with_initial_snapshot` **MUST** set it — a server
+  **MUST** reject bit0 + bit2 without bit3 with `BAD_SUBSCRIBE` (an unsigned base cannot be verified).
+- **`bit4 = shard_bound`** — a `full_chain_verify` sub-mode (W8-4a): the serving node re-signs every forwarded
+  delta over its shard `gid`. Requires bit0. A server serving N > 1 shards **MUST** reject `full_chain_verify`
+  without bit4 with `BAD_SUBSCRIBE` (a verbatim `NOTIFY` carries no `gid`, and one key signs every shard).
 
-An **unrecognized** flag bit — one outside the three defined above — is a **fail-closed reject, not an
+A server **MUST** reject bit3 or bit4 without bit0, and **MUST** reject bit3/bit4 with `BAD_SUBSCRIBE` when it
+holds no signing key. A reference driver in `full_chain_verify` mode **always** sets bit3 and bit4.
+
+An **unrecognized** flag bit — one outside the five defined above — is a **fail-closed reject, not an
 ignore**: the server **MUST** reject a `WATCH_CREATE` carrying an **undefined** bit with **`BAD_SUBSCRIBE`**
-(W1-3). The earlier "reject **or** ignore" phrasing was ambiguous; it conflated two distinct cases — a
+(W1-3). This is what makes bit3/bit4 a safe, additive extension (upgrade contract C1/C9): a server that
+predates them rejects a `WATCH_CREATE` that sets them with `BAD_SUBSCRIBE` — the watch fails loudly; it is
+never served without the protection the driver asked for. The earlier "reject **or** ignore" phrasing was ambiguous; it conflated two distinct cases — a
 **defined** bit the server does not **support** (only `prev_value` today) is **ignored** per its own rule
 above, whereas an **undefined** bit is **rejected**. This fail-closed check is enforced at the **session
 layer**, **not** the wire codec: `WatchTargetValidator` rejects `(flags & ~KNOWN_FLAGS_MASK) != 0` as
@@ -537,7 +557,11 @@ target (ADR-0020), so a watcher receives only its target's keys, not the whole s
 shard's substream snapshots; the other shards' substreams MUST continue uninterrupted** (the cursor-vector
 payoff vs etcd's whole-watch cancel; W6-3, `configd-analysis.md` §8). A driver **MUST** apply the chunks
 in order, **MUST NOT** act on a partial snapshot before `END`, and on `END` **MUST** set
-`cursor[gid] = snapshot_seq` and resume.
+`cursor[gid] = snapshot_seq` and resume. **`full_chain_verify` carve-out (W8-4b):** on a `full_chain_verify`
+watch the snapshot is **not** prefix-filtered (the target is match-all; the driver filters locally), and the
+driver **MUST** first verify its base attestation — a missing or invalid attestation, or any
+`WATCH_SNAPSHOT_*` on a watch that did not negotiate `signed_base`, is a terminal verification failure with
+nothing applied.
 
 ### 5.9 Wire version and negotiation
 
@@ -588,7 +612,7 @@ ordering contract (§1 [A4-2](01-paths-and-access.md#41-a-subtree-scatters-subtr
 | **Per-shard order** — one shard's events arrive in ascending `S`, gap-free within the window | ✅ | one Raft log per shard; `readSince` contiguity |
 | **Atomic per shard-commit** — all matching keys of one shard `BATCH` arrive together | ✅ | one Raft entry = one `CommitNotification` = one `WATCH_EVENT` (W5-6) |
 | **No silent gap within the window** — no committed change to a watched key is skipped while the component stays in-window | ✅ | `readSince` ⇒ `Ok` (contiguous) **or** `Gap` (W6-3); never a silent skip |
-| **At-least-once + `(gid, S)` dedup** — resume/failover MAY redeliver from the cursor | ✅ | a driver **MUST** dedup: **drop a `WATCH_EVENT` iff `S ≤ cursor[gid]`** (W4-2) |
+| **At-least-once + `(gid, S)` dedup** — resume/failover MAY redeliver from the cursor | ✅ | a driver **MUST** dedup: **drop a `WATCH_EVENT` iff `S ≤ cursor[gid]`** (W4-2); in `full_chain_verify` mode **drop a `NOTIFY` delta iff `S ≤ cursor[gid]`, before verifying it** — a redelivery is never a verification failure (W8-4a) |
 | **Bounded-staleness freshness, per shard** | ✅ | exposed via the frontier (W8-3); a watch is **ordered, not linearizable** |
 | **Cross-shard / global total order** | ❌ | **no** cross-shard log/sequencer (§3, W3-2); driver **MUST NOT** assume it (W6-2) |
 | **Cross-shard atomicity** — a multi-shard change is all-or-nothing | ❌ | DISCLAIMed for writes; watches inherit it |
@@ -619,7 +643,8 @@ component `S_i` has fallen behind shard `i`'s retained window, the buffer's `rea
 each shard has its own core + buffer + `FilteringReplaySource`, so only the lagging shard goes
 `SNAPSHOT_FIRST` while the others keep tailing (per-shard isolation is structural; W3-7, W9-3). A driver
 **MUST** handle a mid-stream `WATCH_SNAPSHOT_*` substream for one `gid`
-without tearing down the whole watch. *(Contrast for implementors: etcd cancels the **whole** watch on
+without tearing down the whole watch — **except** on a `full_chain_verify` watch, where the substream is
+accepted only with a verifying base attestation (W8-4b) and an unattested one ends the watch. *(Contrast for implementors: etcd cancels the **whole** watch on
 compaction (`ErrCompacted`) and the client re-lists everything — `prior-art.md` §1.4; Configd re-lists
 **one shard, inline**, and keeps the rest streaming; `configd-analysis.md` §8.)*
 
@@ -635,7 +660,8 @@ equivalent means:
   use this path; it stays entirely on the edge plane and needs no `list` op.
 - **(b) the HTTP-plane path** — re-`list` current state (per §1's paginated `list`, §1
   [§4.2](01-paths-and-access.md#42-the-list-operation), using the **same** cursor-vector type) and re-`CREATE`
-  the watch from the listed frontier.
+  the watch from the listed frontier. **Not for `full_chain_verify`:** a listed baseline is not signed, so a
+  `full_chain_verify` driver **MUST** use (a), whose snapshot carries a base attestation (W8-4b).
 
 Both rebuild the identical baseline (the current committed state) and re-establish the watch; a driver
 implementing both planes **MAY** use either. This is the only case where a driver rebuilds its baseline
@@ -826,11 +852,104 @@ by the `full_chain_verify` flag (W5-4a):
   property, not a confidentiality bypass — suppression shows the client **less**, never **more**. ADR-0038:
   server-side filtering would break the signed chain, so the edge filters **post-verification**;
   `configd-analysis.md` §4.3, §5.)*
-- **`full_chain_verify = true` (untrusted edge).** The server streams the **full verbatim signed chain**
+- **`full_chain_verify = true` (untrusted edge).** The server streams the **full signed chain** of every shard
   (reusing `NOTIFY`, W5-2) with **no** edge filtering; the **client** verifies the signatures and filters
   locally — at the cost of receiving the whole write firehose (ADR-0038 ≈ write-stream rate). This mode
   **MUST** require root-scope grant (W7-3). It suits a client watching a **broad** prefix on an untrusted
   edge; it is inappropriate for a thin one-key watcher.
+
+**The adversary `full_chain_verify` defends against (normative scope).** Every Configd server node holds the
+cluster signing key (threat model T0: each node's state machine signs at apply, and the serving node signs the
+W8-4a/W8-4b statements). The mode therefore does **not** defend against a compromised Configd node — such a node
+can sign anything. It defends against a **relay, proxy, or TLS-terminating intermediary that does not hold the
+key**: including an "edge" that is itself the client's mTLS endpoint, which mTLS authenticates as *the relay*,
+not as the leader. Against that adversary the driver obligations of W8-4a/W8-4b guarantee: no value reaches the
+application unless a key holder signed it for that shard and position; no skip, splice, reorder, or cross-shard
+substitution goes undetected; and a redelivery never wedges the watch. A relay can still **withhold** (stall)
+the stream — that is visible via the staleness frontier (W8-3), not preventable — and can delay "now" for a
+from-now watch (below).
+
+**W8-4a (the `full_chain_verify` driver contract — normative MUSTs).** A driver serving a `full_chain_verify`
+watch **MUST**:
+
+1. hold a verification key (VERIFY mode); a trust-unverified configuration **MUST** refuse to create the watch;
+2. run the watch on **its own connection** (never shared, W8-6a) — and a server **MUST** refuse with
+   `BAD_SUBSCRIBE` a `full_chain_verify` `WATCH_CREATE` on a connection that already carries a watch, and any
+   further `WATCH_CREATE` on a connection whose first watch was `full_chain_verify`;
+3. set `shard_bound` (bit4) and `signed_base` (bit3) (W5-4a);
+4. reject — terminally (`ChainVerificationException` in the reference driver, the watch ends, **zero** events
+   emitted from the offending frame) — any `WATCH_EVENT`, any `WATCH_SNAPSHOT_*` / `SNAPSHOT_FIRST` without a
+   negotiated `signed_base`, any snapshot whose attestation is missing or fails W8-4b, and any `NOTIFY` that
+   arrives before `WATCH_CREATED` or for a `gid` the watch does not cover;
+5. for each delta in a `NOTIFY`, in this order: read the `gid` from the shard hint (below; a delta without one is
+   rejected); **drop it, without verifying, iff `S ≤ cursor[gid]`** (a redelivery — W6-1; not terminal);
+   verify the serving node's shard-bound signature for that `gid`; require `epoch > 0` and
+   `epoch > epoch_hw[watch, gid]` (and, when the delta anchors a from-now component, also
+   `epoch > epoch_hw[client, gid]`; rule 7); require `toVersion == S` (the unsigned `NOTIFY.seq`) and
+   `fromVersion == cursor[gid]` — a component still at `0` on a watch that did **not** set
+   `with_initial_snapshot` is **from-now** (W3-4) and is anchored by its first verified delta (from-now has no
+   authenticated "now"; a relay can only shift it by delaying, as it could by withholding; a driver that needs an
+   authenticated start uses `with_initial_snapshot`, i.e. a signed base). Once `with_initial_snapshot` was set
+   (including a forced re-bootstrap, rule 9) a component starts at the attested base, or at version `0` for an
+   empty shard, and a delta can **never** stand in for the base;
+6. advance `cursor[gid]` **only** by a verified delta's signed `toVersion` or a verified base's `snapshotSeq`
+   — never by `WATCH_PROGRESS` (W4-4), `WATCH_CREATED.latest_seq`, or any other unsigned field;
+7. keep the epoch high-water **per `gid`** (each shard's state machine counts signing epochs independently;
+   one shard's epoch says nothing about another's), and **per watch**: cursors are per watch, so a watch whose
+   cursor lags another watch's (or the subscribe plane's) **MUST NOT** be held to the other's high-water — after a
+   restart it would reject its own genuine redelivery, permanently. The reference driver persists a watch's
+   per-gid high-water under its cursor key and keeps a client-wide per-gid high-water that bounds only where a
+   from-now component may be anchored;
+8. persist the cursor **before** the epoch high-water — a high-water durable ahead of its cursor would make every
+   redelivered delta after a crash fail the epoch check and end the connection on every retry; with this order
+   and the drop-before-verify of rule 5 the persisted high-water is never ahead of the persisted cursor;
+9. treat a persisted cursor that exists but cannot be read as a forced re-bootstrap (from-now **plus**
+   `with_initial_snapshot`, i.e. a signed base) — never a silent from-now resume (W3-6, W6-1).
+
+**The shard-bound delta (bit4).** The leader's delta signature (§06 F6-3) does not cover the shard, and one key
+signs every shard, so a verbatim leader-signed delta proves nothing about **which** shard it belongs to — and
+`NOTIFY` carries no `gid` at all. Under bit4 the serving node, which holds the key, replaces each forwarded
+delta's `signature` and `nonce` (layout unchanged, F6-3):
+
+```
+nonce     := BE32(0x47494431 "GID1") || BE32(gid)                      # 8 bytes: the routing hint
+signature := Ed25519(K, "configd/shard-delta/v1" || BE32(gid) || BE64(topologyEpoch)
+                        || BE64(commitTimestampMillis) || BE64(fromVersion) || BE64(toVersion)
+                        || BE64(epoch) || encodeBatch(mutations))
+```
+
+`topologyEpoch` is the epoch of the cursor the driver sent in `WATCH_CREATE` (the server refuses any other,
+W3-5); `seq`, `commitTimestampMillis`, `fromVersion`, `toVersion`, the mutations and `epoch` are carried
+unchanged. The hint is only a hint: the driver verifies with the `gid` it read, so a rewritten hint fails
+verification. The domain prefix (ASCII, first byte `0x63`) cannot collide with a leader delta payload (first byte
+`0x03`, the `BATCH` type) or the base attestation. Without bit4, at N = 1 only, the server forwards the leader-
+signed `NOTIFY` verbatim (the original W5-2 behaviour, kept for drivers that predate bit4).
+
+**W8-4b (the signed base — normative).** The base state of a `full_chain_verify` watch is a catch-up snapshot.
+Under `signed_base` (bit3) the serving node appends to the trailer-less snapshot body (F7-2) a TLV trailer
+holding tag **`0x0002`** with this 100-byte value:
+
+```
+[4 u32] gid  [8 u64] topologyEpoch  [8 u64] snapshotSeq  [8 u64] signingEpoch
+[8 u64] commitTimestampMillis  [64] Ed25519 signature over
+    "configd/base-attest/v1" || BE32(gid) || BE64(topologyEpoch) || BE64(snapshotSeq)
+    || BE64(signingEpoch) || BE64(commitTimestampMillis) || SHA-256(body[0, trailerStart))
+```
+
+`trailerStart` is the offset just past the last entry. `signingEpoch` is a **floor**: every genuine delta of
+that shard with `toVersion > snapshotSeq` carries a larger signing epoch (the serving node reports `0` when it
+cannot determine it — never a value above the true one). The attestation is defined **only** for a match-all
+(unfiltered) snapshot — always the case for `full_chain_verify` (W5-10 carve-out). The attestation rides **only**
+the edge serializer path (`EdgeSnapshotCodec`), never the Raft/at-rest snapshot (whose format is unchanged).
+
+A driver **MUST**, at `WATCH_SNAPSHOT_END`: decode the trailer with three-way detection and skip-unknown TLVs
+(F7-2 / F11-2); require tag `0x0002` present exactly once; require its `gid` = the substream's `gid`, its
+`topologyEpoch` = the sent cursor's, and its `snapshotSeq` = the body's `sequenceCounter` = the
+`WATCH_SNAPSHOT_BEGIN` and `_END` `snapshot_seq`; verify the signature; then — unless `snapshotSeq <
+cursor[gid]` (a stale base, discarded, never a regression) — set `cursor[gid] = snapshotSeq`, raise
+`epoch_hw[gid]` to `max(epoch_hw[gid], signingEpoch)`, filter the entries locally, and persist (cursor first).
+A missing or invalid attestation is terminal (W8-4a rule 4). Without bit3 the body is byte-identical to before
+(no trailer), and a non-`full_chain_verify` driver decodes it exactly as before.
 
 **W8-5 (leader-served is out of scope for v1).** A **leader-served** watch (a session on the shard owner
 thread, freshest, no extra hop) **MAY** be offered as a **v2** latency fast-path for latency-critical
@@ -870,7 +989,7 @@ keep this tractable:
   watch (the aggregating endpoint scatter-gathers; the driver UNION-merges the `(gid, S)`-tagged events, W4-2),
   so it is **not** the footgun;
 - watches that share a single **live tail** with **no** independent backfill (all from-now, empty cursor) **MAY**
-  share a connection.
+  share a connection — **except** a `full_chain_verify` watch, which never shares one (W8-4a rule 2).
 
 A conforming driver **MUST NOT** silently place a second **cursored** (non-from-now) watch on a drain-positioned
 connection; it either opens a fresh connection or **refuses the share loudly** (a clean error, never a silent
@@ -1033,6 +1152,9 @@ fields the driver does not recognize **MUST** be ignored, not rejected (forward-
 - [ ] **Edge-served, bounded-stale**; use the **strong-read** path for read-after-write, not the watch
       (W8-1); compute staleness from `commit_ts`/`server_now`, never as a cursor (W8-3).
 - [ ] Trust modes: **trusted-edge filtered** (default) vs **`full_chain_verify`** (root-scope, client filters
-      the verbatim chain) (W8-4).
+      the signed chain) (W8-4); in `full_chain_verify`: own connection, bit3 + bit4, reject `WATCH_EVENT` and
+      unattested snapshots, drop `S ≤ cursor[gid]` before verifying, require `fromVersion == cursor[gid]` and
+      `toVersion == S`, advance only by signed positions, per-`gid` epoch high-water, persist cursor before
+      epoch (W8-4a); verify the base attestation (W8-4b).
 - [ ] **Fail closed** on the `0x02` wire version you have not negotiated and on any unknown frame/extension
       (W1-3, W5-11, W10-2..W10-8).
