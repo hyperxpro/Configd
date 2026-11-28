@@ -58,9 +58,40 @@ class ConnectionManagerTest {
         manager.markConnected(peer);
         manager.markDisconnected(peer);
 
-        fakeTimeMs.addAndGet(250);
+        advanceMonotonicMs(250);
         assertEquals(ConnectionManager.ConnectionState.DISCONNECTED, manager.state(peer));
         assertTrue(manager.canSend(peer));
+    }
+
+    @Test
+    void wallClockStepBackDoesNotStretchReconnectDelay() {
+        NodeId peer = NodeId.of(1);
+        manager.addPeer(peer);
+        fakeTimeMs.set(10_000_000L);
+        manager.markDisconnected(peer); // backoff 200ms
+
+        fakeTimeMs.addAndGet(-3_600_000L); // NTP steps the wall clock back an hour
+        assertEquals(200, manager.backoffRemainingMs(peer),
+                "the reconnect delay must stay the 200ms backoff, not grow by the wall-clock step");
+
+        advanceMonotonicMs(200);
+        assertEquals(0, manager.backoffRemainingMs(peer));
+        assertEquals(ConnectionManager.ConnectionState.DISCONNECTED, manager.state(peer));
+    }
+
+    @Test
+    void wallClockStepForwardDoesNotCutBackoffShort() {
+        NodeId peer = NodeId.of(1);
+        manager.addPeer(peer);
+        manager.markDisconnected(peer); // backoff 200ms
+
+        fakeTimeMs.addAndGet(3_600_000L);
+        assertEquals(200, manager.backoffRemainingMs(peer));
+        assertEquals(ConnectionManager.ConnectionState.BACKING_OFF, manager.state(peer));
+    }
+
+    private void advanceMonotonicMs(long ms) {
+        fakeTimeNanos.addAndGet(java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(ms));
     }
 
     @Test
@@ -70,7 +101,7 @@ class ConnectionManagerTest {
         manager.markDisconnected(peer);
         assertEquals(1, manager.consecutiveFailures(peer));
 
-        fakeTimeMs.addAndGet(500);
+        advanceMonotonicMs(500);
         manager.markDisconnected(peer);
         assertEquals(2, manager.consecutiveFailures(peer));
     }

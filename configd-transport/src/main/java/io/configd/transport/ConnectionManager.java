@@ -7,6 +7,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Manages logical connection state only; actual socket/channel management is delegated to
@@ -48,7 +49,7 @@ public final class ConnectionManager {
         if (conn != null) {
             conn.state = ConnectionState.CONNECTED;
             conn.currentBackoffMs = INITIAL_BACKOFF_MS;
-            conn.lastAttemptMs = clock.currentTimeMillis();
+            conn.lastAttemptNanos = clock.nanoTime();
             conn.consecutiveFailures = 0;
         }
     }
@@ -57,7 +58,7 @@ public final class ConnectionManager {
         PeerConnection conn = peers.get(peer);
         if (conn != null) {
             conn.state = ConnectionState.BACKING_OFF;
-            conn.lastAttemptMs = clock.currentTimeMillis();
+            conn.lastAttemptNanos = clock.nanoTime();
             conn.consecutiveFailures++;
             conn.currentBackoffMs = Math.min(
                     (long) (conn.currentBackoffMs * BACKOFF_MULTIPLIER),
@@ -71,7 +72,7 @@ public final class ConnectionManager {
             return ConnectionState.DISCONNECTED;
         }
         if (conn.state == ConnectionState.BACKING_OFF) {
-            long elapsed = clock.currentTimeMillis() - conn.lastAttemptMs;
+            long elapsed = elapsedMs(conn);
             if (elapsed >= conn.currentBackoffMs) {
                 conn.state = ConnectionState.DISCONNECTED;
             }
@@ -95,9 +96,13 @@ public final class ConnectionManager {
         if (conn == null || conn.state != ConnectionState.BACKING_OFF) {
             return 0;
         }
-        long elapsed = clock.currentTimeMillis() - conn.lastAttemptMs;
-        long remaining = conn.currentBackoffMs - elapsed;
+        long remaining = conn.currentBackoffMs - elapsedMs(conn);
         return Math.max(0, remaining);
+    }
+
+    // Monotonic: a wall-clock step back would otherwise stretch the reconnect delay by the size of the step.
+    private long elapsedMs(PeerConnection conn) {
+        return TimeUnit.NANOSECONDS.toMillis(clock.nanoTime() - conn.lastAttemptNanos);
     }
 
     public Set<NodeId> peers() {
@@ -114,7 +119,7 @@ public final class ConnectionManager {
 
     private static final class PeerConnection {
         ConnectionState state = ConnectionState.DISCONNECTED;
-        long lastAttemptMs;
+        long lastAttemptNanos;
         long currentBackoffMs = INITIAL_BACKOFF_MS;
         int consecutiveFailures;
     }
