@@ -131,12 +131,12 @@ class EncryptionAtRestWiringTest {
     @Test
     void unknownKmsProviderFailsClosed(@TempDir Path root) throws Exception {
         System.setProperty(ENABLE, "true");
-        System.setProperty(PROVIDER, "aws-kms"); // module not on the classpath
+        System.setProperty(PROVIDER, "no-such-kms-provider");
         try {
             SigningKeyStore ks = keyStore(root);
             IllegalStateException ex = assertThrows(IllegalStateException.class,
                     () -> ConfigdServer.deriveRaftIntegrityEnvelope(ks, keyFile(root), dataDir(root)));
-            assertTrue(ex.getMessage().contains("aws-kms")
+            assertTrue(ex.getMessage().contains("no-such-kms-provider")
                             && ex.getMessage().toLowerCase().contains("silent"),
                     "must refuse to silently downgrade: " + ex.getMessage());
         } finally {

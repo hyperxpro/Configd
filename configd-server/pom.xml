@@ -31,6 +31,14 @@
             <version>${project.version}</version>
             <scope>test</scope>
         </dependency>
+        <!-- Test scope only, like the Vault provider: EncryptedClusterAwsKmsIT boots a real cluster sealed by aws-kms
+             against moto. At runtime the provider arrives as its shaded jar in /app/libs. -->
+        <dependency>
+            <groupId>io.configd</groupId>
+            <artifactId>configd-kms-aws</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
         <dependency>
             <groupId>org.testcontainers</groupId>
             <artifactId>testcontainers</artifactId>
