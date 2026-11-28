@@ -29,7 +29,9 @@ step_gate2() {
     echo "GATE-3 gate2: SKIPPED by GATE3_SKIP_GATE2=1 (LOUD: gates 1+2 NOT verified this run)"
     return 0
   fi
-  bash "$ROOT/gates/gate-2.sh" 2>&1 | tee "$LOGDIR/gate2.log" | tail -5
+  if ! bash "$ROOT/gates/gate-2.sh" 2>&1 | tee "$LOGDIR/gate2.log" | tail -5; then
+    echo "GATE-3 gate2: cumulative gate-2 FAILED (see $LOGDIR/gate2.log)"; return 1
+  fi
   echo "GATE-3 gate2: OK (cumulative — gates 1+2 green)"
 }
 
@@ -60,12 +62,19 @@ step_map() {
 
 step_edgeseeds() {
   cd "$ROOT"
-  $MVN -q -pl configd-testkit -am install -DskipTests \
-    2>&1 | tee "$LOGDIR/edgeseeds-install.log" | tail -3
-  $MVN -pl configd-testkit test \
+  # Each run sits inside an `if`: under set -e a bare failing pipeline exits before the step's
+  # diagnostic prints. The console filters get `|| true` so a no-match grep cannot do the same.
+  if ! $MVN -q -pl configd-testkit -am install -DskipTests \
+    2>&1 | tee "$LOGDIR/edgeseeds-install.log" | tail -3; then
+    echo "GATE-3 edgeseeds: install FAILED (see $LOGDIR/edgeseeds-install.log)"; return 1
+  fi
+  if ! $MVN -pl configd-testkit test \
     -Dtest=EdgeAdversarialGateSeedSweepTest,EdgeSeedCompatTest \
-    -Dsurefire.failIfNoSpecifiedTests=false \
-    2>&1 | tee "$LOGDIR/edgeseeds.log" | grep -E "EDGE-GATE-SUMMARY|Tests run|BUILD" | tail -6
+    -Dsurefire.failIfNoSpecifiedTests=false >"$LOGDIR/edgeseeds.log" 2>&1; then
+    grep -E "Tests run:|BUILD|\[ERROR\]" "$LOGDIR/edgeseeds.log" | tail -25 || true
+    echo "GATE-3 edgeseeds: FAILED (see $LOGDIR/edgeseeds.log)"; return 1
+  fi
+  grep -E "EDGE-GATE-SUMMARY|Tests run|BUILD" "$LOGDIR/edgeseeds.log" | tail -6 || true
   grep -q "BUILD SUCCESS" "$LOGDIR/edgeseeds.log" \
     || { echo "GATE-3 edgeseeds: FAILED (see $LOGDIR/edgeseeds.log)"; return 1; }
   grep -q "safetyViolations=0" "$LOGDIR/edgeseeds.log" \
@@ -76,29 +85,40 @@ step_edgeseeds() {
 step_probe() {
   cd "$ROOT"
   # Sim mode (logical time — the mechanism's correctness).
-  $MVN -pl configd-testkit test \
+  if ! $MVN -pl configd-testkit test \
     -Dtest=ProbeMechanismTest,EdgeStalenessDistributionSimTest \
-    -Dsurefire.failIfNoSpecifiedTests=false \
-    2>&1 | tee "$LOGDIR/probe-sim.log" | grep -E "Tests run|BUILD" | tail -3
+    -Dsurefire.failIfNoSpecifiedTests=false >"$LOGDIR/probe-sim.log" 2>&1; then
+    grep -E "Tests run:|BUILD|\[ERROR\]" "$LOGDIR/probe-sim.log" | tail -25 || true
+    echo "GATE-3 probe: sim mode FAILED (see $LOGDIR/probe-sim.log)"; return 1
+  fi
+  grep -E "Tests run|BUILD" "$LOGDIR/probe-sim.log" | tail -3 || true
   grep -q "BUILD SUCCESS" "$LOGDIR/probe-sim.log" \
     || { echo "GATE-3 probe: sim mode FAILED"; return 1; }
 
   # Live modes (wall time — both halves; honest-caveat output, NOT a perf gate).
   # benchmarks.jar carries the probe main; package it fresh (shaded-jar trap).
-  $MVN -q -pl configd-testkit -am package -DskipTests \
-    2>&1 | tee "$LOGDIR/probe-package.log" | tail -3
+  if ! $MVN -q -pl configd-testkit -am package -DskipTests \
+    2>&1 | tee "$LOGDIR/probe-package.log" | tail -3; then
+    echo "GATE-3 probe: package FAILED (see $LOGDIR/probe-package.log)"; return 1
+  fi
   local jar="$ROOT/configd-testkit/target/benchmarks.jar"
   [ -f "$jar" ] || { echo "GATE-3 probe: $jar missing after package"; return 1; }
 
-  java --enable-preview -cp "$jar" io.configd.probe.LivePropagationProbeMain \
-    --mode boundary --writes 100 \
-    2>&1 | tee "$LOGDIR/probe-live-boundary.log" | grep -E "PROBE-HISTOGRAM|drove" | tail -4
+  if ! java --enable-preview -cp "$jar" io.configd.probe.LivePropagationProbeMain \
+    --mode boundary --writes 100 >"$LOGDIR/probe-live-boundary.log" 2>&1; then
+    tail -20 "$LOGDIR/probe-live-boundary.log"
+    echo "GATE-3 probe: live BOUNDARY mode exited non-zero (see $LOGDIR/probe-live-boundary.log)"; return 1
+  fi
+  grep -E "PROBE-HISTOGRAM|drove" "$LOGDIR/probe-live-boundary.log" | tail -4 || true
   grep -q "PROBE-HISTOGRAM: scope=global" "$LOGDIR/probe-live-boundary.log" \
     || { echo "GATE-3 probe: live BOUNDARY mode emitted no histogram"; return 1; }
 
-  java --enable-preview -cp "$jar" io.configd.probe.LivePropagationProbeMain \
-    --mode edge --writes 100 \
-    2>&1 | tee "$LOGDIR/probe-live-edge.log" | grep -E "PROBE-HISTOGRAM|drove|edge applied" | tail -5
+  if ! java --enable-preview -cp "$jar" io.configd.probe.LivePropagationProbeMain \
+    --mode edge --writes 100 >"$LOGDIR/probe-live-edge.log" 2>&1; then
+    tail -20 "$LOGDIR/probe-live-edge.log"
+    echo "GATE-3 probe: live EDGE mode exited non-zero (see $LOGDIR/probe-live-edge.log)"; return 1
+  fi
+  grep -E "PROBE-HISTOGRAM|drove|edge applied" "$LOGDIR/probe-live-edge.log" | tail -5 || true
   grep -q "PROBE-HISTOGRAM: scope=global" "$LOGDIR/probe-live-edge.log" \
     || { echo "GATE-3 probe: live EDGE mode emitted no histogram"; return 1; }
 
@@ -107,10 +127,13 @@ step_probe() {
 
 step_walk() {
   cd "$ROOT"
-  $MVN -pl configd-testkit test \
+  if ! $MVN -pl configd-testkit test \
     -Dtest=SlowConsumerStateMachineWalkTest \
-    -Dsurefire.failIfNoSpecifiedTests=false \
-    2>&1 | tee "$LOGDIR/walk.log" | grep -E "Tests run|BUILD" | tail -3
+    -Dsurefire.failIfNoSpecifiedTests=false >"$LOGDIR/walk.log" 2>&1; then
+    grep -E "Tests run:|BUILD|\[ERROR\]" "$LOGDIR/walk.log" | tail -25 || true
+    echo "GATE-3 walk: slow-consumer state machine walk FAILED (see $LOGDIR/walk.log)"; return 1
+  fi
+  grep -E "Tests run|BUILD" "$LOGDIR/walk.log" | tail -3 || true
   grep -q "BUILD SUCCESS" "$LOGDIR/walk.log" \
     || { echo "GATE-3 walk: slow-consumer state machine walk FAILED"; return 1; }
   echo "GATE-3 walk: OK (full machine in recorded order + replay determinism + flap scenario)"
@@ -121,12 +144,16 @@ step_e2e() {
     echo "GATE-3 e2e: SKIPPED by GATE3_SKIP_E2E=1 (LOUD: the runtime data plane NOT verified this run)"
     return 0
   fi
-  bash "$ROOT/gates/e2e-compose-scenario.sh" 2>&1 | tee "$LOGDIR/e2e.log" | tail -8
+  if ! bash "$ROOT/gates/e2e-compose-scenario.sh" 2>&1 | tee "$LOGDIR/e2e.log" | tail -8; then
+    echo "GATE-3 e2e: Compose scenario FAILED (see $LOGDIR/e2e.log)"; return 1
+  fi
   echo "GATE-3 e2e: OK (four-phase Compose scenario green)"
 }
 
 step_gc() {
-  bash "$ROOT/gates/jmh-gc-check.sh" 2>&1 | tee "$LOGDIR/gc.log" | tail -4
+  if ! bash "$ROOT/gates/jmh-gc-check.sh" 2>&1 | tee "$LOGDIR/gc.log" | tail -4; then
+    echo "GATE-3 gc: read-path allocation check FAILED (see $LOGDIR/gc.log)"; return 1
+  fi
   echo "GATE-3 gc: OK (CT-34: zero steady-state allocation on the edge read path, artifact saved)"
 }
 
@@ -138,16 +165,20 @@ step_mutation3() {
   cd "$ROOT"
   # Floors live in each module's -Pmutation pom config (>= 65).
   # distribution-service's floor is gate-2 step (e)'s — not duplicated here.
-  $MVN -q -pl configd-edge-cache,configd-edge-node -am install -Dmaven.test.skip=true \
-    2>&1 | tee "$LOGDIR/mutation3-install.log" | tail -3
-  $MVN -Pmutation -pl configd-edge-cache org.pitest:pitest-maven:mutationCoverage \
-    2>&1 | tee "$LOGDIR/mutation3-edge-cache.log" | tail -4
-  grep -q "BUILD SUCCESS" "$LOGDIR/mutation3-edge-cache.log" \
-    || { echo "GATE-3 mutation3: configd-edge-cache under floor (or PIT error)"; return 1; }
-  $MVN -Pmutation -pl configd-edge-node org.pitest:pitest-maven:mutationCoverage \
-    2>&1 | tee "$LOGDIR/mutation3-edge-node.log" | tail -4
-  grep -q "BUILD SUCCESS" "$LOGDIR/mutation3-edge-node.log" \
-    || { echo "GATE-3 mutation3: configd-edge-node under floor (or PIT error)"; return 1; }
+  if ! $MVN -q -pl configd-edge-cache,configd-edge-node -am install -Dmaven.test.skip=true \
+    2>&1 | tee "$LOGDIR/mutation3-install.log" | tail -3; then
+    echo "GATE-3 mutation3: install FAILED (see $LOGDIR/mutation3-install.log)"; return 1
+  fi
+  if ! { $MVN -Pmutation -pl configd-edge-cache org.pitest:pitest-maven:mutationCoverage \
+           2>&1 | tee "$LOGDIR/mutation3-edge-cache.log" | tail -4 \
+         && grep -q "BUILD SUCCESS" "$LOGDIR/mutation3-edge-cache.log"; }; then
+    echo "GATE-3 mutation3: configd-edge-cache under floor (or PIT error; see $LOGDIR/mutation3-edge-cache.log)"; return 1
+  fi
+  if ! { $MVN -Pmutation -pl configd-edge-node org.pitest:pitest-maven:mutationCoverage \
+           2>&1 | tee "$LOGDIR/mutation3-edge-node.log" | tail -4 \
+         && grep -q "BUILD SUCCESS" "$LOGDIR/mutation3-edge-node.log"; }; then
+    echo "GATE-3 mutation3: configd-edge-node under floor (or PIT error; see $LOGDIR/mutation3-edge-node.log)"; return 1
+  fi
   echo "GATE-3 mutation3: OK (edge-cache + edge-node >= 65 floors hold)"
 }
 

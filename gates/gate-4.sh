@@ -24,15 +24,20 @@ export GATE4_LOG_DIR="$LOGDIR"
 MVN="$ROOT/mvnw -B"
 NOSPEC="-Dsurefire.failIfNoSpecifiedTests=false"
 
-# Run a scoped test invocation, tee to a log, and assert a real BUILD SUCCESS.
+# Run a scoped test invocation, log it, and assert a real BUILD SUCCESS.
 # Usage: run_tests <label> <module> <comma-test-list> [extra mvn args...]
 run_tests() {
   local label="$1" module="$2" tests="$3"; shift 3
+  local log="$LOGDIR/$label.log"
   cd "$ROOT"
-  $MVN -pl "$module" test -Dtest="$tests" $NOSPEC "$@" \
-    2>&1 | tee "$LOGDIR/$label.log" | grep -E "Tests run|BUILD" | tail -4
-  grep -q "BUILD SUCCESS" "$LOGDIR/$label.log" \
-    || { echo "GATE-4 $label: FAILED (see $LOGDIR/$label.log)"; return 1; }
+  # Inside `if`: under set -e a bare failing pipeline would exit before naming the failed step.
+  # The diagnostic greps get `|| true` because set -e still applies in the branch bodies.
+  if ! $MVN -pl "$module" test -Dtest="$tests" $NOSPEC "$@" >"$log" 2>&1; then
+    grep -E "Tests run:|BUILD|\[ERROR\]" "$log" | tail -25 || true
+    echo "GATE-4 $label: FAILED (see $log)"; return 1
+  fi
+  grep -E "Tests run|BUILD" "$log" | tail -4 || true
+  grep -q "BUILD SUCCESS" "$log" || { echo "GATE-4 $label: FAILED, no BUILD SUCCESS (see $log)"; return 1; }
 }
 
 step_gate3() {
@@ -40,7 +45,9 @@ step_gate3() {
     echo "GATE-4 gate3: SKIPPED by GATE4_SKIP_GATE3=1 (LOUD: gates 1+2+3 NOT verified this run)"
     return 0
   fi
-  bash "$ROOT/gates/gate-3.sh" 2>&1 | tee "$LOGDIR/gate3.log" | tail -5
+  if ! bash "$ROOT/gates/gate-3.sh" 2>&1 | tee "$LOGDIR/gate3.log" | tail -5; then
+    echo "GATE-4 gate3: cumulative gate-3 FAILED (see $LOGDIR/gate3.log)"; return 1
+  fi
   echo "GATE-4 gate3: OK (cumulative — gates 1+2+3 green)"
 }
 

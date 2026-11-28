@@ -150,7 +150,9 @@ step_multinode() {
   local jar
   jar="$(ls "$ROOT"/configd-server/target/configd-server-*.jar 2>/dev/null | grep -v original- | head -1 || true)"
   [ -n "$jar" ] || { echo "GATE-1 multinode: no shaded configd-server jar (step a builds it)"; return 1; }
-  CONFIGD_JAR="$jar" bash "$ROOT/gates/smoke-multinode.sh" 2>&1 | tee "$LOGDIR/multinode.log"
+  if ! CONFIGD_JAR="$jar" bash "$ROOT/gates/smoke-multinode.sh" 2>&1 | tee "$LOGDIR/multinode.log"; then
+    echo "GATE-1 multinode: smoke FAILED (see $LOGDIR/multinode.log)"; return 1
+  fi
   grep -q "SMOKE PASS" "$LOGDIR/multinode.log" || { echo "GATE-1 multinode: smoke did not PASS"; return 1; }
 }
 

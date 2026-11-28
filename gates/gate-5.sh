@@ -70,8 +70,10 @@ java $JVMOPTS -jar "$JAR" 'LocalConfigStoreReadBenchmark\.getHitWithCursor$' \
     -bm sample -p size=100000 -f 1 -wi 5 -i 8 -w 1 -r 1 >"$RT" 2>&1 \
     || { tail -20 "$RT"; fail read-tail "JMH SampleTime run failed"; }
 # JMH SampleTime summary lines (ns/op): <bench>:p0.99  100000  sample  <value>  ns/op
-P99_NS="$(grep -E 'getHitWithCursor:p0\.99 ' "$RT" | awk '{for(i=1;i<=NF;i++) if($i ~ /^[0-9.]+$/){v=$i}} END{print v}')"
-P999_NS="$(grep -E 'getHitWithCursor:p0\.999 ' "$RT" | awk '{for(i=1;i<=NF;i++) if($i ~ /^[0-9.]+$/){v=$i}} END{print v}')"
+# `|| true`: under set -e + pipefail a no-match grep in an assignment exits before the
+# non-vacuity checks below can say which summary line was missing.
+P99_NS="$(grep -E 'getHitWithCursor:p0\.99 ' "$RT" | awk '{for(i=1;i<=NF;i++) if($i ~ /^[0-9.]+$/){v=$i}} END{print v}' || true)"
+P999_NS="$(grep -E 'getHitWithCursor:p0\.999 ' "$RT" | awk '{for(i=1;i<=NF;i++) if($i ~ /^[0-9.]+$/){v=$i}} END{print v}' || true)"
 [ -n "$P99_NS" ]  || { tail -20 "$RT"; fail read-tail "no p0.99 summary line (non-vacuity: benchmark renamed or did not run)"; }
 [ -n "$P999_NS" ] || { tail -20 "$RT"; fail read-tail "no p0.999 summary line (non-vacuity)"; }
 # Generous regression bounds (ns): p99 < 20us, p999 < 500us (measured 0.92us / 22us)
@@ -85,7 +87,7 @@ java $JVMOPTS -jar "$JAR" 'RaftCommitBenchmark\.proposeAndCommit$' \
     -p clusterSize=3 -f 1 -wi 3 -i 4 -w 1 -r 1 >"$TP" 2>&1 \
     || { tail -20 "$TP"; fail throughput "RaftCommitBenchmark run failed"; }
 # Throughput mode score line; normalize ops/us or ops/s to ops/s. Accept either unit.
-TLINE="$(grep -E 'RaftCommitBenchmark\.proposeAndCommit ' "$TP" | grep -E 'thrpt' | tail -1)"
+TLINE="$(grep -E 'RaftCommitBenchmark\.proposeAndCommit ' "$TP" | grep -E 'thrpt' | tail -1 || true)"
 [ -n "$TLINE" ] || { tail -20 "$TP"; fail throughput "no proposeAndCommit thrpt summary line (non-vacuity)"; }
 SCORE="$(echo "$TLINE" | awk '{for(i=1;i<=NF;i++) if($i ~ /^[0-9.]+$/){v=$i; break}} END{print v}')"
 UNIT="$(echo "$TLINE"  | awk '{print $NF}')"

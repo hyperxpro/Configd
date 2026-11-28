@@ -60,7 +60,9 @@ step_gate1() {
     echo "GATE-2 gate1: SKIPPED by GATE2_SKIP_GATE1=1 (LOUD: gate-1 NOT verified this run; CI runs gate-1 as its own parallel job)"
     return 0
   fi
-  bash "$ROOT/gates/gate-1.sh" 2>&1 | tee "$LOGDIR/gate1.log" | tail -8
+  if ! bash "$ROOT/gates/gate-1.sh" 2>&1 | tee "$LOGDIR/gate1.log" | tail -8; then
+    echo "GATE-2 gate1: gate-1 FAILED (see $LOGDIR/gate1.log)"; return 1
+  fi
   grep -qE "TOTAL +PASS" "$LOGDIR/gate1.log" || { echo "GATE-2 gate1: gate-1 did not PASS"; return 1; }
 }
 
@@ -131,32 +133,41 @@ step_linzgate() {
   local hist
   hist="$(ls "$ROOT"/configd-testkit/target/sim-histories/history-*.jsonl 2>/dev/null | head -1 || true)"
   [ -n "$hist" ] || { echo "GATE-2 linzgate: no sim history emitted"; return 1; }
-  java --enable-preview -cp "$ROOT/configd-linz/target/classes" \
-    io.configd.linz.runner.SimHistoryCheck "$hist" 2>&1 | tee "$LOGDIR/linz-simhist.log" | tail -2
+  if ! java --enable-preview -cp "$ROOT/configd-linz/target/classes" \
+    io.configd.linz.runner.SimHistoryCheck "$hist" 2>&1 | tee "$LOGDIR/linz-simhist.log" | tail -2; then
+    echo "GATE-2 linzgate: sim-history checker exited non-zero (see $LOGDIR/linz-simhist.log)"; return 1
+  fi
   grep -q "LINEARIZABLE" "$LOGDIR/linz-simhist.log" || { echo "GATE-2 linzgate: sim-history check not LINEARIZABLE"; return 1; }
   # (iii) live faulted seed-matrix (needs sudo iptables + a fresh shaded jar) —
   # NIGHTLY variant, opt-in. Discrimination runs are deliberately NOT gated:
   # they mutate source, so they are harness verification, run manually.
   if [ "${GATE2_FAULTED:-0}" = "1" ]; then
-    $MVN -q -pl configd-server -am clean package -DskipTests >/dev/null
+    if ! $MVN -q -pl configd-server -am clean package -DskipTests >"$LOGDIR/linz-faulted-build.log" 2>&1; then
+      tail -30 "$LOGDIR/linz-faulted-build.log"
+      echo "GATE-2 linzgate: server package for the faulted matrix FAILED (see $LOGDIR/linz-faulted-build.log)"; return 1
+    fi
     # Real faulted-linearizability matrix (run-matrix.sh): adversarial combination nemeses
     # (overlapping kill/isolate/SIGSTOP-pause/packet-loss, quorum-breaking bursts) on N=3 AND
     # N=5, every history checked by Porcupine. CI runs a bounded seed count/duration; the
     # full adversarial matrix across encryption/auth/clock-skew postures is the measurement
-    # run pinned in docs/measurement/e1-faulted-linz-*. A single non-linearizable history
-    # fails the gate.
-    bash "$ROOT/configd-linz/scripts/run-matrix.sh" --out "$LOGDIR/linz-matrix" --profile smoke \
+    # run pinned in docs/measurement/e1-faulted-linz-*.
+    # run-matrix.sh exits 1 on a non-linearizable history and 2 on an INDETERMINATE cell (after
+    # one retry); both fail the step. An INDETERMINATE cell is a liveness artifact on a small
+    # runner (a quorum-breaking burst starving an election), not a linearizability violation,
+    # but it is still a cell that was never checked.
+    if ! bash "$ROOT/configd-linz/scripts/run-matrix.sh" --out "$LOGDIR/linz-matrix" --profile smoke \
       --nodes "3 5" --postures "base" --adv-seeds 4 --seq-seeds 2 --adv-dur 45000 --keys 12 --shard 1/1 \
-      2>&1 | tee "$LOGDIR/linz-faulted.log" | tail -10
-    # Fail HARD on any non-linearizable history (a real safety violation). Tolerate an
-    # INDETERMINATE cell with a loud warning: on a 2-vCPU CI runner a quorum-breaking burst
-    # can starve an election past the retry (a liveness artifact, NOT a linearizability
-    # violation - the safety proof is the full matrix run on a non-burstable box).
-    if grep -q "RESULT: FAIL" "$LOGDIR/linz-faulted.log"; then
-      echo "GATE-2 linzgate: faulted-linz matrix found a NON-LINEARIZABLE history"; return 1; fi
-    if grep -q "RESULT: INDETERMINATE" "$LOGDIR/linz-faulted.log"; then
-      echo "GATE-2 linzgate: WARN — faulted-linz matrix had INDETERMINATE cell(s) (small-runner liveness; no linearizability violation)"; fi
-    grep -qE "RESULT: (PASS|INDETERMINATE)" "$LOGDIR/linz-faulted.log" \
+      2>&1 | tee "$LOGDIR/linz-faulted.log" | tail -10; then
+      if grep -q "RESULT: FAIL" "$LOGDIR/linz-faulted.log"; then
+        echo "GATE-2 linzgate: faulted-linz matrix found a NON-LINEARIZABLE history"
+      elif grep -q "RESULT: INDETERMINATE" "$LOGDIR/linz-faulted.log"; then
+        echo "GATE-2 linzgate: faulted-linz matrix had INDETERMINATE cell(s): no verdict for them (small-runner liveness, not a linearizability violation)"
+      else
+        echo "GATE-2 linzgate: faulted-linz matrix exited non-zero without a result (see $LOGDIR/linz-faulted.log)"
+      fi
+      return 1
+    fi
+    grep -q "RESULT: PASS" "$LOGDIR/linz-faulted.log" \
       || { echo "GATE-2 linzgate: faulted-linz matrix produced no result"; return 1; }
   else
     echo "GATE-2 linzgate: faulted live matrix SKIPPED (GATE2_FAULTED!=1 — LOUD: nightly/self-hosted only)"
@@ -223,21 +234,27 @@ step_jcstress() {
   # sanity pass is a smoke; the full multi-fork run is the higher-confidence pass.
   # Use maven.test.skip (not -DskipTests) so a sibling module's non-compiling test
   # sources can't block the harness build — jcstress needs only the main artifacts.
-  $MVN -q -o -pl configd-config-store,configd-distribution-service,configd-transport -am \
-    install -Dmaven.test.skip=true 2>&1 | tee "$LOGDIR/jcstress-install.log" | tail -3
+  if ! $MVN -q -o -pl configd-config-store,configd-distribution-service,configd-transport -am \
+    install -Dmaven.test.skip=true 2>&1 | tee "$LOGDIR/jcstress-install.log" | tail -3; then
+    echo "GATE-2 jcstress: upstream install FAILED (see $LOGDIR/jcstress-install.log)"; return 1
+  fi
   # jcstress-core itself is already resolved: the p0tests step above installs the WHOLE
   # reactor, configd-jcstress included. maven-clean-plugin is not, because nothing in this
   # gate has run `clean` and a plugin is only fetched when a goal needs it — so prime it
   # online here, or the offline build below dies on the plugin rather than on any race.
   $MVN -q -N org.apache.maven.plugins:maven-clean-plugin:3.2.0:clean \
     >"$LOGDIR/jcstress-clean-prime.log" 2>&1 || true
-  $MVN -q -o -pl configd-jcstress clean package -Dmaven.test.skip=true \
-    2>&1 | tee "$LOGDIR/jcstress-build.log" | tail -3
+  if ! $MVN -q -o -pl configd-jcstress clean package -Dmaven.test.skip=true \
+    2>&1 | tee "$LOGDIR/jcstress-build.log" | tail -3; then
+    echo "GATE-2 jcstress: uber-jar build FAILED (see $LOGDIR/jcstress-build.log)"; return 1
+  fi
   if [ ! -f "$ROOT/configd-jcstress/target/jcstress.jar" ]; then
     echo "GATE-2 jcstress: uber-jar not produced"; return 1
   fi
-  JCSTRESS_CPUS="${JCSTRESS_CPUS:-2}" bash "$ROOT/configd-jcstress/run-curated-subset.sh" \
-    "$LOGDIR/jcstress-results" 2>&1 | tee "$LOGDIR/jcstress.log" | tail -4
+  if ! JCSTRESS_CPUS="${JCSTRESS_CPUS:-2}" bash "$ROOT/configd-jcstress/run-curated-subset.sh" \
+    "$LOGDIR/jcstress-results" 2>&1 | tee "$LOGDIR/jcstress.log" | tail -4; then
+    echo "GATE-2 jcstress: curated subset FAILED (see $LOGDIR/jcstress.log)"; return 1
+  fi
   grep -qE "jcstress curated subset: OK" "$LOGDIR/jcstress.log" \
     || { echo "GATE-2 jcstress: curated subset did NOT pass"; return 1; }
   echo "GATE-2 jcstress: OK (curated subset, no forbidden outcomes)"
