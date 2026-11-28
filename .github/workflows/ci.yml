@@ -265,12 +265,24 @@ jobs:
           tar -xzf /tmp/gitleaks.tgz -C /tmp gitleaks
           echo "GITLEAKS=/tmp/gitleaks" >> "$GITHUB_ENV"
 
+      - name: Install Trivy (nightly SBOM CVE scan)
+        if: github.event_name == 'schedule' || github.event.inputs.run_full_nightly == 'true'
+        run: |
+          set -euo pipefail
+          TV_VER="0.76.2"
+          TV_SHA="bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf"
+          curl -fsSL -o /tmp/trivy.tgz \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TV_VER}/trivy_${TV_VER}_Linux-64bit.tar.gz"
+          echo "${TV_SHA}  /tmp/trivy.tgz" | sha256sum -c -
+          tar -xzf /tmp/trivy.tgz -C /tmp trivy
+          echo "TRIVY=/tmp/trivy" >> "$GITHUB_ENV"
+
       - name: Run security gate (nightly full; CVE scan + gitleaks + byte-repro)
         if: github.event_name == 'schedule' || github.event.inputs.run_full_nightly == 'true'
         run: GATE7_SKIP_GATE6=1 GATE7_FULL=1 bash gates/gate-7.sh
         env:
           GATE7_LOG_DIR: ${{ runner.temp }}/security-and-supply-chain-logs
-          NVD_API_KEY: ${{ secrets.NVD_API_KEY }}   # empty -> CVE step loudly skips, never assumed passing
+          NVD_API_KEY: ${{ secrets.NVD_API_KEY }}   # optional; Trivy is the enforcing CVE scan
         timeout-minutes: 90
 
       - name: Upload security-and-supply-chain logs

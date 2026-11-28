@@ -185,15 +185,27 @@ else
   echo "GATE-7 repro: byte-identical two-build proof runs on the FULL/nightly path (GATE7_FULL=1); captured in the nightly CI lane."
 fi
 
-# (g) CVE scan (OWASP dependency-check)
-echo "GATE-7 cve: dependency-check fails on CVSS>=7..."
+# (g) CVE scans. Trivy over the committed SBOM needs no API key, so it is the scan that always
+# runs in CI; OWASP dependency-check adds the NVD view when NVD_API_KEY is set.
+echo "GATE-7 cve: Trivy over the committed SBOM fails on any HIGH/CRITICAL..."
+TV="${TRIVY:-$(command -v trivy || true)}"
+if [ -n "$TV" ]; then
+  if ! "$TV" sbom --quiet --severity HIGH,CRITICAL --exit-code 1 --cache-dir "$LOGDIR/trivy-cache" \
+       "$ROOT/gates/sbom/bom.json" >"$LOGDIR/trivy-sbom.txt" 2>&1; then
+    cat "$LOGDIR/trivy-sbom.txt"
+    fail cve "Trivy found a HIGH/CRITICAL vulnerability in the shipped dependencies (or failed to scan) — upgrade or remove the dependency"
+  fi
+  echo "GATE-7 cve: Trivy OK (no HIGH/CRITICAL in gates/sbom/bom.json)"
+else
+  echo "GATE-7 cve: ENV-BLOCKED loud-skip of the Trivy scan — no trivy binary (set TRIVY=/path). The CI nightly installs a pinned, checksum-verified Trivy."
+fi
 if [ -n "${NVD_API_KEY:-}" ]; then
   $MVN -Pcve-scan org.owasp:dependency-check-maven:aggregate -DfailBuildOnCVSS=7 \
        -Dformats=HTML,JSON,SARIF -DnvdApiKey="$NVD_API_KEY" --no-transfer-progress >"$LOGDIR/cve.txt" 2>&1 \
     || { tail -40 "$LOGDIR/cve.txt"; fail cve "dependency-check found an unsuppressed CVSS>=7 (or failed) — triage + suppress-with-ADR or upgrade"; }
-  echo "GATE-7 cve: OK (no unsuppressed high/critical)"
+  echo "GATE-7 cve: dependency-check OK (no unsuppressed high/critical)"
 else
-  echo "GATE-7 cve: ENV-BLOCKED loud-skip — no NVD_API_KEY (NVD feed update is impractical without it; charter §10.8). CI nightly sets the key. -Pcve-scan profile is wired (pom.xml)."
+  echo "GATE-7 cve: dependency-check skipped — no NVD_API_KEY repository secret is configured. Trivy above is the enforcing scan."
 fi
 
 # (h) secret scan (gitleaks)
