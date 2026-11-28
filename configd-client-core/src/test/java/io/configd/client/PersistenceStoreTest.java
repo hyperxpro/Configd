@@ -24,12 +24,33 @@ class PersistenceStoreTest {
     }
 
     @Test
-    void fileEpochStoreIsMonotonicAndFailsOpenOnCorruption(@TempDir Path dir) throws Exception {
+    void fileEpochStoreFailsClosedOnADamagedFileNeverReadingItAsZero(@TempDir Path dir) throws Exception {
         FileEpochStore store = new FileEpochStore(dir);
         store.save(10L);
         assertEquals(10L, store.load());
+        // A lost replay floor read as 0 silently reopens the replay window; writes are durable now, so a damaged
+        // file is tampering or media failure and is refused (shard 0, another shard, and a per-watch file alike).
         Files.write(dir.resolve(FileEpochStore.EPOCH_LOCK_FILENAME), new byte[]{1, 2, 3});
-        assertEquals(0L, new FileEpochStore(dir).load(), "a corrupt sidecar reads as absent (fail-open)");
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, () -> new FileEpochStore(dir).load());
+        Files.write(dir.resolve(FileEpochStore.EPOCH_LOCK_FILENAME), new byte[0]);
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, () -> new FileEpochStore(dir).load());
+        new FileEpochStore(dir).save(2, 4L);
+        Files.write(dir.resolve(FileEpochStore.fileNameFor(2)), new byte[12]); // CRC mismatch
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                () -> new FileEpochStore(dir).load(2));
+        new FileEpochStore(dir).save("w", 0, 4L);
+        Files.write(dir.resolve(FileEpochStore.fileNameFor("w", 0)), new byte[]{9});
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                () -> new FileEpochStore(dir).load("w", 0));
+    }
+
+    @Test
+    void aValidZeroHighWaterIsNotMistakenForDamage(@TempDir Path dir) throws Exception {
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(12).putLong(0L);
+        java.util.zip.CRC32C crc = new java.util.zip.CRC32C();
+        crc.update(b.array(), 0, 8);
+        Files.write(dir.resolve(FileEpochStore.fileNameFor(3)), b.putInt((int) crc.getValue()).array());
+        assertEquals(0L, new FileEpochStore(dir).load(3));
     }
 
     @Test

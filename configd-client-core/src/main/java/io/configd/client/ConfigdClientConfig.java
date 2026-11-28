@@ -25,6 +25,7 @@ public final class ConfigdClientConfig {
     private final boolean allowPlaintext;
     private final PublicKey leaderVerifyKey; // nullable; present ⇒ VERIFY mode
     private final boolean trustUnverified;   // explicit opt-out ⇒ TRUST-UNVERIFIED mode
+    private final java.time.Duration fullChainMaxStaleness;
 
     private ConfigdClientConfig(Builder b) {
         if (b.endpoints.isEmpty()) {
@@ -47,6 +48,7 @@ public final class ConfigdClientConfig {
         this.allowPlaintext = b.allowPlaintext;
         this.leaderVerifyKey = b.leaderVerifyKey;
         this.trustUnverified = b.trustUnverified;
+        this.fullChainMaxStaleness = b.fullChainMaxStaleness;
         // Resume persistence: an explicit store wins; else a data-dir makes it durable; else in-memory.
         this.cursorStore = b.cursorStore != null ? b.cursorStore
                 : (b.dataDir != null ? new FileCursorStore(b.dataDir) : new InMemoryCursorStore());
@@ -56,6 +58,18 @@ public final class ConfigdClientConfig {
 
     public static Builder builder() {
         return new Builder();
+    }
+
+    /** The default {@link #fullChainMaxStaleness()}: 30 s, thirty times the server's default signing cadence. */
+    public static final java.time.Duration DEFAULT_FULL_CHAIN_MAX_STALENESS = java.time.Duration.ofSeconds(30);
+
+    /**
+     * How long a full_chain_verify watch may go without a verified signed progress statement it has caught up with
+     * before it fails closed with {@link StaleStreamException} (RFC 02 W8-4c). Measured against
+     * {@code serverNowMillis} on this host's wall clock, so it must also cover the clock skew to the serving node.
+     */
+    public java.time.Duration fullChainMaxStaleness() {
+        return fullChainMaxStaleness;
     }
 
     public List<ServerAddress> endpoints() {
@@ -103,6 +117,7 @@ public final class ConfigdClientConfig {
         private ClientTls tls;
         private CredentialSource credentialSource;
         private HostileServerLimits limits = HostileServerLimits.defaults();
+        private java.time.Duration fullChainMaxStaleness = DEFAULT_FULL_CHAIN_MAX_STALENESS;
         private RetryPolicy retryPolicy = RetryPolicy.defaults();
         private CursorStore cursorStore;
         private EpochStore epochStore;
@@ -112,6 +127,15 @@ public final class ConfigdClientConfig {
         private boolean trustUnverified;
 
         private Builder() {
+        }
+
+        public Builder fullChainMaxStaleness(java.time.Duration bound) {
+            Objects.requireNonNull(bound, "bound");
+            if (bound.isNegative() || bound.isZero()) {
+                throw new IllegalArgumentException("fullChainMaxStaleness must be positive: " + bound);
+            }
+            this.fullChainMaxStaleness = bound;
+            return this;
         }
 
         public Builder endpoint(String host, int port) {

@@ -14,8 +14,11 @@ import java.util.zip.CRC32C;
  * Durable, crash-atomic EpochStore: one 12-byte file [8B epoch][4B CRC32C] per shard. Shard 0 is
  * {@value #EPOCH_LOCK_FILENAME} (the historical single-file layout, unchanged); shard {@code g > 0} is
  * {@code epoch-<g>.lock} with the identical layout, and a persisted watch's own per-shard high-water is
- * {@code epoch-w-<base64url(watchKey)>-<g>.lock}, again the identical layout. Read anomalies (missing, wrong size, CRC mismatch, negative
- * value) demote to 0 (fail-open first-boot). Writes go through {@link DurableFiles#writeAtomically} (fsynced temp,
+ * {@code epoch-w-<base64url(watchKey)>-<g>.lock}, again the identical layout. A missing file reads as 0. A file that
+ * exists but is damaged (wrong size, CRC mismatch, negative value) fails closed ({@link IllegalStateException}) -
+ * including {@value #EPOCH_LOCK_FILENAME}, which used to demote to 0: every one of these is a replay floor (for
+ * full_chain_verify, the floor a base must clear, W8-4b), and reading a lost floor as 0 would silently reopen the
+ * replay window. Since the writes became durable a damaged file means tampering or media failure, never a crash. Writes go through {@link DurableFiles#writeAtomically} (fsynced temp,
  * atomic rename, fsynced directory) and never lower the stored value.
  *
  * <p>The edge cache's {@code DeltaApplier} writes a file of the same name and layout. The client claims
@@ -64,7 +67,7 @@ public final class FileEpochStore implements EpochStore {
             return 0L;
         }
         claim();
-        return read(dir.resolve(fileNameFor(gid)));
+        return readStrict(dir.resolve(fileNameFor(gid)));
     }
 
     @Override
@@ -78,7 +81,7 @@ public final class FileEpochStore implements EpochStore {
             return 0L;
         }
         claim();
-        return read(dir.resolve(fileNameFor(watchKey, gid)));
+        return readStrict(dir.resolve(fileNameFor(watchKey, gid)));
     }
 
     @Override
@@ -116,6 +119,32 @@ public final class FileEpochStore implements EpochStore {
             throw new UncheckedIOException("failed to claim " + dir.resolve(EPOCH_LOCK_FILENAME), e);
         }
         claimed = true;
+    }
+
+    private static long readStrict(Path path) {
+        if (!Files.exists(path)) {
+            return 0L;
+        }
+        long v = read(path);
+        if (v == 0L && !isValidZero(path)) {
+            throw new IllegalStateException("epoch high-water " + path + " exists but cannot be read; refusing to"
+                    + " treat it as 0 (remove it deliberately to re-bootstrap this watch)");
+        }
+        return v;
+    }
+
+    private static boolean isValidZero(Path path) {
+        try {
+            byte[] data = Files.readAllBytes(path);
+            if (data.length != EPOCH_LOCK_BYTES || ByteBuffer.wrap(data).getLong() != 0L) {
+                return false;
+            }
+            CRC32C crc = new CRC32C();
+            crc.update(data, 0, 8);
+            return ByteBuffer.wrap(data, 8, 4).getInt() == (int) crc.getValue();
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     private static long read(Path path) {

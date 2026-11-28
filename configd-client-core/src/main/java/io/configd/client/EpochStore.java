@@ -12,7 +12,8 @@ package io.configd.client;
 public interface EpochStore {
 
     /**
-     * Persisted high-water, or 0 if none/unreadable/corrupt (fail-open on first boot).
+     * Persisted high-water, or 0 if none was ever saved. A durable implementation MUST NOT read a record that exists
+     * but is damaged as 0 (that silently reopens the replay window); it throws instead.
      */
     long load();
 
