@@ -50,6 +50,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 import java.util.regex.Pattern;
 
 import javax.net.ssl.SSLException;
@@ -114,6 +116,7 @@ final class AwsKmsClient implements AutoCloseable {
     };
 
     private static final AtomicBoolean WARMED = new AtomicBoolean();
+    private static final Logger LOG = Logger.getLogger(AwsKmsClient.class.getName());
 
     private final AwsKmsConfig cfg;
     private final AbortableHttpClient http;
@@ -137,10 +140,19 @@ final class AwsKmsClient implements AutoCloseable {
                             .apiCallAttemptTimeout(cfg.attemptTimeout())
                             // Pinned, so AWS_RETRY_MODE or a profile cannot switch on client-side rate limiting.
                             .retryStrategy(RetryMode.STANDARD));
-            if (cfg.endpoint() != null) {
-                b.endpointOverride(cfg.endpoint());
+            // Always explicit: an endpoint the SDK would otherwise pick up from the environment, a system
+            // property or a profile is validated like the configured one and then pinned here.
+            AmbientEndpoint.Effective endpoint =
+                    AmbientEndpoint.effective(AmbientEndpoint.Service.KMS, cfg, AmbientEndpoint.process());
+            if (endpoint.uri() != null) {
+                b.endpointOverride(endpoint.uri());
             }
+            LOG.log(Level.INFO, "AWS KMS provider: KMS endpoint "
+                    + (endpoint.uri() == null ? "is " + endpoint.origin()
+                    : AwsKmsConfig.origin(endpoint.uri()) + " (from " + endpoint.origin() + ")"));
             this.kms = b.build();
+        } catch (AwsKmsException e) {
+            throw e;
         } catch (RuntimeException e) {
             throw new AwsKmsException("could not initialise the AWS SDK KMS client [" + classChain(e) + "]");
         }

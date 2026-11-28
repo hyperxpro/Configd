@@ -105,17 +105,16 @@ record AwsKmsConfig(
             throw new ConfigException(PREFIX + KEY_ID + " names a key in " + regionInKeyId + " but " + PREFIX
                     + REGION + " is " + region + ": KMS keys are regional, so every call would fail");
         }
-        URI endpoint = optional(cfg, ENDPOINT).map(AwsKmsConfig::validateEndpoint).orElse(null);
         boolean allowInsecureHttp = cfg.getBoolean(PREFIX + ALLOW_INSECURE_HTTP, false);
-        if (endpoint != null && "http".equalsIgnoreCase(endpoint.getScheme()) && !isLoopbackHost(endpoint.getHost())) {
-            if (!allowInsecureHttp) {
-                throw new ConfigException(PREFIX + ENDPOINT + " is plain http:// to a non-loopback host: the Encrypt"
-                        + " request carries the custody secret and the response carries it back. Use https://, or set "
-                        + PREFIX + ALLOW_INSECURE_HTTP + "=true for an emulator on a trusted network");
+        URI endpoint = null;
+        Optional<String> rawEndpoint = optional(cfg, ENDPOINT);
+        if (rawEndpoint.isPresent()) {
+            String problem = endpointProblem(rawEndpoint.get(), allowInsecureHttp);
+            if (problem != null) {
+                throw new ConfigException(PREFIX + ENDPOINT + " " + problem);
             }
-            LOG.log(Level.WARNING, "INSECURE: " + PREFIX + ALLOW_INSECURE_HTTP + "=true - the AWS KMS provider will"
-                    + " send the at-rest custody secret over plain HTTP to " + origin(endpoint) + ". Anyone on that"
-                    + " network path can read it. Never use this outside a test environment.");
+            endpoint = URI.create(rawEndpoint.get());
+            warnIfInsecure(endpoint, PREFIX + ENDPOINT);
         }
         URI proxy = optional(cfg, PROXY_URL).map(AwsKmsConfig::validateProxy).orElse(null);
         long timeoutMs = cfg.getLong(PREFIX + TIMEOUT_MS, DEFAULT_TIMEOUT_MS);
@@ -234,28 +233,43 @@ record AwsKmsConfig(
         return uri;
     }
 
-    private static URI validateEndpoint(String raw) {
+    /**
+     * Why {@code raw} cannot be used as a KMS or STS endpoint, or {@code null} if it can. The one rule for every
+     * endpoint the provider will talk to, whether configured here or picked up by the SDK from the environment, a
+     * system property or a profile. Never quotes the value: a URL is where user:password and tokens get pasted.
+     */
+    static String endpointProblem(String raw, boolean allowInsecureHttp) {
         URI uri;
         try {
             uri = new URI(raw);
         } catch (URISyntaxException e) {
-            throw new ConfigException(PREFIX + ENDPOINT + " is not a valid URI");
+            return "is not a valid URI";
         }
         String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
         if (!scheme.equals("http") && !scheme.equals("https")) {
-            throw new ConfigException(PREFIX + ENDPOINT + " must be an http:// or https:// URL");
+            return "must be an http:// or https:// URL";
         }
-        // Checked before anything that echoes the endpoint: user-info is a credential, and the endpoint is
-        // otherwise quoted in every unavailability message.
         if (uri.getRawUserInfo() != null) {
-            throw new ConfigException(PREFIX + ENDPOINT + " must not embed credentials (user-info)");
+            return "must not embed credentials (user-info)";
         }
         if (uri.getHost() == null || uri.getRawQuery() != null || uri.getRawFragment() != null) {
-            // Not quoted: a query string is exactly where a presigned token or key would sit.
-            throw new ConfigException(PREFIX + ENDPOINT + " must be scheme://host[:port][/path] with no query or"
-                    + " fragment");
+            return "must be scheme://host[:port][/path] with no query or fragment";
         }
-        return uri;
+        if (scheme.equals("http") && !isLoopbackHost(uri.getHost()) && !allowInsecureHttp) {
+            return "is plain http:// to a non-loopback host: the Encrypt request carries the custody secret and the"
+                    + " response carries it back. Use https://, or set " + PREFIX + ALLOW_INSECURE_HTTP
+                    + "=true for an emulator on a trusted network";
+        }
+        return null;
+    }
+
+    /** Logs the loud warning for an accepted plain-http, non-loopback endpoint; a no-op for anything else. */
+    static void warnIfInsecure(URI endpoint, String origin) {
+        if ("http".equalsIgnoreCase(endpoint.getScheme()) && !isLoopbackHost(endpoint.getHost())) {
+            LOG.log(Level.WARNING, "INSECURE: " + PREFIX + ALLOW_INSECURE_HTTP + "=true - the AWS KMS provider will"
+                    + " send the at-rest custody secret over plain HTTP to " + origin(endpoint) + " (from " + origin
+                    + "). Anyone on that network path can read it. Never use this outside a test environment.");
+        }
     }
 
     private static Optional<String> optional(ConfigSource cfg, String suffix) {

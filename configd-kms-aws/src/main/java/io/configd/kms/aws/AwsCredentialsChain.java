@@ -13,11 +13,14 @@ import software.amazon.awssdk.core.retry.RetryMode;
 import software.amazon.awssdk.http.SdkHttpClient;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.sts.StsClient;
+import software.amazon.awssdk.services.sts.StsClientBuilder;
 import software.amazon.awssdk.services.sts.auth.StsWebIdentityTokenFileCredentialsProvider;
 import software.amazon.awssdk.utils.SdkAutoCloseable;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 /**
  * The SDK default credential chain, in the SDK's own order (system properties, environment, web identity / IRSA,
@@ -27,6 +30,8 @@ import java.util.List;
  * The container and instance-metadata steps already connect without a proxy.
  */
 final class AwsCredentialsChain implements AwsCredentialsProvider, SdkAutoCloseable {
+
+    private static final Logger LOG = Logger.getLogger(AwsCredentialsChain.class.getName());
 
     private final AwsCredentialsProviderChain chain;
     private final StsClient sts;
@@ -43,13 +48,22 @@ final class AwsCredentialsChain implements AwsCredentialsProvider, SdkAutoClosea
         StsClient sts = null;
         // Built only when IRSA is configured: an STS client costs seconds of initialisation in a cold JVM.
         if (SdkSystemSetting.AWS_WEB_IDENTITY_TOKEN_FILE.getStringValue().isPresent()) {
-            sts = StsClient.builder()
+            // The STS call carries the web-identity token: its endpoint gets the same checks as the KMS one.
+            AmbientEndpoint.Effective endpoint =
+                    AmbientEndpoint.effective(AmbientEndpoint.Service.STS, cfg, AmbientEndpoint.process());
+            StsClientBuilder b = StsClient.builder()
                     .region(Region.of(cfg.region()))
                     .httpClient(http)
                     .overrideConfiguration(o -> o.apiCallTimeout(cfg.timeout())
                             .apiCallAttemptTimeout(cfg.attemptTimeout())
-                            .retryStrategy(RetryMode.STANDARD))
-                    .build();
+                            .retryStrategy(RetryMode.STANDARD));
+            if (endpoint.uri() != null) {
+                b.endpointOverride(endpoint.uri());
+            }
+            LOG.log(Level.INFO, "AWS KMS provider: STS (web identity) endpoint "
+                    + (endpoint.uri() == null ? "is " + endpoint.origin()
+                    : AwsKmsConfig.origin(endpoint.uri()) + " (from " + endpoint.origin() + ")"));
+            sts = b.build();
             providers.add(StsWebIdentityTokenFileCredentialsProvider.builder()
                     .stsClient(sts)
                     .asyncCredentialUpdateEnabled(false)
