@@ -66,6 +66,35 @@ public final class ConnectionManager {
         }
     }
 
+    /**
+     * Clears the reconnect backoff of a peer that has just proven itself reachable by connecting in, so
+     * the outbound re-dial does not wait out a backoff accrued while the peer was down.
+     *
+     * <p>Granted at most once per {@value #INITIAL_BACKOFF_MS} ms per peer: a peer that reconnects in a
+     * loop can re-arm the dial at the base backoff rate, never spin it. The caller must only invoke this
+     * once the inbound connection's identity is bound, because the reset is what an attacker would need
+     * to defeat the backoff.
+     *
+     * @return {@code true} if the backoff was cleared and the caller should dial now; {@code false} if
+     *         the peer is unknown, already connected, or the per-peer rate limit refused it
+     */
+    public boolean resetBackoff(NodeId peer) {
+        PeerConnection conn = peers.get(peer);
+        if (conn == null || conn.state == ConnectionState.CONNECTED) {
+            return false;
+        }
+        long now = clock.nanoTime();
+        if (conn.everReset
+                && now - conn.lastResetNanos < TimeUnit.MILLISECONDS.toNanos(INITIAL_BACKOFF_MS)) {
+            return false;
+        }
+        conn.everReset = true;
+        conn.lastResetNanos = now;
+        conn.state = ConnectionState.DISCONNECTED;
+        conn.currentBackoffMs = INITIAL_BACKOFF_MS;
+        return true;
+    }
+
     public ConnectionState state(NodeId peer) {
         PeerConnection conn = peers.get(peer);
         if (conn == null) {
@@ -122,5 +151,8 @@ public final class ConnectionManager {
         long lastAttemptNanos;
         long currentBackoffMs = INITIAL_BACKOFF_MS;
         int consecutiveFailures;
+        // nanoTime has no reserved "never" value, so the first reset is tracked separately.
+        boolean everReset;
+        long lastResetNanos;
     }
 }

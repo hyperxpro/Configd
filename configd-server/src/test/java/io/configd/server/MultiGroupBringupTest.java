@@ -254,6 +254,8 @@ class MultiGroupBringupTest {
         @Override public TlsManager tlsManager() { return null; }
         @Override public long framesDropped() { return 0; }
         @Override public long inboundConnectionsRefused() { return 0; }
+        @Override public long outboundBackoffResets() { return 0; }
+        @Override public long outboundBackoffRemainingMs(NodeId peer) { return 0; }
         @Override public void close() { }
     }
 }

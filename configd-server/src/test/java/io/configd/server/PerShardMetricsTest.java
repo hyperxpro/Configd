@@ -129,14 +129,21 @@ class PerShardMetricsTest {
         assertEquals(0L, registry.snapshot().metrics()
                         .get("configd.raft.transport.inbound_connections_refused").value(),
                 "inbound_connections_refused must render at 0 on the first scrape");
+        assertEquals(0L, registry.snapshot().metrics()
+                        .get("configd.raft.transport.outbound_backoff_resets").value(),
+                "outbound_backoff_resets must render at 0 on the first scrape");
 
         endpoint.framesDropped = 7;
         endpoint.inboundConnectionsRefused = 3;
+        endpoint.outboundBackoffResets = 2;
         assertEquals(7L, registry.snapshot().metrics().get("configd.raft.transport.frames_dropped").value(),
                 "the frames_dropped gauge must track the endpoint's drop counter");
         assertEquals(3L, registry.snapshot().metrics()
                         .get("configd.raft.transport.inbound_connections_refused").value(),
                 "the inbound_connections_refused gauge must track the endpoint's refusal counter");
+        assertEquals(2L, registry.snapshot().metrics()
+                        .get("configd.raft.transport.outbound_backoff_resets").value(),
+                "the outbound_backoff_resets gauge must track the endpoint's reset counter");
     }
 
     /** A {@link io.configd.transport.RaftTransportEndpoint} whose saturation counters are settable, so the
@@ -144,6 +151,7 @@ class PerShardMetricsTest {
     private static final class MutableEndpoint implements io.configd.transport.RaftTransportEndpoint {
         volatile long framesDropped;
         volatile long inboundConnectionsRefused;
+        volatile long outboundBackoffResets;
 
         @Override public void send(NodeId target, Object message) { }
         @Override public void registerHandler(RaftTransport.MessageHandler handler) { }
@@ -152,6 +160,8 @@ class PerShardMetricsTest {
         @Override public io.configd.transport.TlsManager tlsManager() { return null; }
         @Override public long framesDropped() { return framesDropped; }
         @Override public long inboundConnectionsRefused() { return inboundConnectionsRefused; }
+        @Override public long outboundBackoffResets() { return outboundBackoffResets; }
+        @Override public long outboundBackoffRemainingMs(NodeId peer) { return 0; }
         @Override public void close() { }
     }
 

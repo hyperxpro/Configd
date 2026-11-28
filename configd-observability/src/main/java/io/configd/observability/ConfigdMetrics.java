@@ -171,6 +171,13 @@ public final class ConfigdMetrics {
     public static final String NAME_RAFT_TRANSPORT_INBOUND_CONNECTIONS_REFUSED =
             "configd.raft.transport.inbound_connections_refused";
     /**
+     * Consensus-transport early reconnect gauge: outbound backoffs cleared because the backed-off peer
+     * connected in with a bound identity. One per peer restart is normal; a steady climb is a flapping peer.
+     * A pull gauge over {@code RaftTransportEndpoint.outboundBackoffResets()} registered in {@code ConfigdServer}.
+     */
+    public static final String NAME_RAFT_TRANSPORT_OUTBOUND_BACKOFF_RESETS =
+            "configd.raft.transport.outbound_backoff_resets";
+    /**
      * Base name for the control-plane HTTP ingress-reject counter family. The concrete series carry a
      * {@code reason} suffix pseudo-encoded into the name ({@code base.reason}) because {@link MetricsRegistry}
      * has no native labels. The reasons are a fixed internal set ({@code bad_request} / {@code payload_too_large}),

@@ -28,6 +28,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -127,6 +128,7 @@ public final class TcpRaftTransport implements RaftTransportEndpoint {
 
     private final AtomicLong framesDropped = new AtomicLong();
     private final AtomicLong inboundConnectionsRefused = new AtomicLong();
+    private final AtomicLong outboundBackoffResets = new AtomicLong();
 
     /**
      * Idle/slow-read deadline (ms) on accepted inbound sockets. A stalled/slow-drip peer then fails
@@ -369,8 +371,47 @@ public final class TcpRaftTransport implements RaftTransportEndpoint {
     }
 
     @Override
+    public long outboundBackoffResets() {
+        return outboundBackoffResets.get();
+    }
+
+    @Override
+    public long outboundBackoffRemainingMs(NodeId peer) {
+        synchronized (connectionManager) {
+            return connectionManager.backoffRemainingMs(peer);
+        }
+    }
+
+    @Override
     public boolean peerIdentityEnforced() {
         return peerIdentityPolicy.enforced();
+    }
+
+    /**
+     * A peer that has connected in and cleared identity binding is demonstrably up again: dial it now
+     * instead of waiting out the outbound backoff accrued while it was down. A survivor's backoff to a
+     * restarted node would otherwise delay the re-dial by up to the 30 s backoff cap. Reached only from
+     * a frame that passed every admission check dispatch applies (cert-pinned senderId when enforced),
+     * so a connection that failed the handshake or never bound an identity cannot trigger it, and
+     * {@link ConnectionManager#resetBackoff} rate-limits it per peer. The dial goes to the peer's
+     * configured address, never to the inbound connection's source.
+     */
+    private void expediteReconnect(NodeId peer) {
+        if (!running.get() || peer.equals(self)) {
+            return;
+        }
+        PeerConnection conn = outbound.get(peer); // absent: never dialled, so there is no backoff to clear
+        if (conn == null || conn.out != null) {
+            return;
+        }
+        boolean reset;
+        synchronized (connectionManager) {
+            reset = connectionManager.resetBackoff(peer);
+        }
+        if (reset) {
+            outboundBackoffResets.incrementAndGet();
+            conn.connectNow();
+        }
     }
 
     /** Best-effort close of a refused / failed inbound socket (it is being discarded). */
@@ -448,6 +489,7 @@ public final class TcpRaftTransport implements RaftTransportEndpoint {
     private void handleInboundConnection(Socket socket, boolean serverAccepted, NodeId dialTarget) {
         try (socket) {
             NodeId pinnedIdentity = null;
+            boolean peerBound = false;
             if (peerIdentityPolicy.enforced()) {
                 if (serverAccepted && socket instanceof SSLSocket ssl) {
                     // Layer 1: resolve + authorize the accepted peer's cert identity BEFORE any frame.
@@ -548,6 +590,13 @@ public final class TcpRaftTransport implements RaftTransportEndpoint {
                                 + cls + "); dropping connection: " + msg + suppressedSuffix(suppressed));
                     }
                     return;
+                }
+
+                // The first frame to clear every check above is the point the connection's peer identity
+                // is bound; an outbound-reverse connection is our own dial and says nothing new.
+                if (serverAccepted && !peerBound) {
+                    peerBound = true;
+                    expediteReconnect(from);
                 }
 
                 // Dispatch to handler. A handler throw is logged but
@@ -775,6 +824,8 @@ public final class TcpRaftTransport implements RaftTransportEndpoint {
         private final AtomicBoolean closed = new AtomicBoolean(false);
         private volatile Socket socket;
         private volatile DataOutputStream out;
+        /** The delayed connect {@link #scheduleConnect} armed; guarded by {@code this}. */
+        private ScheduledFuture<?> pendingConnect;
 
         PeerConnection(NodeId target, InetSocketAddress address) {
             this.target = target;
@@ -824,16 +875,40 @@ public final class TcpRaftTransport implements RaftTransportEndpoint {
             if (!connectInFlight.compareAndSet(false, true)) {
                 return; // a connect is already in flight or scheduled for this peer
             }
-            long delayMs;
-            synchronized (connectionManager) {
-                delayMs = connectionManager.backoffRemainingMs(target);
+            // Read the delay and publish the future atomically with respect to connectNow, which could
+            // otherwise reset the backoff between the two and miss the stale long-delayed future.
+            synchronized (this) {
+                long delayMs;
+                synchronized (connectionManager) {
+                    delayMs = connectionManager.backoffRemainingMs(target);
+                }
+                try {
+                    pendingConnect = connectExecutor.schedule(
+                            this::connectAndStartWriter, delayMs, TimeUnit.MILLISECONDS);
+                } catch (RejectedExecutionException e) {
+                    // Executor shutting down; relinquish the in-flight flag.
+                    connectInFlight.set(false);
+                }
             }
-            try {
-                connectExecutor.schedule(this::connectAndStartWriter, delayMs, TimeUnit.MILLISECONDS);
-            } catch (RejectedExecutionException e) {
-                // Executor shutting down; relinquish the in-flight flag.
-                connectInFlight.set(false);
+        }
+
+        /**
+         * Replaces a connect still waiting out its backoff delay with an immediate one. A connect that
+         * is already running is left alone; cancel(false) only succeeds before the task starts, and only
+         * then is the in-flight flag ours to release.
+         */
+        void connectNow() {
+            if (closed.get() || !running.get() || out != null) {
+                return;
             }
+            synchronized (this) {
+                ScheduledFuture<?> pending = pendingConnect;
+                if (pending != null && pending.cancel(false)) {
+                    pendingConnect = null;
+                    connectInFlight.set(false);
+                }
+            }
+            scheduleConnect();
         }
 
         /**

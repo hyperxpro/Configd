@@ -124,6 +124,100 @@ class ConnectionManagerTest {
         assertFalse(manager.peers().contains(peer));
     }
 
+    /** Drives {@code peer} into the 6400 ms backoff step: six doublings of the 100 ms base. */
+    private void backOffDeeply(NodeId peer) {
+        for (int i = 0; i < 6; i++) {
+            manager.markDisconnected(peer);
+        }
+        assertEquals(6400, manager.backoffRemainingMs(peer));
+    }
+
+    @Test
+    void resetBackoffClearsTheDelayAndRestartsTheLadderFromTheBase() {
+        NodeId peer = NodeId.of(1);
+        manager.addPeer(peer);
+        backOffDeeply(peer);
+
+        assertTrue(manager.resetBackoff(peer));
+        assertEquals(0, manager.backoffRemainingMs(peer), "a reset peer may be dialled at once");
+        assertEquals(ConnectionManager.ConnectionState.DISCONNECTED, manager.state(peer));
+        assertTrue(manager.canSend(peer));
+
+        manager.markDisconnected(peer);
+        assertEquals(200, manager.backoffRemainingMs(peer),
+                "a dial that fails right after a reset backs off from the base again, not from 6400ms");
+    }
+
+    @Test
+    void resetBackoffIsRateLimitedToOncePerBaseInterval() {
+        NodeId peer = NodeId.of(1);
+        manager.addPeer(peer);
+        backOffDeeply(peer);
+        assertTrue(manager.resetBackoff(peer));
+
+        manager.markDisconnected(peer); // 200ms
+        advanceMonotonicMs(99);
+        assertFalse(manager.resetBackoff(peer), "a second reset inside the 100ms base interval is refused");
+        assertEquals(101, manager.backoffRemainingMs(peer), "a refused reset leaves the backoff untouched");
+
+        advanceMonotonicMs(1);
+        assertTrue(manager.resetBackoff(peer), "exactly one base interval later a reset is granted again");
+        assertEquals(0, manager.backoffRemainingMs(peer));
+    }
+
+    @Test
+    void firstResetIsGrantedWhateverTheMonotonicOrigin() {
+        // nanoTime may be any value, including 0 or negative: the first reset must not be mistaken
+        // for one granted "just now" at time 0.
+        NodeId peer = NodeId.of(1);
+        manager.addPeer(peer);
+        fakeTimeNanos.set(0);
+        manager.markDisconnected(peer);
+        assertTrue(manager.resetBackoff(peer));
+
+        NodeId other = NodeId.of(2);
+        manager.addPeer(other);
+        fakeTimeNanos.set(-5_000_000_000L);
+        manager.markDisconnected(other);
+        assertTrue(manager.resetBackoff(other));
+    }
+
+    @Test
+    void resetBackoffIsPerPeer() {
+        NodeId a = NodeId.of(1);
+        NodeId b = NodeId.of(2);
+        manager.addPeer(a);
+        manager.addPeer(b);
+        backOffDeeply(a);
+        backOffDeeply(b);
+
+        assertTrue(manager.resetBackoff(a));
+        assertTrue(manager.resetBackoff(b), "a reset of one peer must not consume another peer's allowance");
+        assertEquals(0, manager.backoffRemainingMs(b));
+    }
+
+    @Test
+    void resetBackoffIsANoOpForAConnectedOrUnknownPeer() {
+        NodeId peer = NodeId.of(1);
+        manager.addPeer(peer);
+        manager.markConnected(peer);
+        assertFalse(manager.resetBackoff(peer), "nothing to reset on a live connection");
+        assertEquals(ConnectionManager.ConnectionState.CONNECTED, manager.state(peer));
+
+        assertFalse(manager.resetBackoff(NodeId.of(99)), "an unconfigured id has no backoff to reset");
+        assertFalse(manager.peers().contains(NodeId.of(99)), "and must not be added as a side effect");
+    }
+
+    @Test
+    void resetBackoffKeepsTheFailureCount() {
+        NodeId peer = NodeId.of(1);
+        manager.addPeer(peer);
+        backOffDeeply(peer);
+        manager.resetBackoff(peer);
+        assertEquals(6, manager.consecutiveFailures(peer),
+                "only a successful connect clears the failure history");
+    }
+
     @Test
     void unknownPeerReturnsDisconnected() {
         assertEquals(ConnectionManager.ConnectionState.DISCONNECTED,

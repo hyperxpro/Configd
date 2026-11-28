@@ -34,6 +34,7 @@ import io.netty.handler.ssl.SslHandshakeCompletionEvent;
 import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.handler.timeout.IdleStateHandler;
 import io.netty.util.AttributeKey;
+import io.netty.util.concurrent.ScheduledFuture;
 
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
@@ -108,6 +109,7 @@ public final class NettyRaftTransport implements RaftTransportEndpoint {
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicLong framesDropped = new AtomicLong();
     private final AtomicLong inboundConnectionsRefused = new AtomicLong();
+    private final AtomicLong outboundBackoffResets = new AtomicLong();
     /** Live accepted inbound connections INCLUDING mid-handshake (the cap is applied before handshake). */
     private final AtomicInteger liveInbound = new AtomicInteger();
 
@@ -300,8 +302,47 @@ public final class NettyRaftTransport implements RaftTransportEndpoint {
     }
 
     @Override
+    public long outboundBackoffResets() {
+        return outboundBackoffResets.get();
+    }
+
+    @Override
+    public long outboundBackoffRemainingMs(NodeId peer) {
+        synchronized (connectionManager) {
+            return connectionManager.backoffRemainingMs(peer);
+        }
+    }
+
+    @Override
     public boolean peerIdentityEnforced() {
         return peerIdentityPolicy.enforced();
+    }
+
+    /**
+     * A peer that has connected in and cleared identity binding is demonstrably up again: dial it now
+     * instead of waiting out the outbound backoff accrued while it was down (JDK twin:
+     * {@code TcpRaftTransport.expediteReconnect}). Reached only from a frame that passed every admission
+     * check dispatch applies (cert-pinned senderId when enforced), so a connection that failed the
+     * handshake or never bound an identity cannot trigger it, and {@link ConnectionManager#resetBackoff}
+     * rate-limits it per peer. The dial goes to the peer's configured address, never to the inbound
+     * connection's source.
+     */
+    private void expediteReconnect(NodeId peer) {
+        if (!running.get() || peer.equals(self)) {
+            return;
+        }
+        PeerChannel pc = peers.get(peer); // absent: never dialled, so there is no backoff to clear
+        if (pc == null || pc.isConnected()) {
+            return;
+        }
+        boolean reset;
+        synchronized (connectionManager) {
+            reset = connectionManager.resetBackoff(peer);
+        }
+        if (reset) {
+            outboundBackoffResets.incrementAndGet();
+            pc.connectNow();
+        }
     }
 
     @Override
@@ -398,6 +439,8 @@ public final class NettyRaftTransport implements RaftTransportEndpoint {
 
         /** This channel incremented {@link #liveInbound} (event-loop-only). */
         private boolean counted;
+        /** A frame on this channel has cleared admission, binding its peer identity (event-loop-only). */
+        private boolean peerBound;
 
         @Override
         public void channelActive(ChannelHandlerContext ctx) {
@@ -421,6 +464,10 @@ public final class NettyRaftTransport implements RaftTransportEndpoint {
                     ctx.close();
                     return;
                 }
+            }
+            if (!peerBound) {
+                peerBound = true;
+                expediteReconnect(msg.from());
             }
             dispatch(msg);
         }
@@ -523,6 +570,8 @@ public final class NettyRaftTransport implements RaftTransportEndpoint {
         private final AtomicBoolean drainScheduled = new AtomicBoolean(false);
         private final AtomicBoolean closed = new AtomicBoolean(false);
         private volatile Channel channel;
+        /** The delayed connect {@link #scheduleConnect} armed; guarded by {@code this}. */
+        private ScheduledFuture<?> pendingConnect;
 
         PeerChannel(NodeId target, InetSocketAddress address) {
             this.target = target;
@@ -606,15 +655,43 @@ public final class NettyRaftTransport implements RaftTransportEndpoint {
             if (!connectInFlight.compareAndSet(false, true)) {
                 return; // a connect is already in flight for this peer
             }
-            long delayMs;
-            synchronized (connectionManager) {
-                delayMs = connectionManager.backoffRemainingMs(target);
+            // Read the delay and publish the future atomically with respect to connectNow, which could
+            // otherwise reset the backoff between the two and miss the stale long-delayed future.
+            synchronized (this) {
+                long delayMs;
+                synchronized (connectionManager) {
+                    delayMs = connectionManager.backoffRemainingMs(target);
+                }
+                try {
+                    pendingConnect = worker.schedule(this::connect, delayMs, TimeUnit.MILLISECONDS);
+                } catch (RuntimeException rejected) {
+                    connectInFlight.set(false); // group shutting down; relinquish
+                }
             }
-            try {
-                worker.schedule(this::connect, delayMs, TimeUnit.MILLISECONDS);
-            } catch (RuntimeException rejected) {
-                connectInFlight.set(false); // group shutting down; relinquish
+        }
+
+        boolean isConnected() {
+            Channel ch = channel;
+            return ch != null && ch.isActive();
+        }
+
+        /**
+         * Replaces a connect still waiting out its backoff delay with an immediate one. A connect that
+         * is already running is left alone; cancel(false) only succeeds before the task starts, and only
+         * then is the in-flight flag ours to release.
+         */
+        void connectNow() {
+            if (closed.get() || !running.get() || isConnected()) {
+                return;
             }
+            synchronized (this) {
+                ScheduledFuture<?> pending = pendingConnect;
+                if (pending != null && pending.cancel(false)) {
+                    pendingConnect = null;
+                    connectInFlight.set(false);
+                }
+            }
+            scheduleConnect();
         }
 
         /** Runs on a worker event loop. Opens the connection; publishes the channel only after the

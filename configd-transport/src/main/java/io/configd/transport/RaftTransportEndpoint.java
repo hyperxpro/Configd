@@ -1,5 +1,7 @@
 package io.configd.transport;
 
+import io.configd.common.NodeId;
+
 import java.io.IOException;
 
 /**
@@ -35,6 +37,21 @@ public interface RaftTransportEndpoint extends RaftTransport, AutoCloseable {
      * @return total refused inbound connections since construction
      */
     long inboundConnectionsRefused();
+
+    /**
+     * Outbound reconnect backoffs cleared early because the backed-off peer connected in and its identity
+     * was bound (cert-pinned when peer identity is enforced). Monotonic. A peer restart costs one; a
+     * steadily climbing value means a peer is flapping.
+     *
+     * @return total early backoff resets since construction
+     */
+    long outboundBackoffResets();
+
+    /**
+     * Milliseconds until the next outbound connect attempt to {@code peer} is allowed, or 0 when it is
+     * connected, not backing off, or unknown.
+     */
+    long outboundBackoffRemainingMs(NodeId peer);
 
     default boolean peerIdentityEnforced() {
         return false;

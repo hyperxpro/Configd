@@ -17,6 +17,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyStore;
@@ -338,6 +339,69 @@ class RaftPeerIdentityBindingTest {
         assertTrue(rejections.get() >= 1, "a missing SAN-URI marker must increment the mismatch counter");
     }
 
+
+    @Test
+    @Timeout(120)
+    void onlyTheCertBoundPeerCanResetItsOutboundBackoff() throws Exception {
+        AtomicInteger inbound = new AtomicInteger();
+        AtomicInteger rejections = new AtomicInteger();
+        // Node 1 has been dialling node 2, which is down, long enough for the backoff to be deep.
+        TcpRaftTransport server = startServerWithDownPeer(ENFORCED, NodeId.of(2), inbound, rejections);
+        driveBackoffAtLeast(server, NodeId.of(2), 1_500);
+        int port = server.localPort();
+
+        // CA-trusted but not an allow-listed node, presenting node 2's senderId: refused at Layer 1.
+        connectHandshakeWrite(clientKs, 2, port);
+        // An allow-listed node (raft-node-1) forging node 2's senderId: refused at Layer 2.
+        connectHandshakeWrite(node1Ks, 2, port);
+        awaitAtLeast(rejections, 2, 5_000);
+
+        assertEquals(0, inbound.get(), "neither impostor may be delivered");
+        assertTrue(rejections.get() >= 2, "both impostors must be counted as identity rejections");
+        assertEquals(0, server.outboundBackoffResets(),
+                "a connection whose certificate does not bind it to node 2 must not reset node 2's backoff");
+
+        // Control: node 2's own certificate presenting its own id binds to node 2 and resets once.
+        connectHandshakeWrite(node2Ks, 2, port);
+        awaitInbound(inbound, 1, 5_000);
+        assertEquals(1, server.outboundBackoffResets(), "the cert-bound peer's first frame resets its backoff");
+    }
+
+    /** Node-1 server whose only outbound peer is {@code peer}, at a port nothing listens on. */
+    private TcpRaftTransport startServerWithDownPeer(PeerIdentityPolicy policy, NodeId peer,
+            AtomicInteger inbound, AtomicInteger rejections) throws Exception {
+        TlsConfig serverTls = new TlsConfig(node1Cert, node1Ks, trustStore, true,
+                List.of("TLS_AES_256_GCM_SHA384"), List.of("TLSv1.3"), PASS);
+        RaftTransportMetrics metrics = new RaftTransportMetrics() {
+            @Override public void onPeerIdentityRejected() { rejections.incrementAndGet(); }
+        };
+        int downPort;
+        try (ServerSocket probe = new ServerSocket(0)) {
+            downPort = probe.getLocalPort();
+        }
+        TcpRaftTransport server = new TcpRaftTransport(
+                NodeId.of(1), new InetSocketAddress("127.0.0.1", 0),
+                Map.of(peer, new InetSocketAddress("127.0.0.1", downPort)),
+                new TlsManager(serverTls), msg -> inbound.incrementAndGet(), policy, metrics);
+        transports.add(server);
+        server.start();
+        return server;
+    }
+
+    /** Sends to the down {@code peer} until its refused dials have doubled the backoff past {@code floorMs}. */
+    private static void driveBackoffAtLeast(RaftTransportEndpoint t, NodeId peer, long floorMs)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        FrameCodec.Frame hb = new FrameCodec.Frame(MessageType.HEARTBEAT, 1, 1L, "hb".getBytes());
+        while (System.nanoTime() < deadline) {
+            t.send(peer, hb);
+            if (t.outboundBackoffRemainingMs(peer) >= floorMs) {
+                return;
+            }
+            Thread.sleep(20);
+        }
+        throw new AssertionError("outbound backoff to " + peer + " never reached " + floorMs + "ms");
+    }
 
     private int startServer(PeerIdentityPolicy policy, AtomicInteger inbound, AtomicInteger rejections)
             throws Exception {

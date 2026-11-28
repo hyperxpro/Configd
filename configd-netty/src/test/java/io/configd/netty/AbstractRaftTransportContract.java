@@ -353,6 +353,167 @@ abstract class AbstractRaftTransportContract {
         assertTrue(receivedMessages.size() >= 2, "Should have received at least 2 messages");
     }
 
+    /** A backoff this deep (the 3.2 s step) makes "re-dialled before it expires" an unambiguous signal. */
+    private static final long DEEP_BACKOFF_MS = 3_000;
+    /** How fast a restarted peer must be re-dialled once it connects in: far inside {@link #DEEP_BACKOFF_MS}. */
+    private static final long PROMPT_REDIAL_MS = 1_500;
+
+    @Test
+    void restartedPeerIsRedialledPromptlyOnceItConnectsIn() throws Exception {
+        NodeId nodeA = NodeId.of(1);
+        NodeId nodeB = NodeId.of(2);
+        int portA = freePort();
+        int portB = freePort();
+
+        RaftTransportEndpoint transportA = createTransport(nodeA, new InetSocketAddress("127.0.0.1", portA),
+                Map.of(nodeB, new InetSocketAddress("127.0.0.1", portB)), msg -> { });
+        transportA.start();
+        driveBackoffAtLeast(transportA, nodeB, DEEP_BACKOFF_MS);
+
+        CountDownLatch fromA = new CountDownLatch(1);
+        RaftTransportEndpoint transportB = createTransport(nodeB, new InetSocketAddress("127.0.0.1", portB),
+                Map.of(nodeA, new InetSocketAddress("127.0.0.1", portA)), msg -> {
+                    if (msg.from().equals(nodeA)) {
+                        fromA.countDown();
+                    }
+                });
+        transportB.start();
+        long backoffAtRestart = transportA.outboundBackoffRemainingMs(nodeB);
+        long t0 = System.nanoTime();
+        // The restarted node dials the survivor itself; that inbound connection is what must cut the
+        // survivor's outbound backoff short.
+        transportB.send(nodeA, new FrameCodec.Frame(MessageType.HEARTBEAT, 1, 2L, "i-am-back".getBytes()));
+
+        assertTrue(fromA.await(PROMPT_REDIAL_MS, TimeUnit.MILLISECONDS),
+                "the survivor must re-dial the restarted peer within " + PROMPT_REDIAL_MS
+                        + "ms of it connecting in, not wait out its " + backoffAtRestart + "ms backoff");
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+        assertTrue(elapsedMs < backoffAtRestart,
+                "re-dial took " + elapsedMs + "ms, which the remaining backoff (" + backoffAtRestart
+                        + "ms) alone would explain");
+        assertEquals(1, transportA.outboundBackoffResets(),
+                "exactly one early reset: the restarted peer's first bound inbound frame");
+    }
+
+    @Test
+    void unboundInboundConnectionDoesNotResetBackoff() throws Exception {
+        NodeId nodeA = NodeId.of(1);
+        NodeId nodeB = NodeId.of(2);
+        AtomicInteger inbound = new AtomicInteger();
+        int portA = freePort();
+        RaftTransportEndpoint transportA = createTransport(nodeA, new InetSocketAddress("127.0.0.1", portA),
+                Map.of(nodeB, new InetSocketAddress("127.0.0.1", freePort())), msg -> inbound.incrementAndGet());
+        transportA.start();
+        driveBackoffAtLeast(transportA, nodeB, 1_500);
+
+        // Connects and says nothing: no identity is ever bound.
+        try (Socket silent = new Socket()) {
+            silent.connect(new InetSocketAddress("127.0.0.1", portA), 2_000);
+            Thread.sleep(300);
+        }
+        // Claims to be B, then desyncs the stream with an out-of-range frame length.
+        byte[] badLength = {0, 0, 0, 2, 0x7f, (byte) 0xff, (byte) 0xff, (byte) 0xff};
+        writeRawAndAwaitClose(portA, badLength);
+        // Claims to be B with a well-framed frame whose CRC does not verify.
+        byte[] badCrc = raftWire(nodeB, new FrameCodec.Frame(MessageType.HEARTBEAT, 1, 1L, "crc".getBytes()));
+        badCrc[badCrc.length - 1] ^= 0x5a;
+        writeRawAndAwaitClose(portA, badCrc);
+        // A clean frame from an id that is not a configured peer: delivered, but no backoff to reset.
+        writeRaw(portA, raftWire(NodeId.of(7),
+                new FrameCodec.Frame(MessageType.HEARTBEAT, 1, 1L, "stranger".getBytes())));
+        awaitAtLeast(inbound, 1, 5_000);
+
+        assertEquals(1, inbound.get(), "only the well-formed stranger frame may be delivered");
+        assertEquals(0, transportA.outboundBackoffResets(),
+                "a connection that never bound a configured peer's identity must not reset its backoff");
+
+        // Control: on this unauthenticated plaintext transport the senderId IS the bound identity (the
+        // same one every delivered frame carries), so a clean frame from B must reset. Proves the zero
+        // above is a real observation, not a counter that never moves.
+        writeRaw(portA, raftWire(nodeB, new FrameCodec.Frame(MessageType.HEARTBEAT, 1, 1L, "b".getBytes())));
+        awaitAtLeast(inbound, 2, 5_000);
+        assertEquals(1, transportA.outboundBackoffResets(), "a bound frame from the backed-off peer resets once");
+    }
+
+    @Test
+    @Timeout(120)
+    void unauthenticatedTlsConnectionDoesNotResetBackoff() throws Exception {
+        NodeId nodeA = NodeId.of(1);
+        NodeId nodeB = NodeId.of(2);
+        AtomicInteger inbound = new AtomicInteger();
+        TlsConfig serverTls = new TlsConfig(
+                fixtureDir.resolve("server.pem"), serverKeyStore, serverTrustStore,
+                true, List.of("TLS_AES_256_GCM_SHA384"), List.of("TLSv1.3"), PASS);
+        RaftTransportEndpoint transportA = createEndpoint(nodeA, new InetSocketAddress("127.0.0.1", 0),
+                Map.of(nodeB, new InetSocketAddress("127.0.0.1", freePort())),
+                new TlsManager(serverTls), msg -> inbound.incrementAndGet());
+        transportA.start();
+        int portA = transportA.localPort();
+        driveBackoffAtLeast(transportA, nodeB, 1_500);
+
+        // Each presents B's senderId on a connection whose handshake cannot authenticate.
+        attemptHandshakeAndSendAs(clientContext(null, serverTrustStore), nodeB, portA);
+        attemptHandshakeAndSendAs(clientContext(untrustedClientKeyStore, serverTrustStore), nodeB, portA);
+        attemptHandshakeAndSendAs(clientContext(expiredKeyStore, serverTrustStore), nodeB, portA);
+        assertNoInboundWithin(inbound, 1_000);
+
+        assertEquals(0, inbound.get(), "no frame may be delivered behind a failed client authentication");
+        assertEquals(0, transportA.outboundBackoffResets(),
+                "an unauthenticated TLS connection must not reset a peer's outbound backoff");
+
+        // Control: a CA-authenticated client presenting B's id does bind (no allow-list configured).
+        attemptHandshakeAndSendAs(clientContext(clientKeyStore, serverTrustStore), nodeB, portA);
+        awaitAtLeast(inbound, 1, 5_000);
+        assertEquals(1, transportA.outboundBackoffResets(), "an authenticated bound frame resets once");
+    }
+
+    /**
+     * Sends to {@code peer} (which is down, so every dial is refused and doubles the backoff) until the
+     * remaining backoff reaches {@code floorMs}, and returns it.
+     */
+    private static long driveBackoffAtLeast(RaftTransportEndpoint t, NodeId peer, long floorMs)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        FrameCodec.Frame hb = new FrameCodec.Frame(MessageType.HEARTBEAT, 1, 1L, "hb".getBytes());
+        while (System.nanoTime() < deadline) {
+            t.send(peer, hb);
+            long remaining = t.outboundBackoffRemainingMs(peer);
+            if (remaining >= floorMs) {
+                return remaining;
+            }
+            Thread.sleep(20);
+        }
+        throw new AssertionError("outbound backoff to " + peer + " never reached " + floorMs + "ms");
+    }
+
+    private void writeRaw(int port, byte[] bytes) throws Exception {
+        Socket s = connectAttacker(port);
+        OutputStream out = s.getOutputStream();
+        out.write(bytes);
+        out.flush();
+    }
+
+    /** Writes {@code bytes} and waits for the server to drop the connection (EOF or reset). */
+    private static void writeRawAndAwaitClose(int port, byte[] bytes) throws Exception {
+        try (Socket s = new Socket()) {
+            s.connect(new InetSocketAddress("127.0.0.1", port), 2_000);
+            s.setSoTimeout(5_000);
+            s.getOutputStream().write(bytes);
+            s.getOutputStream().flush();
+            assertEquals(-1, s.getInputStream().read(), "the server must drop a desynced connection");
+        } catch (java.net.SocketException reset) {
+            // a reset is also the server dropping the connection
+        }
+    }
+
+    private static void awaitAtLeast(AtomicInteger counter, int expected, long millis)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis);
+        while (System.nanoTime() < deadline && counter.get() < expected) {
+            Thread.sleep(25);
+        }
+    }
+
     @Test
     void concurrentSendsFromMultipleThreads() throws Exception {
         NodeId nodeA = NodeId.of(1);
@@ -941,6 +1102,26 @@ abstract class AbstractRaftTransportContract {
             } catch (IOException ioRejected) {
                 return true; // first I/O failed -> rejected
             }
+        }
+    }
+
+    /**
+     * {@link #attemptHandshakeAndSend} with a chosen {@code senderId}: best-effort, swallowing the
+     * rejection a refusing server delivers (the server-side counters are the authoritative check).
+     */
+    private static void attemptHandshakeAndSendAs(SSLContext clientCtx, NodeId senderId, int port)
+            throws Exception {
+        try (SSLSocket sock = (SSLSocket) clientCtx.getSocketFactory().createSocket()) {
+            sock.connect(new InetSocketAddress("127.0.0.1", port), 2_000);
+            sock.setSoTimeout(1_000);
+            sock.startHandshake();
+            OutputStream out = sock.getOutputStream();
+            out.write(raftWire(senderId,
+                    new FrameCodec.Frame(MessageType.HEARTBEAT, 1, 1L, "as-peer".getBytes())));
+            out.flush();
+            drainBriefly(sock.getInputStream());
+        } catch (IOException rejected) {
+            // handshake or first I/O refused
         }
     }
 

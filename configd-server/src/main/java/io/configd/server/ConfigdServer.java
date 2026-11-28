@@ -2381,6 +2381,8 @@ public final class ConfigdServer {
         registry.gauge(ConfigdMetrics.NAME_RAFT_TRANSPORT_FRAMES_DROPPED, endpoint::framesDropped);
         registry.gauge(ConfigdMetrics.NAME_RAFT_TRANSPORT_INBOUND_CONNECTIONS_REFUSED,
                 endpoint::inboundConnectionsRefused);
+        registry.gauge(ConfigdMetrics.NAME_RAFT_TRANSPORT_OUTBOUND_BACKOFF_RESETS,
+                endpoint::outboundBackoffResets);
     }
 
     
