@@ -88,6 +88,33 @@ final class VaultTransitKmsContractIT extends KmsProviderContract {
         return provider(endpoint.toString(), VaultContainerFixture.KEY, "node-A", vault.secretId(), TIMEOUT);
     }
 
+    /** Real Vault never echoes; the echoing double stands in for the proxy that would. Closed after each case. */
+    private FakeVaultTransit echoing;
+
+    @org.junit.jupiter.api.AfterEach
+    void stopEchoing() {
+        if (echoing != null) {
+            echoing.close();
+            echoing = null;
+        }
+    }
+
+    @Override
+    protected KmsProvider materialEchoingProvider() throws java.io.IOException {
+        echoing = new FakeVaultTransit(VaultContainerFixture.MOUNT, VaultContainerFixture.KEY);
+        echoing.echoErrorsOn("/encrypt/");
+        echoing.echoErrorsOn("/decrypt/");
+        echoing.echoErrorsOn("/rewrap/");
+        Map<String, String> m = new HashMap<>();
+        m.put("configd.kms.vault.address", echoing.baseUrl());
+        m.put("configd.kms.vault.transit.mount", VaultContainerFixture.MOUNT);
+        m.put("configd.kms.vault.transit.key.name", VaultContainerFixture.KEY);
+        m.put("configd.kms.vault.auth.approle.role.id", FakeVaultTransit.ROLE_ID);
+        m.put("configd.kms.vault.auth.approle.secret.id", FakeVaultTransit.SECRET_ID);
+        m.put("configd.kms.vault.timeout.ms", Long.toString(BACKEND_TIMEOUT.toMillis()));
+        return new VaultTransitKmsProvider(VaultConfig.parse(new MapConfig(m), new KmsBootContext("node-A")));
+    }
+
     @Override
     protected Duration configuredTimeout() {
         return TIMEOUT;

@@ -1,6 +1,7 @@
 package io.configd.common.config;
 
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -63,7 +64,9 @@ public final class EnvConfigSource implements ConfigSource {
     }
 
     private static String systematicKey(String envName) {
-        return envName.toLowerCase().replace('_', '.');
+        // Locale.ROOT: under a tr/az default locale 'I' lowercases to dotless U+0131, which would map every
+        // CONFIGD_* variable to a key nobody reads and silently drop it (encryption.enabled included).
+        return envName.toLowerCase(Locale.ROOT).replace('_', '.');
     }
 
     @Override

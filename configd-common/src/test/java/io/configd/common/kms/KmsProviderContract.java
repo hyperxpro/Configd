@@ -56,6 +56,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  *   <li>a failed re-seal leaves the old carrier valid</li>
  *   <li>a carrier sealed by a different provider is refused before any I/O</li>
  *   <li>no key material or credential appears in any {@code toString}, exception message or cause chain</li>
+ *   <li>key material the backend echoes back from a seal/unseal call never reaches a failure</li>
  * </ol>
  */
 public abstract class KmsProviderContract {
@@ -109,6 +110,17 @@ public abstract class KmsProviderContract {
     /** {@link Capability#REMOTE_BACKEND}: the timeout {@link #providerAt} providers are configured with. */
     protected Duration configuredTimeout() {
         throw missingHook("configuredTimeout", Capability.REMOTE_BACKEND);
+    }
+
+    /**
+     * {@link Capability#REMOTE_BACKEND}: credentials the backend ACCEPTS, but every call that carries key
+     * material (seal, unseal, re-seal) is answered with an error whose body echoes the request - what an
+     * echoing proxy or a verbose backend error does. The {@link HostileHttpEndpoint} echo fixtures cannot
+     * cover this: a provider that authenticates first fails there at the authentication step, so the
+     * request that carries the key material is never sent to them.
+     */
+    protected KmsProvider materialEchoingProvider() throws Exception {
+        throw missingHook("materialEchoingProvider", Capability.REMOTE_BACKEND);
     }
 
     /** {@link Capability#BACKEND_ROTATION}: rotate the KEK {@link #provider()} seals under, at the backend. */
@@ -422,6 +434,21 @@ public abstract class KmsProviderContract {
         surfaces.forEach((where, text) -> assertNoNeedle(where, text, needles));
     }
 
+    @Test
+    void c12_keyMaterialEchoedByTheBackendNeverReachesAFailure() throws Exception {
+        require(Capability.REMOTE_BACKEND);
+        KmsProvider.Provisioned prov = provision();
+        Set<String> needles = needles(material(prov.rootKey()));
+        try (KmsProvider p = materialEchoingProvider()) {
+            KmsUnavailableException reseal = assertThrows(KmsUnavailableException.class, () -> p.wrap(prov.rootKey()),
+                    "a re-seal answered by an echoing error must fail closed");
+            assertNoNeedle("echoed re-seal failure", render(reseal), needles);
+            KmsUnavailableException unseal = assertThrows(KmsUnavailableException.class,
+                    () -> p.unwrap(prov.wrapped()), "an unseal answered by an echoing error must fail closed");
+            assertNoNeedle("echoed unseal failure", render(unseal), needles);
+        }
+    }
+
     // ---------------------------------------------------------------- helpers
 
     private KmsProvider.Provisioned provision() throws Exception {
@@ -524,8 +551,13 @@ public abstract class KmsProviderContract {
         }
         out.add(HexFormat.of().formatHex(b));
         out.add(HexFormat.of().withUpperCase().formatHex(b));
-        out.add(Base64.getEncoder().withoutPadding().encodeToString(b));
+        String b64 = Base64.getEncoder().withoutPadding().encodeToString(b);
+        out.add(b64);
         out.add(Base64.getUrlEncoder().withoutPadding().encodeToString(b));
+        // The same base64 after the escaping a leak path typically applies on the way to a message: a JSON
+        // writer that escapes '/', and percent-encoding (a query string, a form body, a URL in an error).
+        out.add(b64.replace("/", "\\/"));
+        out.add(b64.replace("+", "%2B").replace("/", "%2F"));
         out.add(Arrays.toString(b));
         out.add(new String(b, StandardCharsets.ISO_8859_1));
         return out;

@@ -1626,7 +1626,7 @@ public final class ConfigdServer {
     }
 
     static boolean resolveEdgeFilterPosture(ConfigSource cfg) {
-        String v = cfg.getString(EDGE_FILTER_PROP).orElse("on").trim().toLowerCase();
+        String v = cfg.getString(EDGE_FILTER_PROP).orElse("on").trim().toLowerCase(java.util.Locale.ROOT);
         return switch (v) {
             case "on", "true" -> true;
             case "off", "false" -> false;
@@ -1654,6 +1654,16 @@ public final class ConfigdServer {
                 ? cfg.getString("configd.raft.encryption.kms.provider").orElse("local").trim()
                 : "local";
         boolean externalCustody = encrypt && !"local".equals(providerName);
+        if (!externalCustody) {
+            // 'local' never writes a sealed-root carrier, so one on disk means an external provider sealed this
+            // node's custody. Booting it under 'local' (or with encryption off) would silently abandon that
+            // custody, so refuse here too - the external branch checks the same thing before any KMS I/O.
+            Path sealedRoot = dataDir.resolve(KmsSealedRootStore.FILE_NAME);
+            if (KmsSealedRootStore.exists(sealedRoot)) {
+                requireCarrierSealedBy(encrypt ? providerName : "local (encryption disabled)",
+                        KmsSealedRootStore.read(sealedRoot), sealedRoot);
+            }
+        }
         byte[] custodySecret = externalCustody
                 ? unsealKeyringCustodySecret(providerName, dataDir, keyId, cfg)
                 : ikm; // ALIAS of the caller's signing-key IKM (zeroed by deriveRaftIntegrityEnvelope)
@@ -1754,7 +1764,7 @@ public final class ConfigdServer {
             }
             try {
                 LOG.log(Level.INFO, "At-rest keyring custody unsealed via KMS provider ''{0}'' (keyId={1})",
-                        new Object[]{providerName, root.keyId()});
+                        new Object[]{providerName, loggable(root.keyId().toString())});
                 return root.withMaterial(byte[]::clone);
             } finally {
                 root.destroy(); // the caller now owns the returned bytes; wipe our RootKey handle
@@ -1778,11 +1788,37 @@ public final class ConfigdServer {
         String sealedBy = carrier.keyId().providerType();
         if (!configuredType.equals(sealedBy)) {
             throw new IllegalStateException(
-                    "the KMS sealed-root carrier at " + sealedRoot + " was sealed by provider '" + sealedBy
+                    "the KMS sealed-root carrier at " + sealedRoot + " was sealed by provider '" + loggable(sealedBy)
                             + "', but configd.raft.encryption.kms.provider is '" + configuredType + "' - refusing to"
                             + " start before contacting any KMS. Only the provider that sealed a carrier can unseal"
                             + " it: restore the original provider setting, or migrate custody deliberately.");
         }
+    }
+
+    private static final int MAX_LOGGABLE_CHARS = 256;
+
+    /**
+     * A carrier-supplied string made safe for one log line: the sealed-root file is on the data volume, so its
+     * provider type and key reference are attacker-writable for a T3 disk writer. Controls (CR/LF included),
+     * DEL, the Unicode line/paragraph separators and bidi overrides are escaped as {@code \\uXXXX} so the value
+     * cannot forge a log record or reorder the line; the result is capped in length.
+     */
+    static String loggable(String s) {
+        StringBuilder sb = new StringBuilder(Math.min(s.length(), MAX_LOGGABLE_CHARS) + 8);
+        for (int i = 0; i < s.length(); i++) {
+            if (sb.length() >= MAX_LOGGABLE_CHARS) {
+                return sb.append("...(").append(s.length()).append(" chars)").toString();
+            }
+            char c = s.charAt(i);
+            boolean unsafe = c < 0x20 || c == 0x7F || (c >= 0x80 && c <= 0x9F) || c == 0x2028 || c == 0x2029
+                    || (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069);
+            if (unsafe) {
+                sb.append(String.format("\\u%04x", (int) c));
+            } else {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
     }
 
     private static final byte[] KEYRING_MAC_INFO =
@@ -2078,9 +2114,15 @@ public final class ConfigdServer {
     }
 
     static boolean witnessStrictEnabled(ConfigSource cfg) {
-        // Lenient "true"-only test: any other value (including empty) stays fast-vote. NOT the strict
-        // cfg.getBoolean - a typo must not throw and break failover, it must fall to the safe default.
-        return "true".equalsIgnoreCase(cfg.getString("configd.raft.witnessStrict").orElse("false"));
+        // Strict, blank = unset (the anyLayerTrue rule). This is a safety opt-IN: the lenient "true"-only test
+        // read "yes" or "true\n" as fast-vote, silently denying the operator the N>=5 close they asked for. It
+        // is read only at boot (buildRaftGroup), so a typo now refuses the start loudly; it can no more enable
+        // strict vote by accident than before, so it cannot break a running failover.
+        String key = "configd.raft.witnessStrict";
+        if (cfg.getString(key).map(String::isBlank).orElse(true)) {
+            return false;
+        }
+        return cfg.getBoolean(key, false);
     }
 
     static RaftGroupRuntime buildRaftGroup(

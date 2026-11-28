@@ -57,13 +57,25 @@ final class FakeVaultTransit implements AutoCloseable {
     private volatile boolean closed;
 
     FakeVaultTransit(String mount, String... keyNames) throws IOException {
+        this(null, mount, keyNames);
+    }
+
+    /** As {@link #FakeVaultTransit(String, String...)}, but served over TLS with {@code tls} when non-null. */
+    FakeVaultTransit(javax.net.ssl.SSLContext tls, String mount, String... keyNames) throws IOException {
         this.mount = mount;
         for (String k : keyNames) {
             List<byte[]> versions = new ArrayList<>();
             versions.add(newKey());
             keys.put(k, versions);
         }
-        this.server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        InetSocketAddress bind = new InetSocketAddress("127.0.0.1", 0);
+        if (tls == null) {
+            this.server = HttpServer.create(bind, 0);
+        } else {
+            com.sun.net.httpserver.HttpsServer https = com.sun.net.httpserver.HttpsServer.create(bind, 0);
+            https.setHttpsConfigurator(new com.sun.net.httpserver.HttpsConfigurator(tls));
+            this.server = https;
+        }
         server.createContext("/", this::handle);
         // Multi-threaded: a dripping handler must not stall the requests of other tests' providers.
         server.setExecutor(executor);
@@ -71,7 +83,8 @@ final class FakeVaultTransit implements AutoCloseable {
     }
 
     String baseUrl() {
-        return "http://127.0.0.1:" + server.getAddress().getPort();
+        String scheme = server instanceof com.sun.net.httpserver.HttpsServer ? "https" : "http";
+        return scheme + "://127.0.0.1:" + server.getAddress().getPort();
     }
 
     /** Requests received so far, of any kind: lets a test prove a code path made no Vault call. */

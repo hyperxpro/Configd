@@ -4,6 +4,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -12,7 +13,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * {@code witnessStrictEnabled()} controls only strict-VOTE (deferring voteGranted until a peer-majority
  * acks - the N&gt;=5 absolute close). It is OPT-IN (default fast-vote), because deferral breaks
  * single-fault leader failover (a CI smoke test caught full-strict-default deadlocking a 3-node
- * failover). Only an explicit {@code true} enables it, so a typo cannot silently break failover.
+ * failover). Only an explicit {@code true} enables it; an unparseable value refuses the boot rather than
+ * silently falling to fast-vote.
  */
 final class WitnessStrictDefaultTest {
 
@@ -44,10 +46,27 @@ final class WitnessStrictDefaultTest {
     }
 
     @Test
-    void anyNonTrueValueIsFastVote_typoCannotBreakFailover() {
-        System.setProperty(PROP, "yes");
-        assertFalse(ConfigdServer.witnessStrictEnabled(), "only an explicit 'true' opts in; anything else is fast-vote");
+    void blankIsUnsetAndStaysFastVote() {
         System.setProperty(PROP, "");
-        assertFalse(ConfigdServer.witnessStrictEnabled(), "empty string is not 'true' - stays fast-vote");
+        assertFalse(ConfigdServer.witnessStrictEnabled(), "blank counts as unset");
+        System.setProperty(PROP, "  ");
+        assertFalse(ConfigdServer.witnessStrictEnabled(), "whitespace-only counts as unset");
+    }
+
+    @Test
+    void surroundingWhitespaceDoesNotSilentlyDenyTheOptIn() {
+        System.setProperty(PROP, "true\n");
+        assertTrue(ConfigdServer.witnessStrictEnabled(),
+                "a trailing newline (YAML block scalar, echo into an env file) must not drop the opt-in");
+    }
+
+    @Test
+    void anUnparseableValueRefusesTheBootInsteadOfFallingToFastVote() {
+        for (String typo : new String[]{"yes", "1", "on", "ture"}) {
+            System.setProperty(PROP, typo);
+            assertThrows(io.configd.common.config.ConfigException.class, ConfigdServer::witnessStrictEnabled,
+                    "'" + typo + "' is neither true nor false: silently reading it as fast-vote denies an"
+                            + " operator the strict close they asked for");
+        }
     }
 }

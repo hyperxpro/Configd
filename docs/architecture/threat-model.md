@@ -156,12 +156,33 @@ edge cert is refused `AUTH_FAIL` at admission) and **KMS/HSM integration + non-d
 
 | STRIDE | Threat | Control that must hold |
 |---|---|---|
-| **S**poofing | A rogue "KMS" answers unseal and hands back a bogus root | The Vault provider authenticates the server↔Vault channel (token/mTLS) and the sealed root is bound to a config-derived AAD (`nodeId`); an unexpected context fails the authenticated decrypt (fail-closed boot). |
+| **S**poofing | A rogue "KMS" answers unseal and hands back a custody secret of its choosing | **On a node that already has a keyring: refused.** `K_keyringMac` is HKDF-derived from the unsealed custody secret, so a chosen secret fails the persisted keyring's MAC and boot refuses with the data directory untouched (`KmsBootCustodyIntegrityTest.aRogueKmsAnsweringUnsealOnAnExistingKeyringIsRefusedAndWritesNothing`). The AAD (`nodeId`) is **not** this control: it is enforced by the KMS, so it stops an honest Vault unsealing a relocated carrier, but a rogue server simply ignores it, and the client has nothing of its own to check a returned plaintext against. Server identity rests on TLS to the configured address (`tls.ca.file`); plain `http://` to a non-loopback host is refused unless `allow.insecure.http=true`, which logs a WARNING. **Residual - the first-keyring window:** see below. |
 | **T**ampering | A T3 disk writer edits the sealed-root carrier or a keyring slot | `raft-kms-root` (`RKMS` magic + version) and the dual-slot keyring are integrity-bound (AEAD / keyring MAC); a tampered slot fails to verify and boot **refuses** rather than re-mint (never silently orphans data). |
 | **R**epudiation | -- | (Key operations are not the audit surface; the audit-log chain covers config mutations.) |
-| **I**nformation disclosure | Encryption root leaks via a co-located signing key, a core dump, or swap | `local` root fate-shares with the signing key (D-1 co-location guard); Vault custody moves the root off-host; deploy-level `ulimit -c 0` + swap-off (F3) close the core-dump/swap paths. |
+| **I**nformation disclosure | Encryption root leaks via a co-located signing key, a core dump, swap, the Vault hop, or logs | `local` root fate-shares with the signing key (D-1 co-location guard); Vault custody moves the root off-host; deploy-level `ulimit -c 0` + swap-off (F3) close the core-dump/swap paths. The Vault hop carries the custody secret in every seal and unseal, so `http://` to a non-loopback host is refused without `allow.insecure.http=true`, and an ambient JVM proxy is ignored (`NO_PROXY`). Provider messages never quote a response body or a JDK transport message, and a `jdk.httpclient.HttpClient.log` setting that prints headers logs a WARNING (it prints `X-Vault-Token`). Our buffers that held the custody secret are zeroed; residue inside the JDK HTTP client is described in [security-heap-dump-policy.md](../operations/security-heap-dump-policy.md). |
 | **D**enial of service | A KMS outage stalls writes/replay | KMS is **boot-unseal-only** -- never on the write/replay path -- so an outage cannot shrink quorum mid-incident; selecting an unavailable provider is a fail-loud startup refusal, not a silent downgrade. |
 | **E**levation | A downgrade to `algId=NONE`/no-encryption under a key | `IntegrityEnvelope` refuses `algId=NONE` under a key and (with `requireEncrypted`) refuses legacy HMAC records (C2 no-silent-downgrade). |
+
+**What authenticates the unsealed custody secret, and when nothing does.** The keyring MAC is the only
+client-side check on a custody secret a KMS returns; there is no carrier-format field that binds it. That
+check exists only once a keyring exists, so there is a window in which a rogue KMS (or an attacker who can
+impersonate it on the network path) chooses the secret every at-rest key will derive from:
+
+- **When:** a boot that finds a `raft-kms-root` carrier but no `raft-keyring`. In normal operation the two
+  are written milliseconds apart in the first boot (`unsealKeyringCustodySecret` persists the carrier, then
+  `NodeKeyring.loadOrCreate` mints the keyring). The window stays open if that first boot dies in between,
+  or if the keyring file is later removed (a T3 disk writer, a botched restore). The boot then unseals the
+  carrier, accepts whatever secret comes back, and mints a new keyring under it - pinned by
+  `KmsBootCustodyIntegrityTest.beforeAnyKeyringExistsNothingAuthenticatesTheUnsealedSecret`.
+- **Exploit needs** control of the KMS answer for exactly that unseal: a compromised Vault, or an on-path
+  attacker on an `http://` hop (refused by default; possible only with `allow.insecure.http=true`) or with a
+  certificate the configured trust store accepts.
+- **First-ever provisioning is different:** the custody secret is generated locally, never chosen by the
+  KMS. But Transit `encrypt` receives it in the clear, so the KMS - rogue or honest - always learns it. Vault
+  custody trusts Vault with the custody secret by construction; it moves the secret off-host, it does not
+  hide it from Vault.
+- **Mitigation today:** an existing keyring closes the window. An operator who finds a carrier without a
+  keyring on a node that has ever held data is looking at a restore or a tamper, not a first boot.
 
 ### 7.2 Config-policy plane (`_acl/`, `_system/` reserved prefixes; `_acl/format`)
 

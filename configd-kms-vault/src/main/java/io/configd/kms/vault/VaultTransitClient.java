@@ -9,6 +9,7 @@ import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -16,12 +17,15 @@ import java.security.KeyStore;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.UnaryOperator;
@@ -61,11 +65,18 @@ final class VaultTransitClient implements AutoCloseable {
     private final VaultConfig cfg;
     private final HttpClient http;
     private final long deadlineNanos;
+    /** Every array this client filled with the custody secret or its base64; each is zeroed before the call returns. */
+    private final List<byte[]> secretBuffers = new ArrayList<>();
 
     VaultTransitClient(VaultConfig cfg) {
         this.cfg = cfg;
         this.deadlineNanos = System.nanoTime() + cfg.timeout().toNanos();
-        HttpClient.Builder b = HttpClient.newBuilder().connectTimeout(cfg.timeout());
+        // NO_PROXY: an ambient -Dhttp(s).proxyHost would otherwise route custody traffic through a host nobody
+        // configured for Vault - a cleartext observer for http://, and a CONNECT relay that sees every
+        // request's timing and size for https://. There is deliberately no proxy key either.
+        HttpClient.Builder b = HttpClient.newBuilder()
+                .connectTimeout(cfg.timeout())
+                .proxy(HttpClient.Builder.NO_PROXY);
         if (cfg.caFile() != null) {
             b.sslContext(buildSslContext(cfg.caFile()));
         }
@@ -90,39 +101,96 @@ final class VaultTransitClient implements AutoCloseable {
         };
     }
 
+    /**
+     * Seals {@code plaintext}. The request body is assembled as bytes in one exact-size array (never a
+     * {@code String}, which cannot be wiped) and zeroed, with the base64 it was built from, once the exchange
+     * has finished with it.
+     */
     String encrypt(String token, byte[] plaintext) {
-        String body = Json.object(
-                "plaintext", b64(plaintext),
-                "associated_data", b64(cfg.aadContext().getBytes(StandardCharsets.UTF_8)));
-        Object resp = post(transitPath("encrypt"), token, body);
-        return requireCiphertext(Json.string(resp, "data.ciphertext"), "transit/encrypt");
+        String path = transitPath("encrypt");
+        byte[] plaintextB64 = owned(Base64.getEncoder().encode(plaintext));
+        byte[] body = owned(jsonObject("plaintext", plaintextB64, "associated_data", aadB64()));
+        try {
+            Object resp = parse(path, postBytes(path, token, body));
+            return requireCiphertext(Json.string(resp, "data.ciphertext"), "transit/encrypt");
+        } finally {
+            wipeSecretBuffers();
+        }
     }
 
-    /** Unseals a {@code vault:vN:} ciphertext back to plaintext, requiring the same node AAD. */
+    /**
+     * Unseals a {@code vault:vN:} ciphertext back to plaintext, requiring the same node AAD. The response is
+     * read as bytes and {@code data.plaintext} is lifted straight out of them by {@link JsonBytes}, so the
+     * custody secret never becomes a {@code String}; every intermediate array is ours and is zeroed.
+     */
     byte[] decrypt(String token, String ciphertext) {
+        String path = transitPath("decrypt");
         String body = Json.object(
                 "ciphertext", ciphertext,
                 "associated_data", b64(cfg.aadContext().getBytes(StandardCharsets.UTF_8)));
-        Object resp = post(transitPath("decrypt"), token, body);
-        String plaintextB64 = Json.string(resp, "data.plaintext");
-        if (plaintextB64 == null) {
-            throw new VaultException("transit/decrypt returned no data.plaintext");
-        }
-        byte[] secret;
         try {
-            secret = Base64.getDecoder().decode(plaintextB64);
-        } catch (IllegalArgumentException e) {
-            throw new VaultException("transit/decrypt returned a data.plaintext that is not valid base64");
+            byte[] resp = owned(postBytes(path, token, body.getBytes(StandardCharsets.UTF_8)));
+            byte[] plaintextB64;
+            try {
+                plaintextB64 = JsonBytes.stringAt(resp, "data", "plaintext");
+            } catch (Json.JsonException e) {
+                throw new VaultException("Vault " + path + " returned a body that is not valid JSON");
+            }
+            if (plaintextB64 == null) {
+                throw new VaultException("transit/decrypt returned no data.plaintext");
+            }
+            owned(plaintextB64);
+            byte[] decoded = owned(new byte[plaintextB64.length / 4 * 3 + 3]);
+            int len;
+            try {
+                len = Base64.getDecoder().decode(plaintextB64, decoded);
+            } catch (IllegalArgumentException e) {
+                throw new VaultException("transit/decrypt returned a data.plaintext that is not valid base64");
+            }
+            if (!SECRET_LENGTHS.contains(len)) {
+                // An empty or odd-sized "secret" would still HKDF into keyring keys: refuse rather than derive
+                // the node's at-rest keys from whatever a misbehaving server returned.
+                throw new VaultException("transit/decrypt returned a " + len
+                        + "-byte plaintext; a sealed custody secret is 16, 32 or 64 bytes");
+            }
+            return Arrays.copyOf(decoded, len); // the caller's copy: it owns and zeroes this one
+        } finally {
+            wipeSecretBuffers();
         }
-        if (!SECRET_LENGTHS.contains(secret.length)) {
-            // An empty or odd-sized "secret" would still HKDF into keyring keys: refuse rather than derive
-            // the node's at-rest keys from whatever a misbehaving server returned.
-            int len = secret.length;
-            Arrays.fill(secret, (byte) 0);
-            throw new VaultException("transit/decrypt returned a " + len
-                    + "-byte plaintext; a sealed custody secret is 16, 32 or 64 bytes");
+    }
+
+    /** The custody-secret buffers this client has used so far (all zeroed once each call returns). */
+    List<byte[]> secretBuffers() {
+        return List.copyOf(secretBuffers);
+    }
+
+    private byte[] owned(byte[] buffer) {
+        secretBuffers.add(buffer);
+        return buffer;
+    }
+
+    private void wipeSecretBuffers() {
+        for (byte[] b : secretBuffers) {
+            Arrays.fill(b, (byte) 0);
         }
-        return secret;
+    }
+
+    private byte[] aadB64() {
+        return Base64.getEncoder().encode(cfg.aadContext().getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** {@code {"k1":"v1","k2":"v2"}} for base64 values, which need no JSON escaping, in one exact-size array. */
+    private static byte[] jsonObject(String k1, byte[] v1, String k2, byte[] v2) {
+        byte[] p1 = ("{\"" + k1 + "\":\"").getBytes(StandardCharsets.US_ASCII);
+        byte[] p2 = ("\",\"" + k2 + "\":\"").getBytes(StandardCharsets.US_ASCII);
+        byte[] p3 = "\"}".getBytes(StandardCharsets.US_ASCII);
+        byte[] out = new byte[p1.length + v1.length + p2.length + v2.length + p3.length];
+        int at = 0;
+        for (byte[] part : new byte[][]{p1, v1, p2, v2, p3}) {
+            System.arraycopy(part, 0, out, at, part.length);
+            at += part.length;
+        }
+        return out;
     }
 
     /** Rewraps a stored ciphertext under the latest key version (after a rotate); AAD unchanged. */
@@ -183,15 +251,55 @@ final class VaultTransitClient implements AutoCloseable {
     }
 
     private Object post(String path, String token, String body) {
+        return parse(path, postBytes(path, token, body.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    /** POSTs {@code body} and returns the 2xx response bytes; a non-2xx body is zeroed unread, then refused. */
+    private byte[] postBytes(String path, String token, byte[] body) {
         HttpResponse<byte[]> resp = exchange(path, token, b -> b
-                .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
+                .POST(wrapping(body))
                 .header("Content-Type", "application/json"));
+        byte[] raw = resp.body() == null ? new byte[0] : resp.body();
         int status = resp.statusCode();
         if (status / 100 != 2) {
+            Arrays.fill(raw, (byte) 0); // an error body may echo the request, custody secret included
             throw new VaultException(rejection(path, status));
         }
-        byte[] raw = resp.body();
-        String responseBody = raw == null ? "" : new String(raw, StandardCharsets.UTF_8);
+        return raw;
+    }
+
+    /**
+     * A body publisher that hands the JDK a wrap of {@code body} itself. {@code BodyPublishers.ofByteArray}
+     * copies the array into fresh heap buffers of its own, a copy of the custody secret we could never wipe.
+     */
+    private static HttpRequest.BodyPublisher wrapping(byte[] body) {
+        Flow.Publisher<ByteBuffer> publisher = subscriber -> subscriber.onSubscribe(new Flow.Subscription() {
+            private boolean done;
+
+            @Override
+            public void request(long n) {
+                if (done) {
+                    return;
+                }
+                done = true;
+                if (n <= 0) {
+                    subscriber.onError(new IllegalArgumentException("non-positive request: " + n));
+                    return;
+                }
+                subscriber.onNext(ByteBuffer.wrap(body));
+                subscriber.onComplete();
+            }
+
+            @Override
+            public void cancel() {
+                done = true;
+            }
+        });
+        return HttpRequest.BodyPublishers.fromPublisher(publisher, body.length);
+    }
+
+    private static Object parse(String path, byte[] raw) {
+        String responseBody = new String(raw, StandardCharsets.UTF_8);
         if (responseBody.isBlank()) {
             // Vault write ops (e.g. transit/keys/.../rotate) answer 204 No Content with an empty body; the
             // caller reads no field from these, so an empty object is the correct parse.
@@ -200,7 +308,7 @@ final class VaultTransitClient implements AutoCloseable {
         try {
             return Json.parse(responseBody);
         } catch (RuntimeException e) {
-            throw new VaultException("Vault " + path + " returned HTTP " + status + " with a body that is not valid JSON");
+            throw new VaultException("Vault " + path + " returned a body that is not valid JSON");
         }
     }
 
@@ -264,18 +372,28 @@ final class VaultTransitClient implements AutoCloseable {
 
     private static String transportFailure(Throwable t) {
         String kind;
-        if (t instanceof HttpConnectTimeoutException) {
+        if (unresolved(t)) {
+            // Checked first: the JDK reports an unresolvable host as a ConnectException wrapping it.
+            kind = "host could not be resolved";
+        } else if (t instanceof HttpConnectTimeoutException) {
             kind = "connect timed out";
         } else if (t instanceof ConnectException) {
             kind = "connection refused or unreachable";
-        } else if (t instanceof UnknownHostException) {
-            kind = "host could not be resolved";
         } else if (t instanceof SSLException) {
             kind = "TLS failure (check " + VaultConfig.PREFIX + VaultConfig.TLS_CA_FILE + ")";
         } else {
             kind = "transport failure";
         }
         return kind + " [" + classChain(t) + "]";
+    }
+
+    private static boolean unresolved(Throwable t) {
+        for (Throwable cur = t; cur != null; cur = cur.getCause()) {
+            if (cur instanceof UnknownHostException || cur instanceof java.nio.channels.UnresolvedAddressException) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** The cause chain as class names only; the messages are exactly what must not be logged. */

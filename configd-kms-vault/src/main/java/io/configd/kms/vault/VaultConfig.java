@@ -34,7 +34,8 @@ record VaultConfig(
         Path caFile,
         String aadContext,
         int bits,
-        Duration timeout) {
+        Duration timeout,
+        boolean allowInsecureHttp) {
 
     static final String PREFIX = "configd.kms.vault.";
 
@@ -52,11 +53,15 @@ record VaultConfig(
     static final String APPROLE_SECRET_ID_FILE = "auth.approle.secret.id.file";
     static final String TOKEN = "auth.token";
     static final String TOKEN_FILE = "auth.token.file";
+    static final String ALLOW_INSECURE_HTTP = "allow.insecure.http";
 
     /** Every key suffix this config reads (under {@link #PREFIX}). */
     static final List<String> KEYS = List.of(ADDRESS, TRANSIT_MOUNT, TRANSIT_KEY_NAME, NAMESPACE, TLS_CA_FILE,
             AAD_CONTEXT, BITS, TIMEOUT_MS, AUTH_METHOD, APPROLE_ROLE_ID, APPROLE_SECRET_ID, APPROLE_SECRET_ID_FILE,
-            TOKEN, TOKEN_FILE);
+            TOKEN, TOKEN_FILE, ALLOW_INSECURE_HTTP);
+
+    /** IPv4 loopback literal (127.0.0.0/8). Deliberately a literal match: resolving a name here would be boot I/O. */
+    private static final Pattern IPV4_LOOPBACK = Pattern.compile("127\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}");
 
     static final long MAX_TIMEOUT_MS = 300_000L;
 
@@ -88,7 +93,21 @@ record VaultConfig(
     public String toString() {
         return "VaultConfig[address=" + address + ", transitMount=" + transitMount + ", keyName=" + keyName
                 + ", namespace=" + namespace + ", auth=" + auth + ", caFile=" + caFile + ", aadContext=" + aadContext
-                + ", bits=" + bits + ", timeout=" + timeout + "]";
+                + ", bits=" + bits + ", timeout=" + timeout + ", allowInsecureHttp=" + allowInsecureHttp + "]";
+    }
+
+    /**
+     * True when calls go over plain {@code http://} to anything but a loopback literal or {@code localhost}:
+     * the AppRole secret id, the Vault token and (in every seal and unseal) the custody secret itself then
+     * cross the network in cleartext.
+     */
+    boolean cleartextToNonLoopback() {
+        URI uri = URI.create(address);
+        if (!"http".equalsIgnoreCase(uri.getScheme())) {
+            return false;
+        }
+        String host = uri.getHost().toLowerCase(Locale.ROOT);
+        return !(host.equals("localhost") || host.equals("[::1]") || IPV4_LOOPBACK.matcher(host).matches());
     }
 
     static VaultConfig parse(ConfigSource cfg, KmsBootContext ctx) {
@@ -115,8 +134,16 @@ record VaultConfig(
             throw new ConfigException(PREFIX + TIMEOUT_MS + " must be in (0, " + MAX_TIMEOUT_MS + "] (was "
                     + timeoutMs + "): it bounds every Vault operation end to end, and boot blocks on it");
         }
-        return new VaultConfig(address, transitMount, keyName, namespace, parseAuth(cfg), caFile, aadContext,
-                bits, Duration.ofMillis(timeoutMs));
+        boolean allowInsecureHttp = cfg.getBoolean(PREFIX + ALLOW_INSECURE_HTTP, false);
+        VaultConfig parsed = new VaultConfig(address, transitMount, keyName, namespace, parseAuth(cfg), caFile,
+                aadContext, bits, Duration.ofMillis(timeoutMs), allowInsecureHttp);
+        if (parsed.cleartextToNonLoopback() && !allowInsecureHttp) {
+            throw new ConfigException(PREFIX + ADDRESS + " uses http:// to a non-loopback host, so the AppRole"
+                    + " secret id, the Vault token and the custody secret would cross the network in cleartext."
+                    + " Use https:// (with " + PREFIX + TLS_CA_FILE + " for a private CA), or set " + PREFIX
+                    + ALLOW_INSECURE_HTTP + "=true to accept that risk explicitly");
+        }
+        return parsed;
     }
 
     private static String validateAddress(String address) {
@@ -137,8 +164,11 @@ record VaultConfig(
                     + PREFIX + "auth.*");
         }
         if (uri.getHost() == null || uri.getRawQuery() != null || uri.getRawFragment() != null) {
-            throw new ConfigException(PREFIX + ADDRESS + " must be scheme://host[:port][/path] with no query or"
-                    + " fragment, was '" + address + "'");
+            // Never quote the address: a password with '#', a second '@' or a bad port makes URI parse a
+            // registry-based authority, so the user-info check above sees nothing and the credential would be
+            // echoed here; a query string can carry a token the same way.
+            throw new ConfigException(PREFIX + ADDRESS + " must be scheme://host[:port][/path] with no user-info,"
+                    + " query or fragment (value withheld: it may embed a credential)");
         }
         return address;
     }

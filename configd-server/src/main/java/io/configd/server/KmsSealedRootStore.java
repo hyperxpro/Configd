@@ -38,17 +38,34 @@ final class KmsSealedRootStore {
 
     
     static void write(Path file, WrappedKey wrapped) {
+        write(file, wrapped, KmsSealedRootStore::fsyncDir);
+    }
+
+    /** The directory-fsync step, injectable so a test can make it fail. */
+    @FunctionalInterface
+    interface DirSync {
+        void force(Path dir) throws IOException;
+    }
+
+    static void write(Path file, WrappedKey wrapped, DirSync dirSync) {
         byte[] body = encode(wrapped);
         Path dir = file.toAbsolutePath().getParent();
         Path tmp = file.resolveSibling(FILE_NAME + ".tmp");
         try {
             try (FileChannel ch = FileChannel.open(tmp,
                     StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
-                ch.write(java.nio.ByteBuffer.wrap(body));
+                java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(body);
+                while (buf.hasRemaining()) {
+                    ch.write(buf);
+                }
                 ch.force(true);
             }
             Files.move(tmp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            fsyncDir(dir);
+            // Without the directory fsync the rename may not survive a crash. The provider has already sealed a
+            // fresh custody secret by now, so a boot that went on would mint the keyring under a secret whose
+            // only carrier can vanish - every root then unrecoverable. Fail closed instead: this boot aborts
+            // before any keyring exists, and the next one starts clean or re-reads the carrier.
+            dirSync.force(dir);
         } catch (IOException e) {
             try {
                 Files.deleteIfExists(tmp);
@@ -137,11 +154,10 @@ final class KmsSealedRootStore {
         if (dir == null) {
             return;
         }
+        // Propagates, like FileStorage.sync() and FileAnchorIO: a filesystem that rejects directory fsync
+        // cannot host the WAL or the keyring either, so there is no benign-quirk case to tolerate here.
         try (FileChannel ch = FileChannel.open(dir, StandardOpenOption.READ)) {
             ch.force(true);
-        } catch (IOException e) {
-            // Some filesystems reject a directory fsync; the ATOMIC_MOVE itself is the durability primitive,
-            // so treat a dir-fsync rejection as non-fatal rather than failing the boot on a benign quirk.
         }
     }
 }

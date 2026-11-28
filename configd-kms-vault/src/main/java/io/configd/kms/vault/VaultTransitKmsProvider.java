@@ -10,6 +10,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.Map;
+import java.util.logging.Logger;
 
 /**
  * Vault Transit engine as KMS seal custodian for per-node keyring-custody secret. Vault holds KEK;
@@ -20,6 +21,9 @@ public final class VaultTransitKmsProvider implements KmsProvider {
 
     static final String TYPE = "vault-transit";
     private static final int CUSTODY_TERM = 1;
+    static final String JDK_HTTP_LOG_PROPERTY = "jdk.httpclient.HttpClient.log";
+
+    private static final Logger LOG = Logger.getLogger(VaultTransitKmsProvider.class.getName());
 
     private final VaultConfig cfg;
     private final SecureRandom rng;
@@ -31,6 +35,44 @@ public final class VaultTransitKmsProvider implements KmsProvider {
     VaultTransitKmsProvider(VaultConfig cfg, SecureRandom rng) {
         this.cfg = cfg;
         this.rng = rng;
+        if (cfg.cleartextToNonLoopback()) {
+            LOG.warning("INSECURE: Vault KMS custody runs over plain http:// to a non-loopback host because "
+                    + VaultConfig.PREFIX + VaultConfig.ALLOW_INSECURE_HTTP + "=true. Anyone who can observe that"
+                    + " network path reads the AppRole secret id, the Vault token, and the node's custody secret"
+                    + " on every seal and unseal - and with the custody secret and a copy of the data volume,"
+                    + " every at-rest key. Use https:// in production.");
+        }
+        String jdkLog = System.getProperty(JDK_HTTP_LOG_PROPERTY);
+        if (jdkHttpLogExposesSecrets(jdkLog)) {
+            LOG.warning("INSECURE: " + JDK_HTTP_LOG_PROPERTY + "=" + jdkLog + " makes the JDK HTTP client log"
+                    + " request headers and/or bodies unredacted, which prints the X-Vault-Token (and can print"
+                    + " the AppRole secret id) for every Vault call this node makes. Remove the property, or"
+                    + " restrict it to 'errors,requests', and treat logs already written as holding a credential.");
+        }
+    }
+
+    /**
+     * The JDK categories that can print header values or body content: {@code headers} (verified to print
+     * {@code X-Vault-Token}), {@code all}, and - conservatively - {@code content} and {@code frames}, whose
+     * output is JDK-internal and not ours to vouch for. {@code errors} and {@code requests} print the request
+     * line, not header values.
+     */
+    static boolean jdkHttpLogExposesSecrets(String value) {
+        if (value == null) {
+            return false;
+        }
+        for (String token : value.split(",")) {
+            String category = token.trim().toLowerCase(java.util.Locale.ROOT);
+            int colon = category.indexOf(':');
+            if (colon >= 0) {
+                category = category.substring(0, colon);
+            }
+            if (category.equals("headers") || category.equals("content") || category.equals("frames")
+                    || category.equals("all")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Override

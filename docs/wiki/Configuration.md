@@ -86,7 +86,7 @@ slower.
 | `configd.raft.heartbeatIntervalMs` | `50` | Leader heartbeat interval |
 | `configd.raft.maxInflightAppends` | `10` | Max in-flight AppendEntries per follower |
 | `configd.raft.ownerPoolSize` | `1` | Raft owner-thread pool; set ≥ shard count at N>1 |
-| `configd.raft.witnessStrict` | `false` | Strict-witness voting posture (S) |
+| `configd.raft.witnessStrict` | `false` | Strict-witness voting posture (S). Strict boolean: anything but `true`/`false` refuses the boot |
 | `configd.raft.outboundAckTimeoutMs` † | `10000` | Dead-peer detection on outbound links |
 | `configd.raft.inboundReadTimeoutMs` † | `15000` | Inbound idle/slow-read deadline (slowloris guard) (S) |
 | `configd.raft.maxInboundConnections` † | `1024` | Max accepted inbound Raft connections (S) |
@@ -226,13 +226,33 @@ environment too: the variable is the full key uppercased with `.` → `_`, as li
 | `.auth.approle.role.id` | `CONFIGD_KMS_VAULT_AUTH_APPROLE_ROLE_ID` | required for approle | AppRole role id |
 | `.auth.approle.secret.id` / `.auth.approle.secret.id.file` | `CONFIGD_KMS_VAULT_AUTH_APPROLE_SECRET_ID` / `..._SECRET_ID_FILE` | one required for approle | AppRole secret id (inline or file) |
 | `.auth.token` / `.auth.token.file` | `CONFIGD_KMS_VAULT_AUTH_TOKEN` / `..._TOKEN_FILE` | one required for token | Vault token (inline or file) |
+| `.allow.insecure.http` | `CONFIGD_KMS_VAULT_ALLOW_INSECURE_HTTP` | `false` | Accept `http://` to a non-loopback Vault. Strict boolean. Dev/test only: logs a WARNING at every boot |
+
+**Cleartext is refused by default.** Every seal and unseal carries the node's custody secret, and AppRole
+login carries the secret id; over `http://` anyone on the path reads them, and the custody secret plus a
+copy of the data volume yields every at-rest key. So `http://` is accepted only to a loopback literal
+(`127.0.0.0/8`, `[::1]`) or `localhost` - matched literally, never resolved - and otherwise requires
+`allow.insecure.http=true`, which logs `WARNING: INSECURE: Vault KMS custody runs over plain http://...`
+on each boot. Use `https://`, with `tls.ca.file` for a private CA.
+
+**No proxy.** The provider connects to `address` directly and ignores the JVM-wide `http.proxyHost` /
+`https.proxyHost` settings, so a proxy configured for other traffic never sees custody traffic. There is
+no proxy key; if Vault is only reachable through one, terminate TLS at a Vault address that is.
+
+**`jdk.httpclient.HttpClient.log`.** This JDK switch is what one reaches for when Vault calls fail, but
+its `headers` and `all` categories print every request header unredacted - `X-Vault-Token` included - to
+the JDK logger, and `content`/`frames` may print more. The provider cannot turn that off, so when the
+property names any of those categories it logs `WARNING: INSECURE: jdk.httpclient.HttpClient.log=...` at
+construction. Use `errors,requests` instead, and treat any log already written with headers as holding
+a credential (rotate the token or secret id).
 
 Failure messages from this provider carry the request path, the HTTP status and a fixed explanation
 only; Vault's response body is never quoted, because a proxy in the path can echo the request (and
 with it the secret id, token or plaintext) back into it.
 
 A sealed-root carrier (`raft-kms-root`) records the provider that sealed it. Booting with a different
-`configd.raft.encryption.kms.provider` is refused before any KMS is contacted.
+`configd.raft.encryption.kms.provider` - including `local`, or encryption off - is refused before any KMS
+is contacted.
 
 ## Write admission and public-bind guard
 

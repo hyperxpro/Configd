@@ -88,6 +88,15 @@ class VaultTransitKmsProviderContractTest extends KmsProviderContract {
     }
 
     @Override
+    protected KmsProvider materialEchoingProvider() {
+        // AppRole still succeeds; only the calls that carry the root key's material (or its carrier) echo.
+        vault.echoErrorsOn("/encrypt/");
+        vault.echoErrorsOn("/decrypt/");
+        vault.echoErrorsOn("/rewrap/");
+        return provider();
+    }
+
+    @Override
     protected Duration configuredTimeout() {
         return TIMEOUT;
     }

@@ -82,9 +82,8 @@ public interface ConfigSource {
     /**
      * The value for {@code key} as a boolean ({@code true}/{@code false}, case-insensitive), or
      * {@code defaultValue} if absent. A present value that is neither is a {@link ConfigException} - this
-     * accessor is STRICT so a garbage boolean fails the boot. Flags whose historical semantics accept any
-     * non-{@code "true"} string as false (e.g. {@code configd.raft.witnessStrict}) must NOT use this
-     * accessor; they read {@link #getString} and apply their own lenient test to stay byte-identical.
+     * accessor is STRICT so a garbage boolean fails the boot. A security or safety opt-in must never be read
+     * leniently: "anything but {@code true} is false" turns a typo into the weaker posture without a word.
      */
     default boolean getBoolean(String key, boolean defaultValue) {
         Optional<String> v = getString(key);
@@ -134,9 +133,27 @@ public interface ConfigSource {
      * change their behavior (e.g. {@code -Dx=false} with the env alias {@code =true} yields {@code true}
      * today, but precedence would yield {@code false}), so those flags use this accessor. For a
      * single-layer source this is exactly "is this source's value {@code true}".
+     *
+     * <p>Each layer's value is trimmed and must be {@code true} or {@code false} (case-insensitive); blank
+     * counts as unset. Anything else is a {@link ConfigException}: unlike the legacy expression, a present
+     * but unparseable value never silently reads as {@code false}.
      */
     default boolean anyLayerTrue(String key) {
-        return getString(key).map(v -> v.equalsIgnoreCase("true")).orElse(false);
+        // Strict, like getBoolean: these flags include security opt-INs (encryption.enabled,
+        // requireEncrypted), where a lenient "anything but 'true' is false" turns a stray newline or a 'yes'
+        // into plaintext at rest without a word. Blank still means unset, as it did before.
+        Optional<String> v = getString(key).map(String::trim).filter(s -> !s.isEmpty());
+        if (v.isEmpty()) {
+            return false;
+        }
+        if (v.get().equalsIgnoreCase("true")) {
+            return true;
+        }
+        if (v.get().equalsIgnoreCase("false")) {
+            return false;
+        }
+        throw new ConfigException("configuration key '" + key + "' must be a boolean (true/false), got: '"
+                + v.get() + "'");
     }
 
     /**
