@@ -131,8 +131,8 @@ Netty is adopted for **three** reasons, of which only one is a measured per-surf
 
 - **Reverses ADR-0037's "no Netty / zero new external dependency" consequence.** `netty-transport`,
   `netty-buffer`, `netty-codec-http`, `netty-codec`, and the Epoll + io_uring native transports
-  (classes + `linux-x86_64` native binaries) become production dependencies, pinned at
-  `4.2.15.Final` (root pom `<netty.version>`), added per-module as each surface migrates (the
+  (classes + `linux-x86_64` native binaries) become production dependencies, pinned by
+  the root pom's `<netty.version>` through `netty-bom`, added per-module as each surface migrates (the
   edge-read surface wires it into `configd-edge-node` first).
 - **ADR-0037's connection-scale math is not invalidated** - it correctly says today's per-node
   connection count does not *force* Netty. This decision overrides it on *different* grounds

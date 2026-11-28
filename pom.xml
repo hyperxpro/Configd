@@ -49,7 +49,7 @@
         <jmh.version>1.37</jmh.version>
         <jcstress.version>0.16</jcstress.version>
         <!-- All network transport uses Netty 4.2; pinned for reproducibility. -->
-        <netty.version>4.2.15.Final</netty.version>
+        <netty.version>4.2.20.Final</netty.version>
         <!-- YAML parser: SafeConstructor + limits isolate to configd-server, never core modules. -->
         <snakeyaml.version>2.4</snakeyaml.version>
         <!-- Nimbus: self-contained for RS256/ES256 JDK verification (no BouncyCastle leak). -->
@@ -58,6 +58,13 @@
 
     <dependencyManagement>
         <dependencies>
+            <dependency>
+                <groupId>io.netty</groupId>
+                <artifactId>netty-bom</artifactId>
+                <version>${netty.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
             <dependency>
                 <groupId>org.testcontainers</groupId>
                 <artifactId>testcontainers-bom</artifactId>
@@ -99,11 +106,6 @@
                 <groupId>org.hdrhistogram</groupId>
                 <artifactId>HdrHistogram</artifactId>
                 <version>2.2.2</version>
-            </dependency>
-            <dependency>
-                <groupId>io.micrometer</groupId>
-                <artifactId>micrometer-core</artifactId>
-                <version>1.14.4</version>
             </dependency>
             <dependency>
                 <groupId>net.jqwik</groupId>
