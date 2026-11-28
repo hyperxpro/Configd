@@ -203,7 +203,7 @@ before touching these.
 |---|---|---|
 | `configd.raft.encryption.enabled` | `false` | AES-256-GCM at rest (default is HMAC integrity only, plaintext values) |
 | `configd.raft.encryption.requireEncrypted` | `false` | Refuse legacy unencrypted records once the plaintext prefix is gone |
-| `configd.raft.encryption.kms.provider` | `local` | Key custody: `local` (HKDF from the signing key) or `vault-transit`; unknown values fail loudly |
+| `configd.raft.encryption.kms.provider` | `local` | Key custody: `local` (HKDF from the signing key), `vault-transit` or `aws-kms`; unknown values fail loudly |
 | `configd.security.allowColocatedSigningKey` | `false` | Dev-only opt-out of the "signing key must live off the data volume" boot refusal |
 
 ### Vault Transit provider
@@ -249,6 +249,89 @@ a credential (rotate the token or secret id).
 Failure messages from this provider carry the request path, the HTTP status and a fixed explanation
 only; Vault's response body is never quoted, because a proxy in the path can echo the request (and
 with it the secret id, token or plaintext) back into it.
+
+### AWS KMS provider
+
+Prefix `configd.kms.aws.` (module `configd-kms-aws`), used when the provider is `aws-kms`. All (S).
+Every key is lowercase and dotted, so each one is settable from the environment too.
+
+| Suffix | Environment variable | Default | Meaning |
+|---|---|---|---|
+| `.key.id` | `CONFIGD_KMS_AWS_KEY_ID` | required | Symmetric KMS key: key id, key ARN, alias name (`alias/...`) or alias ARN |
+| `.region` | `CONFIGD_KMS_AWS_REGION` | region of `.key.id` | AWS region; required unless `.key.id` is an ARN, and must agree with it |
+| `.endpoint` | `CONFIGD_KMS_AWS_ENDPOINT` | SDK regional endpoint | Endpoint override (VPC interface endpoint, FIPS endpoint, emulator); `scheme://host[:port][/path]`, no user-info, query or fragment |
+| `.allow.insecure.http` | `CONFIGD_KMS_AWS_ALLOW_INSECURE_HTTP` | `false` | Permit a plain `http://` `.endpoint` that is not a literal loopback host (`localhost`, `127.x.x.x`, `[::1]`). Logs a WARNING at boot. Strict boolean: `true`/`false` only |
+| `.proxy.url` | `CONFIGD_KMS_AWS_PROXY_URL` | none | HTTP CONNECT proxy, `http://host:port` (no credentials). Without it, no proxy is used, whatever the JVM or environment say |
+| `.timeout.ms` | `CONFIGD_KMS_AWS_TIMEOUT_MS` | `10000` | End-to-end deadline for each provider operation: credential resolution plus the KMS call with all retries; max `300000` |
+| `.attempt.timeout.ms` | `CONFIGD_KMS_AWS_ATTEMPT_TIMEOUT_MS` | half of `.timeout.ms` | Per-attempt limit (also the connect and read timeout), so a stalled attempt leaves budget for a retry; at most `.timeout.ms` |
+| `.aad.context` | `CONFIGD_KMS_AWS_AAD_CONTEXT` | node id | Value of the EncryptionContext `{"configd:node": <value>}` bound into every seal; a different value cannot unseal |
+
+**How it works.** On first boot the provider draws a 32-byte custody secret from `SecureRandom` and seals it
+with `Encrypt`; the carrier records the **key ARN that `Encrypt` reports**, never the alias. Every later boot
+calls `Decrypt` once, naming the *configured* key, so a carrier sealed under any other key is refused
+(`IncorrectKeyException`) instead of being decrypted with whatever key the blob names. `Encrypt` is used
+rather than `GenerateDataKey` because re-sealing an existing secret needs `Encrypt` anyway; one call keeps
+the IAM policy to two actions. `healthCheck` is a no-op: KMS has no unauthenticated probe, and the `Decrypt`
+that follows reports the same failures. The SDK clients are built and warmed (in memory, no network) before
+the deadline starts, so `.timeout.ms` measures the network, not a cold JVM's class initialisation.
+
+**Credentials** come from the SDK default chain, in its order: JVM system properties
+(`aws.accessKeyId` / `aws.secretAccessKey`), environment (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` /
+`AWS_SESSION_TOKEN`), web identity (IRSA: `AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN`), the shared profile
+(`AWS_PROFILE`), the container credential endpoint (ECS / EKS Pod Identity), then EC2 instance metadata. There
+is deliberately no Configd setting for an access key: prefer IRSA or an instance or task role, so no long-lived
+key sits in Configd's configuration. The web-identity step's STS call uses the provider's own HTTP client, so
+it honours the same deadline and proxy rules (and `AWS_ENDPOINT_URL_STS` for a regional or VPC STS endpoint).
+A profile that itself assumes a role or uses SSO builds its STS/SSO client through the SDK defaults, which do
+honour JVM proxy settings; use IRSA or a role-bearing runtime instead.
+
+**Least-privilege IAM.** The node's principal needs exactly `kms:Encrypt` and `kms:Decrypt` on the one key
+(no `kms:DescribeKey`, no `kms:GenerateDataKey`). Pin the EncryptionContext so the role can only seal and
+unseal Configd custody secrets, and, with one role per node, only its own:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Sid": "ConfigdCustodySeal",
+    "Effect": "Allow",
+    "Action": ["kms:Encrypt", "kms:Decrypt"],
+    "Resource": "arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+    "Condition": {
+      "StringEquals": {
+        "kms:EncryptionContext:configd:node": "<this node's aad.context, the node id by default>",
+        "kms:EncryptionAlgorithm": "SYMMETRIC_DEFAULT"
+      },
+      "ForAllValues:StringEquals": { "kms:EncryptionContextKeys": ["configd:node"] }
+    }
+  }]
+}
+```
+
+The `Resource` is the key ARN even when `.key.id` is an alias. The key policy must also allow the principal,
+either directly or by delegating to IAM. The EncryptionContext is recorded in CloudTrail for every call.
+
+**Rotation.** KMS automatic or on-demand rotation keeps the key ARN; KMS decrypts old carriers with the old
+backing key and seals new ones with the current one, so no Configd action is needed and the keyring term stays
+`1`. Do **not** re-point `.key.id`'s alias, or change `.key.id`, on a live deployment: the existing carrier was
+sealed under the old key and is refused under any other, by design. A multi-Region key's replica may unseal a
+carrier sealed by its primary.
+
+**Failure messages** carry the API, the HTTP status, an error code only if it is one KMS defines, a request id
+only if it is UUID-shaped, and a fixed explanation. The service message, SDK messages and transport messages
+are withheld and never chained, because an echoing endpoint or proxy can put the plaintext, the ciphertext or
+the signed request in any of them. Configured URLs are quoted as `scheme://host[:port]` only.
+
+**Tested against moto, not real AWS.** The provider's contract suite runs per PR against an in-process fake
+(real SigV4 verification, real AES-GCM with the EncryptionContext as AAD, `KeyId` checked on `Decrypt`), and
+nightly against the [moto](https://github.com/getmoto/moto) emulator (`motoserver/moto:5.2.6`) with moto's IAM
+enforcement switched on. Moto checks SigV4 signatures, rejects unknown access keys and evaluates identity-policy
+**actions**; it does **not** enforce key policies, identity-policy resources or `Condition`s (so the
+EncryptionContext condition above is untested), its EncryptionContext binding is real AES-GCM AAD but
+built by concatenating keys and values, it answers a wrong-key `Decrypt` with `AccessDeniedException` where AWS
+answers `IncorrectKeyException`, and its key rotation does not change key material. Neither has a real
+credential chain: IRSA is exercised against the fake's STS. Validate against a real KMS key in a
+non-production account before relying on it.
 
 A sealed-root carrier (`raft-kms-root`) records the provider that sealed it. Booting with a different
 `configd.raft.encryption.kms.provider` - including `local`, or encryption off - is refused before any KMS

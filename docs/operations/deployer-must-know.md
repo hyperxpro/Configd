@@ -30,8 +30,8 @@ if ignored) - what to do.**
   AES-256-GCM** at the ADR-0042 seam (a new `algId=2` envelope; the GCM tag replaces
   the HMAC). The default key provider is `local`: the encryption root is
   **HKDF-derived from the cluster signing key**
-  (`-Dconfigd.raft.encryption.kms.provider=local`; an external Vault Transit provider
-  also ships for off-host custody, see below). Naming any other, unbundled provider is a
+  (`-Dconfigd.raft.encryption.kms.provider=local`; external Vault Transit and AWS KMS
+  providers also ship for off-host custody, see below). Naming any other, unbundled provider is a
   **fail-loud startup refusal**, never a silent downgrade. No wire-format change, no
   cluster-wide key distribution, no new boot dependency.
 - **ONE-WAY DOOR (read this before enabling).** Once **any** encrypted (`algId=2`)
@@ -83,9 +83,10 @@ if ignored) - what to do.**
   **Off-host key custody ships:** an external **Vault Transit** KMS provider (`configd-kms-vault`) is
   discovered via `ServiceLoader` and selected with `-Dconfigd.raft.encryption.kms.provider=vault-transit`; it
   seals a per-node custody secret in a versioned `raft-kms-root` carrier (`KmsSealedRootStore`), moving the
-  root of trust off-host so confidentiality no longer fate-shares with a co-located signing key. Other cloud
-  KMS/HSM backends can be added behind the same SPI without a core edit; only `local` and `vault-transit` ship
-  today.
+  root of trust off-host so confidentiality no longer fate-shares with a co-located signing key. An **AWS KMS**
+  provider (`configd-kms-aws`, `-Dconfigd.raft.encryption.kms.provider=aws-kms`) ships the same way, as a
+  self-contained shaded jar; it is tested against the moto emulator, not real AWS. Other cloud KMS/HSM backends
+  can be added behind the same SPI without a core edit; only `local`, `vault-transit` and `aws-kms` ship today.
 - **Not covered by encryption at rest.** The **audit log stays HMAC-only** --
   audit metadata (config key **names**, principals) is **not** encrypted at rest.
   The edge stays memoryless (no at-rest surface). A live-node RAM adversary is out

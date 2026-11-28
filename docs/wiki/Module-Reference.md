@@ -180,6 +180,19 @@ An external HashiCorp **Vault Transit** KMS provider for off-host key custody, d
 
 Dependencies: `configd-common`.
 
+### configd-kms-aws
+
+An external **AWS KMS** provider for off-host key custody, discovered via `ServiceLoader`
+(`META-INF/services/...KmsProviderFactory`; select with `-Dconfigd.raft.encryption.kms.provider=aws-kms`).
+
+- `AwsKmsProvider` / `AwsKmsProviderFactory` -- seal/unseal the per-node keyring-custody secret with `Encrypt` /
+  `Decrypt`, bound to the node by EncryptionContext
+- `AwsKmsClient` / `AwsKmsConfig` -- one deadline-bounded KMS call per operation, and the configuration
+- `AwsCredentialsChain` -- the SDK default credential chain, with IRSA's STS client on the provider's HTTP client
+
+Dependencies: `configd-common`, AWS SDK for Java v2 (`kms`, `sts`, `url-connection-client`; no Netty, no Apache
+HTTP client). The main artifact is a **shaded** jar carrying the SDK, so it works dropped into `/app/libs`.
+
 ### configd-client, configd-client-core, configd-client-http, configd-client-edge
 
 The conforming **Java reference client** for the driver protocol (built from the RFC, validated against the
