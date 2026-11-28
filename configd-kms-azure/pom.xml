@@ -1,0 +1,249 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>io.configd</groupId>
+        <artifactId>configd</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>configd-kms-azure</artifactId>
+
+    <!--
+      OPTIONAL KMS provider module: an Azure Key Vault RSA key as a root-key SEAL CUSTODIAN, discovered by
+      ServiceLoader (META-INF/services/io.configd.common.kms.KmsProviderFactory) when its jar is on the runtime
+      classpath and configd.raft.encryption.kms.provider=azure-key-vault is selected. The core never compile-depends
+      on it.
+
+      Like configd-kms-aws, the main artifact is a SHADED jar, because the runtime image puts every target/*.jar on
+      one flat classpath and has no dependency resolution. Unlike it, EVERY third-party package is relocated under
+      io.configd.kms.azure.shaded: the AWS and Azure jars sit side by side in /app/libs, and the Azure SDK's
+      ServiceLoader SPIs (HttpClientProvider, JsonProvider, policy, tracing and metrics providers) must only ever see
+      the copies inside this jar.
+
+      Only the JDK HTTP client is used. azure-core-http-netty is excluded (Configd pins Netty 4.2 on the same
+      classpath), and so is msal4j-persistence-extension with JNA: it backs the developer token-cache credentials,
+      which this provider never builds.
+    -->
+    <dependencies>
+        <dependency>
+            <groupId>io.configd</groupId>
+            <artifactId>configd-common</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>com.azure</groupId>
+            <artifactId>azure-security-keyvault-keys</artifactId>
+            <exclusions>
+                <exclusion>
+                    <groupId>com.azure</groupId>
+                    <artifactId>azure-core-http-netty</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>com.azure</groupId>
+            <artifactId>azure-identity</artifactId>
+            <exclusions>
+                <exclusion>
+                    <groupId>com.azure</groupId>
+                    <artifactId>azure-core-http-netty</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>com.microsoft.azure</groupId>
+                    <artifactId>msal4j-persistence-extension</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>net.java.dev.jna</groupId>
+                    <artifactId>jna-platform</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>com.azure</groupId>
+            <artifactId>azure-core-http-jdk-httpclient</artifactId>
+        </dependency>
+
+        <!-- Binds the SDK's slf4j to java.util.logging, under which the provider switches the SDK's loggers off
+             (AzureSdkLogging). Without a binding, azure-core falls back to its own stderr logger, which the
+             AZURE_LOG_LEVEL environment variable switches on. Version matches the slf4j-api azure-core declares. -->
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-jdk14</artifactId>
+            <version>1.7.36</version>
+            <scope>runtime</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>io.configd</groupId>
+            <artifactId>configd-common</artifactId>
+            <version>${project.version}</version>
+            <type>test-jar</type>
+            <scope>test</scope>
+        </dependency>
+        <!-- Only the artifact itself (the AWS shaded jar), for the coexistence test that loads both shaded jars
+             into one class loader. Nothing of the AWS SDK reaches this module's test classpath. -->
+        <dependency>
+            <groupId>io.configd</groupId>
+            <artifactId>configd-kms-aws</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+            <exclusions>
+                <exclusion>
+                    <groupId>*</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>testcontainers</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <!-- Exposes the AWS jar's path as ${io.configd:configd-kms-aws:jar} for the coexistence test. -->
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-dependency-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>dependency-paths</id>
+                        <goals>
+                            <goal>properties</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <!-- Needs the shaded jar, which exists only after package: run by the execution below. -->
+                    <excludes>
+                        <exclude>**/AzureKeyVaultShadedJarTest.java</exclude>
+                    </excludes>
+                </configuration>
+                <executions>
+                    <execution>
+                        <id>shaded-jar</id>
+                        <phase>integration-test</phase>
+                        <goals>
+                            <goal>test</goal>
+                        </goals>
+                        <configuration>
+                            <excludes combine.self="override"/>
+                            <includes>
+                                <include>**/AzureKeyVaultShadedJarTest.java</include>
+                            </includes>
+                            <systemPropertyVariables>
+                                <configd.kms.azure.shadedJar>${project.build.directory}/${project.build.finalName}.jar</configd.kms.azure.shadedJar>
+                                <configd.kms.aws.shadedJar>${io.configd:configd-kms-aws:jar}</configd.kms.aws.shadedJar>
+                            </systemPropertyVariables>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <!-- The shipped artifact. configd-common (and its agrona) are excluded because the host classpath
+                     already carries them, and a second copy would shadow the host's SPI types. -->
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-shade-plugin</artifactId>
+                <dependencies>
+                    <!-- Relocation rewrites every class with ASM; shade 3.6.0's ASM cannot read Java 25 (class
+                         file 69). Same pin, same reason, as configd-kms-aws. -->
+                    <dependency>
+                        <groupId>org.ow2.asm</groupId>
+                        <artifactId>asm</artifactId>
+                        <version>9.9.1</version>
+                    </dependency>
+                    <dependency>
+                        <groupId>org.ow2.asm</groupId>
+                        <artifactId>asm-commons</artifactId>
+                        <version>9.9.1</version>
+                    </dependency>
+                </dependencies>
+                <executions>
+                    <execution>
+                        <phase>package</phase>
+                        <goals><goal>shade</goal></goals>
+                        <configuration>
+                            <createDependencyReducedPom>false</createDependencyReducedPom>
+                            <artifactSet>
+                                <excludes>
+                                    <!-- By name: a wildcard on io.configd would also drop this module's own classes. -->
+                                    <exclude>io.configd:configd-common</exclude>
+                                    <exclude>org.agrona:agrona</exclude>
+                                </excludes>
+                            </artifactSet>
+                            <relocations>
+                                <relocation>
+                                    <pattern>com.azure</pattern>
+                                    <shadedPattern>io.configd.kms.azure.shaded.com.azure</shadedPattern>
+                                </relocation>
+                                <relocation>
+                                    <pattern>com.microsoft.aad.msal4j</pattern>
+                                    <shadedPattern>io.configd.kms.azure.shaded.com.microsoft.aad.msal4j</shadedPattern>
+                                </relocation>
+                                <relocation>
+                                    <pattern>com.fasterxml.jackson</pattern>
+                                    <shadedPattern>io.configd.kms.azure.shaded.com.fasterxml.jackson</shadedPattern>
+                                </relocation>
+                                <relocation>
+                                    <pattern>reactor</pattern>
+                                    <shadedPattern>io.configd.kms.azure.shaded.reactor</shadedPattern>
+                                </relocation>
+                                <relocation>
+                                    <pattern>org.reactivestreams</pattern>
+                                    <shadedPattern>io.configd.kms.azure.shaded.org.reactivestreams</shadedPattern>
+                                </relocation>
+                                <relocation>
+                                    <pattern>org.jspecify</pattern>
+                                    <shadedPattern>io.configd.kms.azure.shaded.org.jspecify</shadedPattern>
+                                </relocation>
+                                <relocation>
+                                    <pattern>org.slf4j</pattern>
+                                    <shadedPattern>io.configd.kms.azure.shaded.org.slf4j</shadedPattern>
+                                </relocation>
+                            </relocations>
+                            <transformers>
+                                <!-- Merges and RELOCATES service files: names and contents both move with their
+                                     packages, so azure-core's ServiceLoader lookups (HttpClientProvider,
+                                     JsonProvider, ...) keep finding the providers inside this jar. -->
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ApacheNoticeResourceTransformer">
+                                    <addHeader>false</addHeader>
+                                </transformer>
+                            </transformers>
+                            <filters>
+                                <filter>
+                                    <artifact>*:*</artifact>
+                                    <excludes>
+                                        <exclude>META-INF/*.SF</exclude>
+                                        <exclude>META-INF/*.DSA</exclude>
+                                        <exclude>META-INF/*.RSA</exclude>
+                                        <exclude>module-info.class</exclude>
+                                        <exclude>META-INF/versions/*/module-info.class</exclude>
+                                        <!-- shade 3.6.0 does not relocate multi-release classes, and the shaded
+                                             manifest is not Multi-Release, so these are dead copies of reactor and
+                                             jackson classes under their ORIGINAL package names: drop them so only
+                                             relocated classes ship. The base versions are kept. -->
+                                        <exclude>META-INF/versions/**</exclude>
+                                        <!-- reactor's micrometer context-propagation hook: an unrelocated service
+                                             name a host micrometer would load this jar's relocated reactor through. -->
+                                        <exclude>META-INF/services/io.micrometer.context.ContextAccessor</exclude>
+                                    </excludes>
+                                </filter>
+                            </filters>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+</project>

@@ -1,0 +1,3 @@
+# Registers the Azure Key Vault provider for ServiceLoader discovery. Selected via
+# configd.raft.encryption.kms.provider=azure-key-vault when this module's (shaded) jar is on the runtime classpath.
+io.configd.kms.azure.AzureKeyVaultProviderFactory
