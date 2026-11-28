@@ -199,6 +199,18 @@ public final class SignedChainVerifier {
         }
     }
 
+    /**
+     * The lowest {@code signingEpoch} a base attestation for shard {@code gid} may carry (W8-4b): the larger of the
+     * watch's own and the client-wide high-water. A genuine base at or after every position this client has applied
+     * attests a floor at least this high; a lower one (including the "not determined" 0 once anything was applied)
+     * is a captured older state - applying it would move the shard backwards. A base, like an anchoring delta, starts
+     * a component afresh, so the client-wide high-water bounds it too.
+     */
+    public long baseFloor(int gid) {
+        requireVerifying();
+        return Math.max(watchHighWater(gid), highestSeenEpoch(gid));
+    }
+
     /** Raises shard {@code gid}'s watch and client-wide high-water; durable only after {@link #persistEpochs}. */
     public void advance(int gid, long epoch) {
         requireVerifying();

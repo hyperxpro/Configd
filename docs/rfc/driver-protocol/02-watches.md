@@ -946,8 +946,16 @@ A driver **MUST**, at `WATCH_SNAPSHOT_END`: decode the trailer with three-way de
 (F7-2 / F11-2); require tag `0x0002` present exactly once; require its `gid` = the substream's `gid`, its
 `topologyEpoch` = the sent cursor's, and its `snapshotSeq` = the body's `sequenceCounter` = the
 `WATCH_SNAPSHOT_BEGIN` and `_END` `snapshot_seq`; verify the signature; then — unless `snapshotSeq <
-cursor[gid]` (a stale base, discarded, never a regression) — set `cursor[gid] = snapshotSeq`, raise
-`epoch_hw[gid]` to `max(epoch_hw[gid], signingEpoch)`, filter the entries locally, and persist (cursor first).
+cursor[gid]` (a stale base, discarded, never a regression) — require `signingEpoch ≥ max(epoch_hw[watch, gid],
+epoch_hw[client, gid])`, then set `cursor[gid] = snapshotSeq`, raise `epoch_hw[gid]` to `max(epoch_hw[gid],
+signingEpoch)`, filter the entries locally, and persist (cursor first).
+The epoch check is what makes a base fresh. The cursor alone cannot: a re-bootstrap (rule 9, a
+`GAP_UNRECOVERABLE` or `STALE_TOPOLOGY` the relay can forge, or a fresh watch) starts it at `0`, so a captured
+older genuine base would otherwise move the shard backwards. A base, like an anchoring delta (rule 5), is
+therefore held to the client-wide high-water too, and a `signingEpoch` of `0` ("not determined") is accepted
+only while both high-waters are `0`. A base that fails this check is **not** applied and is **not** a
+verification failure, since a lagging serving node sends one honestly: the driver re-bootstraps on a new
+connection (`UnavailableException` in the reference driver).
 A missing or invalid attestation is terminal (W8-4a rule 4). Without bit3 the body is byte-identical to before
 (no trailer), and a non-`full_chain_verify` driver decodes it exactly as before.
 

@@ -591,6 +591,17 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
         if (seq < cursor.get(e.gid())) {
             return; // an older (genuine) base: never regress
         }
+        // The cursor alone cannot catch a stale base: a re-bootstrap (forced by an unsigned GAP_UNRECOVERABLE, an
+        // unreadable cursor, or a fresh watch) starts it at 0. The epoch high-water survives all of those, so a base
+        // must attest a floor at or above it. Not terminal - a lagging serving node sends such a base honestly - but
+        // never applied: re-bootstrap on a new connection.
+        long floor = verifier.baseFloor(e.gid());
+        if (a.signingEpoch() < floor) {
+            forceRebootstrap = true;
+            throw new UnavailableException("base for " + where + " attests signing epoch " + a.signingEpoch()
+                    + ", below the " + floor + " this client already holds for the shard: a stale or replayed base"
+                    + " is never applied (W8-4b)");
+        }
         cursor.put(e.gid(), seq);
         verifier.advance(e.gid(), a.signingEpoch());
         List<ConfigChange> changes = new ArrayList<>();
