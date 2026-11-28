@@ -12,8 +12,8 @@
 #   GATE4_SKIP_GATE3=1    skip step (a) — reported LOUDLY (CI runs gate-3 as its
 #                         own job; local iteration only)
 #   GATE4_SKIP_NIGHTLY=1  skip step (f) — reported LOUDLY (the heavy integrated
-#                         sweeps; ~3-5 min). Default-skipped on push/PR; CI runs
-#                         it on the nightly schedule.
+#                         sweeps). Default-skipped on push/PR; CI runs it on the
+#                         nightly schedule.
 #   GATE3_* / GATE2_* / GATE1_*   forwarded to the underlying gates.
 set -euo pipefail
 
@@ -137,7 +137,13 @@ step_nightly() {
   # Sustained mini-Jepsen (mixed-fault, long horizon) against the fully-fixed system.
   run_sweep nightly-jepsen configd-testkit "MiniJepsenSweepTest" \
     -Dconfigd.minijepsen.seeds=16 -Dconfigd.minijepsen.horizon=20000
-  echo "GATE-4 nightly: OK (integrated edge 10k sweep + RR-095 integrated rerun + mini-Jepsen, 0 safety violations)"
+  # 10k-seed control-plane adversarial safety sweep (5 nodes, 1,500 ticks per seed). The count is
+  # explicit so a change to the test's default cannot shrink the nightly sweep. Cost: the CI
+  # runner does the same per-seed work in under 10 ms, so ~2 min; a contended 2-vCPU box
+  # measured 156 ms/seed, ~26 min, which still fits the job's nightly timeout.
+  run_sweep nightly-adversarial configd-testkit "AdversarialSimTest#nightlyAdversarialSweep" \
+    -Dconfigd.adversarial.nightly=true -Dconfigd.adversarial.sweepCount=10000
+  echo "GATE-4 nightly: OK (integrated edge 10k sweep + RR-095 integrated rerun + mini-Jepsen + adversarial 10k sweep, 0 safety violations)"
 }
 
 main() {
