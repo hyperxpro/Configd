@@ -535,6 +535,42 @@ class DeltaApplierTest {
         }
 
         @Test
+        void aFailedPersistIsNonFatalButCounted() throws Exception {
+            DeltaApplier applier2 = new DeltaApplier(client, verifier, snapshotDir);
+            assertEquals(0L, applier2.epochPersistFailures());
+            // Make the directory unwritable for the durable temp file: the apply must still succeed.
+            assertTrue(snapshotDir.toFile().setWritable(false));
+            try {
+                assertEquals(DeltaApplier.ApplyResult.APPLIED,
+                        applier2.offer(signedDelta(0, 1, 9L), clock.currentTimeMillis()));
+            } finally {
+                assertTrue(snapshotDir.toFile().setWritable(true));
+            }
+            assertEquals(9L, applier2.highestSeenEpoch(), "the in-memory guard still advanced");
+            assertEquals(1L, applier2.epochPersistFailures(), "and the lost durability is counted");
+            assertEquals(DeltaApplier.ApplyResult.APPLIED,
+                    applier2.offer(signedDelta(1, 2, 10L), clock.currentTimeMillis()));
+            assertEquals(1L, applier2.epochPersistFailures(), "a later successful persist is not a failure");
+            assertEquals(10L, ByteBuffer.wrap(Files.readAllBytes(snapshotDir.resolve("epoch.lock"))).getLong());
+            try (var files = Files.list(snapshotDir)) {
+                assertTrue(files.noneMatch(f -> f.getFileName().toString().endsWith(".tmp")), "no temp left");
+            }
+        }
+
+        @Test
+        void anEpochLockOwnedByTheReferenceClientIsRefusedNotShared() throws Exception {
+            // The reference client writes an epoch.lock of the same name and layout; a shared data dir must fail
+            // loudly rather than let the two overwrite each other's replay high-water.
+            Files.writeString(snapshotDir.resolve("epoch.lock.owner"), "configd-client\n");
+            IllegalStateException e = org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                    () -> new DeltaApplier(client, verifier, snapshotDir));
+            assertTrue(e.getMessage().contains("configd-client"));
+            Files.delete(snapshotDir.resolve("epoch.lock.owner"));
+            new DeltaApplier(client, verifier, snapshotDir);
+            assertEquals(DeltaApplier.OWNER, Files.readString(snapshotDir.resolve("epoch.lock.owner")).strip());
+        }
+
+        @Test
         void nullSnapshotDirSkipsPersistence() throws Exception {
             DeltaApplier inMem = new DeltaApplier(client, verifier, null);
             assertEquals(DeltaApplier.ApplyResult.APPLIED,

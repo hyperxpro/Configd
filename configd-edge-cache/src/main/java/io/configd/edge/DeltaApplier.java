@@ -1,16 +1,16 @@
 package io.configd.edge;
 
+import io.configd.common.DurableFiles;
 import io.configd.store.ConfigDelta;
 import io.configd.store.ConfigSigner;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.security.GeneralSecurityException;
 import java.util.Objects;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.zip.CRC32C;
@@ -26,6 +26,15 @@ public final class DeltaApplier {
     // Epoch sidecar: [8B epoch][4B CRC32C(epoch)]. Persists replay protection across restart.
     static final String EPOCH_LOCK_FILENAME = "epoch.lock";
     private static final int EPOCH_LOCK_BYTES = 12;
+
+    /**
+     * The owner tag claimed next to {@value #EPOCH_LOCK_FILENAME}: the reference client writes a file of the same
+     * name and layout, and the tag makes a shared data directory fail loudly instead of mixing the two.
+     */
+    static final String OWNER = "configd-edge-cache";
+
+    /** Gauge name for {@link #epochPersistFailures()}. */
+    public static final String EPOCH_PERSIST_FAILURES_METRIC = "edge.epoch_persist_failures";
 
     public enum ApplyResult {
         APPLIED,
@@ -43,6 +52,7 @@ public final class DeltaApplier {
     private long lastAppliedVersion;
     private long highestSeenEpoch;
     private final Path epochLockPath;
+    private final LongAdder epochPersistFailures = new LongAdder();
 
     public DeltaApplier(EdgeConfigClient client, ConfigSigner verifier) {
         this(client, verifier, null);
@@ -55,6 +65,14 @@ public final class DeltaApplier {
         this.lastAppliedVersion = client.currentVersion();
         this.gapDetected = false;
         this.epochLockPath = (snapshotDir == null) ? null : snapshotDir.resolve(EPOCH_LOCK_FILENAME);
+        if (epochLockPath != null) {
+            try {
+                DurableFiles.claimOwner(epochLockPath, OWNER);
+            } catch (IOException e) {
+                // Non-fatal like every other sidecar I/O fault; a foreign owner (IllegalStateException) is not.
+                LOG.log(Level.WARNING, "epoch.lock owner claim failed; continuing", e);
+            }
+        }
         this.highestSeenEpoch = readPersistedEpoch();
     }
 
@@ -168,6 +186,11 @@ public final class DeltaApplier {
         return highestSeenEpoch;
     }
 
+    /** Epoch advances that could not be made durable (each one leaves a restart replay window until the next). */
+    public long epochPersistFailures() {
+        return epochPersistFailures.sum();
+    }
+
     public void setFilteredMode(boolean filtered) {
         this.filteredMode = filtered;
     }
@@ -237,37 +260,24 @@ public final class DeltaApplier {
     }
 
     /**
-     * Atomically rewrites {@value #EPOCH_LOCK_FILENAME} with the given epoch
-     * and CRC32C. Uses temp + {@code ATOMIC_MOVE}; falls back to non-atomic
-     * replace on filesystems that do not support it. I/O failures are logged
-     * but not propagated -- losing one persistence round is preferable to
-     * crashing the edge cache mid-replay-rejection.
+     * Durably rewrites {@value #EPOCH_LOCK_FILENAME} with the given epoch and CRC32C via
+     * {@link DurableFiles#writeAtomically} (fsynced unique temp, {@code ATOMIC_MOVE}, fsynced directory). I/O
+     * failures are logged and counted ({@link #epochPersistFailures()}) but not propagated -- losing one
+     * persistence round is preferable to crashing the edge cache mid-replay-rejection.
      */
     private void persistEpoch(long epoch) {
         if (epochLockPath == null) {
             return;
         }
         try {
-            Path dir = epochLockPath.getParent();
-            if (dir != null && !Files.exists(dir)) {
-                Files.createDirectories(dir);
-            }
             ByteBuffer buf = ByteBuffer.allocate(EPOCH_LOCK_BYTES);
             buf.putLong(epoch);
             CRC32C crc = new CRC32C();
             crc.update(buf.array(), 0, 8);
             buf.putInt((int) crc.getValue());
-
-            Path tmp = (dir == null ? epochLockPath.resolveSibling(EPOCH_LOCK_FILENAME + ".tmp")
-                    : dir.resolve(EPOCH_LOCK_FILENAME + ".tmp"));
-            Files.write(tmp, buf.array());
-            try {
-                Files.move(tmp, epochLockPath,
-                        StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            } catch (AtomicMoveNotSupportedException e) {
-                Files.move(tmp, epochLockPath, StandardCopyOption.REPLACE_EXISTING);
-            }
-        } catch (IOException e) {
+            DurableFiles.writeAtomically(epochLockPath, buf.array());
+        } catch (IOException | RuntimeException e) {
+            epochPersistFailures.increment();
             LOG.log(Level.WARNING, "epoch.lock persist failed for epoch=" + epoch, e);
         }
     }

@@ -138,6 +138,7 @@ final class EdgeNodeMetrics {
         Objects.requireNonNull(core, "core must not be null");
         registry.gauge("edge.staleness_ms", core::stalenessMs);
         registry.gauge("edge.staleness_state", () -> core.stalenessState().ordinal());
+        registry.gauge(io.configd.edge.DeltaApplier.EPOCH_PERSIST_FAILURES_METRIC, core::epochPersistFailures);
         // Seed transition detection with the boot state (DISCONNECTED until the first
         // frontier) so process start does not count as a STALE transition or a
         // re-bootstrap trigger — the initial SUBSCRIBE is the bootstrap.

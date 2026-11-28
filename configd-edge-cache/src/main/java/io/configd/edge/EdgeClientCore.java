@@ -168,6 +168,11 @@ public final class EdgeClientCore {
     private final Clock clock;
     private final EdgeConfigClient client;
     private final DeltaApplier applier;
+
+    /** Epoch high-water advances the edge could not make durable ({@link DeltaApplier#epochPersistFailures()}). */
+    public long epochPersistFailures() {
+        return applier.epochPersistFailures();
+    }
     private final LocalConfigStore readStore;
     private final FrameSink sink;
     private final PoisonPillPolicy poisonPolicy;
