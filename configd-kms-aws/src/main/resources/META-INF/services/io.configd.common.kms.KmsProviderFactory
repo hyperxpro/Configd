@@ -1,0 +1,3 @@
+# Registers the AWS KMS provider for ServiceLoader discovery. Selected via
+# configd.raft.encryption.kms.provider=aws-kms when this module's (shaded) jar is on the runtime classpath.
+io.configd.kms.aws.AwsKmsProviderFactory

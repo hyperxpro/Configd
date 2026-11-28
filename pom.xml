@@ -23,6 +23,7 @@
         <module>configd-control-plane-api</module>
         <module>configd-authn-oidc</module>
         <module>configd-kms-vault</module>
+        <module>configd-kms-aws</module>
         <module>configd-testkit</module>
         <module>configd-server</module>
         <module>configd-edge-node</module>
@@ -54,6 +55,8 @@
         <snakeyaml.version>2.4</snakeyaml.version>
         <!-- Nimbus: self-contained for RS256/ES256 JDK verification (no BouncyCastle leak). -->
         <nimbus-jose-jwt.version>10.9</nimbus-jose-jwt.version>
+        <!-- AWS SDK for Java v2, used only by the optional configd-kms-aws module (shaded into its own jar). -->
+        <aws-sdk.version>2.59.11</aws-sdk.version>
     </properties>
 
     <dependencyManagement>
@@ -69,6 +72,13 @@
                 <groupId>org.testcontainers</groupId>
                 <artifactId>testcontainers-bom</artifactId>
                 <version>${testcontainers.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <dependency>
+                <groupId>software.amazon.awssdk</groupId>
+                <artifactId>bom</artifactId>
+                <version>${aws-sdk.version}</version>
                 <type>pom</type>
                 <scope>import</scope>
             </dependency>

@@ -1,0 +1,198 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>io.configd</groupId>
+        <artifactId>configd</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>configd-kms-aws</artifactId>
+
+    <!--
+      OPTIONAL KMS provider module: AWS KMS as a root-key SEAL CUSTODIAN, discovered by ServiceLoader
+      (META-INF/services/io.configd.common.kms.KmsProviderFactory) when its jar is on the runtime classpath and
+      configd.raft.encryption.kms.provider=aws-kms is selected. The core never compile-depends on it.
+
+      Unlike configd-kms-vault (JDK-only, so its thin jar works), this module needs the AWS SDK for Java v2.
+      The runtime image puts every target/*.jar on one flat classpath and has no dependency resolution, so the
+      main artifact is a SHADED jar carrying the SDK (see the shade execution below); configd-common is left
+      out because the host already provides it.
+
+      Only the URLConnection HTTP client is used. The Apache, Apache5 and Netty clients are excluded: the
+      default kms artifact would pull Netty 4.1, while Configd pins Netty 4.2 on the same classpath.
+    -->
+    <dependencies>
+        <dependency>
+            <groupId>io.configd</groupId>
+            <artifactId>configd-common</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>software.amazon.awssdk</groupId>
+            <artifactId>kms</artifactId>
+            <exclusions>
+                <exclusion>
+                    <groupId>software.amazon.awssdk</groupId>
+                    <artifactId>apache-client</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>software.amazon.awssdk</groupId>
+                    <artifactId>apache5-client</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>software.amazon.awssdk</groupId>
+                    <artifactId>netty-nio-client</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+        <!-- On the classpath so the default credential chain can resolve IRSA / web-identity credentials
+             (WebIdentityTokenFileCredentialsProvider loads its STS client reflectively). -->
+        <dependency>
+            <groupId>software.amazon.awssdk</groupId>
+            <artifactId>sts</artifactId>
+            <exclusions>
+                <exclusion>
+                    <groupId>software.amazon.awssdk</groupId>
+                    <artifactId>apache-client</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>software.amazon.awssdk</groupId>
+                    <artifactId>apache5-client</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>software.amazon.awssdk</groupId>
+                    <artifactId>netty-nio-client</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>software.amazon.awssdk</groupId>
+            <artifactId>url-connection-client</artifactId>
+        </dependency>
+
+        <!-- Routes the SDK's slf4j logging into java.util.logging, which is what Configd logs with. Without a
+             binding slf4j falls back to a no-op logger and prints a warning at the first SDK log call. Both are
+             relocated inside the shaded jar, so neither can collide with another slf4j on the flat classpath.
+             Version matches the slf4j-api the SDK declares. -->
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-jdk14</artifactId>
+            <version>1.7.36</version>
+            <scope>runtime</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>io.configd</groupId>
+            <artifactId>configd-common</artifactId>
+            <version>${project.version}</version>
+            <type>test-jar</type>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>testcontainers</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <!-- Needs the shaded jar, which exists only after package: run by the execution below. -->
+                    <excludes>
+                        <exclude>**/AwsKmsShadedJarTest.java</exclude>
+                    </excludes>
+                </configuration>
+                <executions>
+                    <execution>
+                        <id>shaded-jar</id>
+                        <phase>integration-test</phase>
+                        <goals>
+                            <goal>test</goal>
+                        </goals>
+                        <configuration>
+                            <excludes combine.self="override"/>
+                            <includes>
+                                <include>**/AwsKmsShadedJarTest.java</include>
+                            </includes>
+                            <systemPropertyVariables>
+                                <configd.kms.aws.shadedJar>${project.build.directory}/${project.build.finalName}.jar</configd.kms.aws.shadedJar>
+                            </systemPropertyVariables>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <!-- The shipped artifact: self-contained, because the runtime image has no dependency resolution.
+                     Mirrors configd-server's shade setup; configd-common (and its agrona) are excluded because the
+                     host classpath already carries them, and a second copy would shadow the host's SPI types. -->
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-shade-plugin</artifactId>
+                <dependencies>
+                    <!-- Relocation rewrites every class with ASM; shade 3.6.0's ASM cannot read Java 25 (class
+                         file 69). Same pin, same reason, as the spotbugs plugin in the root pom. -->
+                    <dependency>
+                        <groupId>org.ow2.asm</groupId>
+                        <artifactId>asm</artifactId>
+                        <version>9.9.1</version>
+                    </dependency>
+                    <dependency>
+                        <groupId>org.ow2.asm</groupId>
+                        <artifactId>asm-commons</artifactId>
+                        <version>9.9.1</version>
+                    </dependency>
+                </dependencies>
+                <executions>
+                    <execution>
+                        <phase>package</phase>
+                        <goals><goal>shade</goal></goals>
+                        <configuration>
+                            <createDependencyReducedPom>false</createDependencyReducedPom>
+                            <artifactSet>
+                                <excludes>
+                                    <!-- By name: a wildcard on io.configd would also drop this module's own classes. -->
+                                    <exclude>io.configd:configd-common</exclude>
+                                    <exclude>org.agrona:agrona</exclude>
+                                </excludes>
+                            </artifactSet>
+                            <relocations>
+                                <relocation>
+                                    <pattern>org.slf4j</pattern>
+                                    <shadedPattern>io.configd.kms.aws.shaded.org.slf4j</shadedPattern>
+                                </relocation>
+                            </relocations>
+                            <transformers>
+                                <!-- kms and sts both ship META-INF/services/...SdkWarmUpProvider; without merging,
+                                     one silently replaces the other. Also keeps our KmsProviderFactory entry, the
+                                     URLConnection SdkHttpService and the SDK's shaded Jackson JsonFactory. -->
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ApacheNoticeResourceTransformer">
+                                    <addHeader>false</addHeader>
+                                </transformer>
+                            </transformers>
+                            <filters>
+                                <filter>
+                                    <artifact>*:*</artifact>
+                                    <excludes>
+                                        <exclude>META-INF/*.SF</exclude>
+                                        <exclude>META-INF/*.DSA</exclude>
+                                        <exclude>META-INF/*.RSA</exclude>
+                                        <exclude>module-info.class</exclude>
+                                        <exclude>META-INF/versions/*/module-info.class</exclude>
+                                    </excludes>
+                                </filter>
+                            </filters>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+</project>
