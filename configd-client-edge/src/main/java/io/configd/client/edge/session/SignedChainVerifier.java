@@ -2,18 +2,39 @@ package io.configd.client.edge.session;
 
 import io.configd.client.ChainVerificationException;
 import io.configd.client.EpochStore;
+import io.configd.distribution.CommitNotification;
+import io.configd.distribution.wire.ChainAttestation;
 import io.configd.store.ConfigDelta;
 
 import java.security.GeneralSecurityException;
 import java.security.PublicKey;
 import java.security.Signature;
 import java.security.SignatureException;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * Verifies signed delta chain: VERIFY mode (with key, fail-closed on crypto failures, replay detection via
  * epoch monotonic) or TRUST-UNVERIFIED (explicit opt-out, no cryptographic check). Ed25519 verification via
  * signingPayload(); byte-identical to server's ConfigSigner. Single-threaded: reader thread only.
+ *
+ * <p>Two surfaces. The subscribe plane ({@link #verify}/{@link #recordApplied}) checks the leader's own signature
+ * and keeps shard 0's high-water, persisting each advance at once - unchanged. The {@code full_chain_verify} watch
+ * plane ({@link #verifyShardBound}, {@link #verifyBase}, {@link #advance}, {@link #persistEpochs}) checks the
+ * serving node's gid-bound statements (RFC 02 W8-4a / W8-4b) and keeps its high-water per {@code gid}, because
+ * each shard's state machine counts signing epochs independently, at two scopes:
+ * <ul>
+ *   <li>the <b>watch's own</b> high-water ({@link #bindWatchScope}; persisted under the watch's cursor key), which
+ *       every delta must exceed. It is per watch because cursors are: a watch whose cursor lags another's must not
+ *       be held to the other's high-water, or after a restart it would reject its own genuine redelivery;</li>
+ *   <li>the <b>client-wide</b> high-water (the {@link EpochStore}'s per-gid value), which a delta must also exceed
+ *       when it anchors a from-now component - so a fresh watch cannot be started on a captured older delta.</li>
+ * </ul>
+ * Advances are persisted only when the caller says so, after it has persisted the cursor: an epoch durable ahead
+ * of its cursor would make every redelivered delta look like a replay and end the connection on every retry.
  */
 public final class SignedChainVerifier {
 
@@ -22,13 +43,20 @@ public final class SignedChainVerifier {
     private final boolean verify;
     private final PublicKey key;
     private final EpochStore epochStore;
-    private long highestSeenEpoch;
+    private final Map<Integer, Long> highWater = new HashMap<>();
+    private final Set<Integer> unpersisted = new LinkedHashSet<>();
+    private final Map<Integer, Long> watchHighWater = new HashMap<>();
+    private final Set<Integer> watchUnpersisted = new LinkedHashSet<>();
+    /** The cursor persistence key of the one watch this verifier serves, or null if that watch is not persisted. */
+    private String watchScope;
 
     private SignedChainVerifier(boolean verify, PublicKey key, EpochStore epochStore) {
         this.verify = verify;
         this.key = key;
         this.epochStore = epochStore;
-        this.highestSeenEpoch = verify ? epochStore.load() : 0L;
+        if (verify) {
+            highWater.put(0, epochStore.load());
+        }
     }
 
     public static SignedChainVerifier verifying(PublicKey leaderKey, EpochStore epochStore) {
@@ -66,6 +94,7 @@ public final class SignedChainVerifier {
                     "delta signature verification failed [" + delta.fromVersion() + "->" + delta.toVersion()
                             + "]");
         }
+        long highestSeenEpoch = highestSeenEpoch(0);
         if (delta.epoch() <= highestSeenEpoch) {
             throw new ChainVerificationException(
                     "epoch replay rejected [" + delta.fromVersion() + "->" + delta.toVersion() + "]: epoch "
@@ -78,14 +107,136 @@ public final class SignedChainVerifier {
         if (!verify) {
             return;
         }
-        if (delta.epoch() > highestSeenEpoch) {
-            highestSeenEpoch = delta.epoch();
-            epochStore.save(highestSeenEpoch);
+        if (delta.epoch() > highestSeenEpoch(0)) {
+            highWater.put(0, delta.epoch());
+            epochStore.save(delta.epoch());
         }
     }
 
     public long highestSeenEpoch() {
-        return highestSeenEpoch;
+        return highestSeenEpoch(0);
+    }
+
+    /** Shard {@code gid}'s in-memory high-water (loaded from the {@link EpochStore} on first use). */
+    public long highestSeenEpoch(int gid) {
+        Long v = highWater.get(gid);
+        if (v != null) {
+            return v;
+        }
+        long loaded;
+        try {
+            loaded = verify ? epochStore.load(gid) : 0L;
+        } catch (RuntimeException e) {
+            throw new ChainVerificationException("cannot load the epoch high-water of shard "
+                    + Integer.toUnsignedString(gid) + ": " + e.getMessage(), e);
+        }
+        highWater.put(gid, loaded);
+        return loaded;
+    }
+
+    /**
+     * Binds this verifier to one full_chain_verify watch's cursor persistence key, under which its own per-gid
+     * high-water is persisted ({@code null}: the watch is not persisted, so its high-water lives only in memory).
+     */
+    public void bindWatchScope(String watchKey) {
+        this.watchScope = watchKey;
+    }
+
+    /** The bound watch's own high-water for shard {@code gid} (loaded on first use when the watch is persisted). */
+    public long watchHighWater(int gid) {
+        Long v = watchHighWater.get(gid);
+        if (v != null) {
+            return v;
+        }
+        long loaded;
+        try {
+            loaded = (verify && watchScope != null) ? epochStore.load(watchScope, gid) : 0L;
+        } catch (RuntimeException e) {
+            throw new ChainVerificationException("cannot load the watch's epoch high-water of shard "
+                    + Integer.toUnsignedString(gid) + ": " + e.getMessage(), e);
+        }
+        watchHighWater.put(gid, loaded);
+        return loaded;
+    }
+
+    /**
+     * Verifies one delta forwarded under WATCH_CREATE bit4 (W8-4a): a signature exists, the signing epoch is
+     * positive and above the watch's high-water for {@code gid} (and, when the delta {@code anchors} a from-now
+     * component, above the client-wide high-water too), and the serving node's signature covers
+     * {@link ChainAttestation#shardBoundPayload} for exactly this {@code gid} and {@code topologyEpoch}. Does not
+     * advance the high-water ({@link #advance} does, once the caller has also checked contiguity).
+     */
+    public void verifyShardBound(int gid, long topologyEpoch, CommitNotification notification, boolean anchors) {
+        requireVerifying();
+        ConfigDelta delta = notification.delta();
+        String where = "[shard " + Integer.toUnsignedString(gid) + " " + delta.fromVersion() + "->"
+                + delta.toVersion() + "]";
+        byte[] signature = delta.signature();
+        if (signature == null) {
+            throw new ChainVerificationException("unsigned delta rejected " + where);
+        }
+        if (delta.epoch() == 0L) {
+            throw new ChainVerificationException("delta with signing epoch 0 rejected " + where);
+        }
+        byte[] payload = ChainAttestation.shardBoundPayload(gid, topologyEpoch,
+                notification.commitTimestampMillis(), delta);
+        if (!ed25519Verify(payload, signature)) {
+            throw new ChainVerificationException("shard-bound delta signature verification failed " + where);
+        }
+        long hw = anchors ? Math.max(watchHighWater(gid), highestSeenEpoch(gid)) : watchHighWater(gid);
+        if (delta.epoch() <= hw) {
+            throw new ChainVerificationException("epoch replay rejected " + where + ": epoch " + delta.epoch()
+                    + " <= highest-seen " + hw);
+        }
+    }
+
+    /** Verifies a base attestation (W8-4b) over the SHA-256 of the snapshot body prefix it attests. */
+    public void verifyBase(ChainAttestation.BaseAttestation attestation, byte[] bodyDigest) {
+        requireVerifying();
+        if (!ed25519Verify(attestation.signingPayload(bodyDigest), attestation.signature())) {
+            throw new ChainVerificationException("base attestation signature verification failed for shard "
+                    + Integer.toUnsignedString(attestation.gid()) + " at seq " + attestation.snapshotSeq());
+        }
+    }
+
+    /** Raises shard {@code gid}'s watch and client-wide high-water; durable only after {@link #persistEpochs}. */
+    public void advance(int gid, long epoch) {
+        requireVerifying();
+        if (epoch > watchHighWater(gid)) {
+            watchHighWater.put(gid, epoch);
+            if (watchScope != null) {
+                watchUnpersisted.add(gid);
+            }
+        }
+        if (epoch > highestSeenEpoch(gid)) {
+            highWater.put(gid, epoch);
+            unpersisted.add(gid);
+        }
+    }
+
+    /**
+     * Persists every high-water raised by {@link #advance} since the last call - the watch's own first, then the
+     * client-wide one. Call after the cursor is saved.
+     */
+    public void persistEpochs() {
+        if (!verify) {
+            return;
+        }
+        for (Integer gid : watchUnpersisted) {
+            epochStore.save(watchScope, gid, watchHighWater.get(gid));
+        }
+        watchUnpersisted.clear();
+        for (Integer gid : unpersisted) {
+            epochStore.save(gid, highWater.get(gid));
+        }
+        unpersisted.clear();
+    }
+
+    private void requireVerifying() {
+        if (!verify) {
+            throw new ChainVerificationException(
+                    "full_chain_verify requires VERIFY mode: no leader key is configured");
+        }
     }
 
     private boolean ed25519Verify(byte[] data, byte[] signature) {

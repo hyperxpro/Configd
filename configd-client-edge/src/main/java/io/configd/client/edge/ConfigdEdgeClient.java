@@ -158,10 +158,18 @@ public final class ConfigdEdgeClient implements AutoCloseable {
         if (closed.get()) {
             throw new IllegalStateException("client is closed");
         }
-        // full_chain_verify streams the verbatim signed chain — the client verifies (VERIFY mode required);
-        // the default trusted-edge mode receives pre-verified, pre-filtered WATCH_EVENTs and needs no verifier.
+        // full_chain_verify streams the signed chain — the client verifies (VERIFY mode required, W8-4a); the
+        // default trusted-edge mode receives pre-verified, pre-filtered WATCH_EVENTs and needs no verifier.
         SignedChainVerifier verifier = target.fullChainVerify()
                 ? buildVerifier() : SignedChainVerifier.trustUnverified();
+        if (target.fullChainVerify() && !verifier.isVerifying()) {
+            throw new IllegalStateException("a full_chain_verify watch verifies the signed chain itself: configure "
+                    + "verifyWith(leaderKey); trustUnverified() cannot serve it (W8-4a)");
+        }
+        if (target.fullChainVerify() && options.shareConnectionOf().isPresent()) {
+            throw new IllegalStateException("a full_chain_verify watch needs its own connection (W8-4a): the "
+                    + "serving node streams that connection's whole signed chain to it");
+        }
         String cursorKey = options.persistenceKey().orElse(null);
         WatchSession ws = new WatchSession(target, verifier, config.limits(),
                 config.cursorStore(), cursorKey, options.resumeFrom());
@@ -194,6 +202,9 @@ public final class ConfigdEdgeClient implements AutoCloseable {
         if (!options.isFromNow()) {
             throw new IllegalStateException("a cursored or persisted watch cannot share a connection (W8-6a): it "
                     + "needs independent resume, which a shared drain cannot honour (F10-1b) — give it its own watch()");
+        }
+        if (host.session().fullChainVerify()) {
+            throw new IllegalStateException("cannot share the connection of a full_chain_verify watch (W8-4a)");
         }
         if (!host.fromNow()) {
             throw new IllegalStateException("cannot share the connection of a cursored or persisted watch: only "

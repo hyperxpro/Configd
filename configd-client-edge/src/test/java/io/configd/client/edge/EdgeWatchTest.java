@@ -242,13 +242,15 @@ class EdgeWatchTest {
     @Test
     void fullChainVerifyVerifiesAndFiltersLocally() throws Exception {
         java.security.KeyPair leader = StreamFixtures.ed25519();
-        io.configd.store.ConfigDelta matching = StreamFixtures.signedPut(leader, 0, 1, 1, "/watched", "yes");
-        io.configd.store.ConfigDelta other = StreamFixtures.signedPut(leader, 1, 2, 2, "/other", "no");
+        io.configd.distribution.CommitNotification matching =
+                StreamFixtures.shardPut(leader, 0, 0, 1, 1, "/watched", "yes");
+        io.configd.distribution.CommitNotification other =
+                StreamFixtures.shardPut(leader, 0, 1, 2, 2, "/other", "no");
         try (MockEdgeServer server = MockEdgeServer.startPlaintext(conn -> {
             long wid = ((EdgeFrame.WatchCreate) conn.readFrame()).watchId();
             w(conn, new EdgeFrame.WatchCreated(wid, List.of(new EdgeFrame.ShardMode(0, 0, EdgeFrame.Mode.TAIL))));
-            w(conn, StreamFixtures.notify(1, 100, matching));
-            w(conn, StreamFixtures.notify(2, 100, other));    // filtered out locally (not under /watched)
+            w(conn, StreamFixtures.notifyOf(matching)); // shard-bound signed chain (W8-4a)
+            w(conn, StreamFixtures.notifyOf(other));    // filtered out locally (not under /watched)
             conn.parkUntilClosed();
         })) {
             ConfigdClientConfig config = ConfigdClientConfig.builder()

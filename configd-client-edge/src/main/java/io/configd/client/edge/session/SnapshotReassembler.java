@@ -75,6 +75,21 @@ public final class SnapshotReassembler {
     }
 
     public ConfigSnapshot end(EdgeFrame.SnapshotEnd e) {
+        byte[] body = endBody(e);
+        try {
+            return EdgeSnapshotCodec.deserialize(body);     // bounds-checked entry decode
+        } catch (RuntimeException decodeFailure) {
+            throw new GapUnrecoverableException(
+                    "snapshot body failed to decode — discarding, will re-bootstrap: "
+                            + decodeFailure.getMessage());
+        }
+    }
+
+    /**
+     * Completes the transfer with the same structural checks as {@link #end} but returns the reassembled body
+     * bytes undecoded, for a caller that must also parse and authenticate the body's trailer (W8-4b).
+     */
+    public byte[] endBody(EdgeFrame.SnapshotEnd e) {
         if (!inProgress) {
             throw new ProtocolViolationException("SNAPSHOT_END received outside a snapshot transfer");
         }
@@ -87,17 +102,13 @@ public final class SnapshotReassembler {
                 throw new GapUnrecoverableException("snapshot length mismatch: reassembled " + accumulatedBytes
                         + " bytes, declared " + declaredTotalBytes + " — discarding, will re-bootstrap");
             }
-            byte[] body;
-            ConfigSnapshot snapshot;
             try {
-                body = EdgeSnapshotCodec.reassemble(chunks);        // verifies contiguous indices 0..n-1
-                snapshot = EdgeSnapshotCodec.deserialize(body);     // bounds-checked entry decode
+                return EdgeSnapshotCodec.reassemble(chunks);        // verifies contiguous indices 0..n-1
             } catch (RuntimeException decodeFailure) {
                 throw new GapUnrecoverableException(
                         "snapshot body failed to decode — discarding, will re-bootstrap: "
                                 + decodeFailure.getMessage());
             }
-            return snapshot;
         } finally {
             reset();
         }

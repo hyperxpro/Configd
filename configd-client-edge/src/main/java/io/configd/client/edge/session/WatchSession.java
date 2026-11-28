@@ -1,14 +1,18 @@
 package io.configd.client.edge.session;
 
+import io.configd.client.ChainVerificationException;
 import io.configd.client.ConfigdException;
 import io.configd.client.CursorStore;
+import io.configd.client.UnavailableException;
 import io.configd.client.edge.ConfigChange;
 import io.configd.client.edge.InboundFrameHandler;
 import io.configd.client.edge.WatchEvent;
 import io.configd.client.edge.WatchTarget;
 import io.configd.distribution.CommitNotification;
+import io.configd.distribution.wire.ChainAttestation;
 import io.configd.distribution.wire.EdgeFrame;
 import io.configd.distribution.wire.EdgeFrameCodec;
+import io.configd.distribution.wire.EdgeSnapshotCodec;
 import io.configd.distribution.wire.WatchCursor;
 import io.configd.store.ConfigDelta;
 import io.configd.store.ConfigMutation;
@@ -30,6 +34,14 @@ import java.util.concurrent.atomic.AtomicReference;
 /**
  * Watch state machine over one connection: one watch_id, potentially multi-shard. Driver merge: dedup by
  * (gid,S), advance per-shard cursors, per-key/per-shard-ordered events only. Request(n) backpressure.
+ *
+ * <p><b>full_chain_verify</b> (RFC 02 W8-4a / W8-4b) is a separate, fail-closed state machine: the watch always
+ * negotiates {@code signed_base} (bit3) and {@code shard_bound} (bit4) and accepts only (a) {@code NOTIFY} deltas
+ * whose shard-bound signature verifies, which advance {@code cursor[gid]} by their signed {@code toVersion} and
+ * must link to it ({@code fromVersion == cursor[gid]}), and (b) catch-up snapshots whose base attestation
+ * verifies. {@code WATCH_EVENT} and an unattested snapshot are terminal {@link ChainVerificationException}s;
+ * {@code WATCH_PROGRESS} never moves the cursor (it is unsigned). A redelivered delta ({@code S <= cursor[gid]})
+ * is dropped before any check. The cursor is persisted before the epoch high-water.
  */
 public final class WatchSession implements InboundFrameHandler, Flow.Publisher<WatchEvent> {
 
@@ -52,6 +64,14 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
     private volatile java.util.function.LongConsumer onWatchIdAssigned = id -> {
     };
     private volatile boolean resetCursorOnConnect;
+
+    private final boolean fullChain;
+    /** The flags sent on the current connection's WATCH_CREATE (reader-thread read after onConnected). */
+    private volatile int negotiatedFlags;
+    /** The topology epoch of the cursor sent on the current connection (binds the W8-4a/W8-4b signatures). */
+    private volatile long topologyEpoch = WatchCursor.INITIAL_TOPOLOGY_EPOCH;
+    /** Reader-thread-only: WATCH_CREATED seen on the current connection. */
+    private boolean createdOnConnection;
 
     private final ConcurrentHashMap<Integer, Long> cursor = new ConcurrentHashMap<>();
     private final Map<Integer, SnapshotReassembler> catchUp = new ConcurrentHashMap<>();
@@ -77,9 +97,33 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
         this.cursorStore = cursorStore;
         this.cursorKey = cursorKey;
         this.demand = Long.MAX_VALUE; // unbounded until a reactive subscriber takes control
-        // Seed the cursor: an explicit resume, else the persisted cursor, else from-now (empty).
-        WatchCursor start = resumeFrom.orElseGet(() ->
-                cursorKey == null ? WatchCursor.fromNow() : cursorStore.load(cursorKey).orElse(WatchCursor.fromNow()));
+        this.fullChain = target.fullChainVerify();
+        if (fullChain && !verifier.isVerifying()) {
+            throw new IllegalArgumentException(
+                    "a full_chain_verify watch requires a verifying SignedChainVerifier (configure verifyWith)");
+        }
+        if (fullChain) {
+            verifier.bindWatchScope(cursorKey);
+        }
+        // Seed the cursor: an explicit resume, else the persisted cursor, else from-now (empty). A persisted
+        // cursor that exists but cannot be read is NOT from-now: resuming at "now" would silently skip every change
+        // since the last durable save, so the watch re-bootstraps with a (signed, in verify mode) snapshot.
+        WatchCursor start;
+        if (resumeFrom.isPresent()) {
+            start = resumeFrom.get();
+        } else if (cursorKey == null) {
+            start = WatchCursor.fromNow();
+        } else {
+            CursorStore.Loaded loaded = cursorStore.loadChecked(cursorKey);
+            switch (loaded.status()) {
+                case PRESENT -> start = loaded.cursor();
+                case UNREADABLE -> {
+                    forceRebootstrap = true;
+                    start = WatchCursor.fromNow();
+                }
+                default -> start = WatchCursor.fromNow();
+            }
+        }
         for (WatchCursor.Component c : start.components()) {
             cursor.put(c.gid(), c.s());
         }
@@ -116,6 +160,11 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
 
     public long watchId() {
         return watchId;
+    }
+
+    /** True iff this is a full_chain_verify watch (W8-4a), which never shares a connection. */
+    public boolean fullChainVerify() {
+        return fullChain;
     }
 
     public void close() {
@@ -239,6 +288,10 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
         this.watchId = watchIdMinter.getAsLong();
         onWatchIdAssigned.accept(watchId); // register for demux BEFORE sending, so the reply routes race-free
         int flags = target.flagBits();
+        if (fullChain) {
+            // Always: any catch-up (initial, gap or demotion) must be attested, and every delta gid-bound.
+            flags |= EdgeFrame.WATCH_FLAG_SIGNED_BASE | EdgeFrame.WATCH_FLAG_SHARD_BOUND;
+        }
         WatchCursor resume;
         if (forceRebootstrap) {
             // Re-bootstrap: drop the cursor, ask for a fresh snapshot + tail (the watch-plane-native recovery).
@@ -254,6 +307,9 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
         } else {
             resume = buildCursor();
         }
+        this.negotiatedFlags = flags;
+        this.topologyEpoch = resume.topologyEpoch();
+        this.createdOnConnection = false;
         EdgeFrame.WatchCreate create = new EdgeFrame.WatchCreate(
                 watchId, target.scope(), target.targetKindByte(), target.pathBytes(), resume, flags);
         try {
@@ -267,6 +323,10 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
     @Override
     public void onFrame(EdgeFrame frame) {
         try {
+            if (fullChain) {
+                onFullChainFrame(frame);
+                return;
+            }
             switch (frame) {
                 case EdgeFrame.WatchCreated wc -> handleWatchCreated(wc);
                 case EdgeFrame.WatchEvent we -> handleWatchEvent(we);
@@ -276,13 +336,72 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
                 case EdgeFrame.WatchSnapshotChunk c -> reassemblerFor(c.gid()).chunk(
                         new EdgeFrame.SnapshotChunk(c.index(), c.bytes()));
                 case EdgeFrame.WatchSnapshotEnd e -> handleWatchSnapshotEnd(e);
-                case EdgeFrame.Notify n -> handleFullChainNotify(n); // full_chain_verify mode
                 default -> {
-                    // Other frames (SUBSCRIBE_OK etc.) do not belong to the watch plane; ignore benignly.
+                    // Other frames (SUBSCRIBE_OK, a NOTIFY outside full_chain_verify, ...) do not belong to the
+                    // trusted-edge watch plane; ignore benignly.
                 }
             }
         } catch (ConfigdException fatal) {
             onWatchTerminal.accept(fatal);
+        }
+    }
+
+    /** The full_chain_verify dispatch (W8-4a): everything not provably from the key holder is refused. */
+    private void onFullChainFrame(EdgeFrame frame) {
+        switch (frame) {
+            case EdgeFrame.WatchCreated wc -> {
+                for (EdgeFrame.ShardMode sm : wc.shards()) {
+                    if (sm.mode() == EdgeFrame.Mode.SNAPSHOT_FIRST
+                            && (negotiatedFlags & EdgeFrame.WATCH_FLAG_SIGNED_BASE) == 0) {
+                        throw new ChainVerificationException("SNAPSHOT_FIRST for shard "
+                                + Integer.toUnsignedString(sm.gid()) + " without a negotiated signed base");
+                    }
+                }
+                createdOnConnection = true;
+                handleWatchCreated(wc);
+            }
+            case EdgeFrame.WatchEvent we -> throw new ChainVerificationException(
+                    "WATCH_EVENT on a full_chain_verify watch (shard " + Integer.toUnsignedString(we.gid())
+                            + ", S " + we.s() + "): an unsigned, edge-filtered event is not accepted in this mode");
+            case EdgeFrame.WatchProgress ignored -> {
+                // Unsigned: advancing cursor[gid] on it would let an intermediary make the next genuine deltas
+                // look redelivered and be dropped. Every commit arrives as a signed delta, so nothing is lost.
+            }
+            case EdgeFrame.WatchSnapshotBegin b -> {
+                requireSignedBaseFor(b.gid(), "WATCH_SNAPSHOT_BEGIN");
+                reassemblerFor(b.gid()).begin(new EdgeFrame.SnapshotBegin(b.snapshotSeq(), b.chunkCount(),
+                        b.totalBytes()));
+            }
+            case EdgeFrame.WatchSnapshotChunk c -> {
+                requireSignedBaseFor(c.gid(), "WATCH_SNAPSHOT_CHUNK");
+                reassemblerFor(c.gid()).chunk(new EdgeFrame.SnapshotChunk(c.index(), c.bytes()));
+            }
+            case EdgeFrame.WatchSnapshotEnd e -> {
+                requireSignedBaseFor(e.gid(), "WATCH_SNAPSHOT_END");
+                handleSignedBaseEnd(e);
+            }
+            case EdgeFrame.Notify n -> handleFullChainNotify(n);
+            default -> {
+                // SUBSCRIBE_OK etc. do not belong to the watch plane; ignore benignly.
+            }
+        }
+    }
+
+    private void requireSignedBaseFor(int gid, String frameName) {
+        if ((negotiatedFlags & EdgeFrame.WATCH_FLAG_SIGNED_BASE) == 0) {
+            throw new ChainVerificationException(frameName + " on a full_chain_verify watch that did not negotiate "
+                    + "signed_base: an unauthenticated base state is not accepted");
+        }
+        requireCovered(gid, frameName);
+    }
+
+    private void requireCovered(int gid, String what) {
+        if (!createdOnConnection) {
+            throw new ChainVerificationException(what + " before WATCH_CREATED");
+        }
+        if (!cursor.containsKey(gid)) {
+            throw new ChainVerificationException(what + " for shard " + Integer.toUnsignedString(gid)
+                    + ", which this watch does not cover");
         }
     }
 
@@ -377,28 +496,122 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
         ackAndPersist();
     }
 
+    /**
+     * W8-4a, per delta: drop a redelivery ({@code S <= cursor[gid]}) before any check, so a crash between the
+     * cursor and epoch saves can never turn a resume into a replay reject; then verify the gid-bound signature and
+     * epoch, require the unsigned {@code seq} to equal the signed {@code toVersion} and {@code fromVersion} to equal
+     * {@code cursor[gid]} (a component still at 0 on a watch that did not request a base is from-now and is
+     * anchored by its first verified delta), and only then advance the cursor by {@code toVersion}. Progress is persisted cursor-first even when a later delta in the
+     * batch is rejected.
+     */
     private void handleFullChainNotify(EdgeFrame.Notify n) {
-        for (CommitNotification notification : n.notifications()) {
-            ConfigDelta delta = notification.delta();
-            verifier.verify(delta); // ChainVerificationException → failConnection (fail-closed)
-            verifier.recordApplied(delta);
-            List<ConfigChange> matching = new ArrayList<>();
-            for (ConfigMutation m : delta.mutations()) {
-                if (!target.matches(m.key())) {
-                    continue;
+        boolean advanced = false;
+        try {
+            for (CommitNotification notification : n.notifications()) {
+                ConfigDelta delta = notification.delta();
+                if (!ChainAttestation.isShardHintNonce(delta.nonce())) {
+                    throw new ChainVerificationException("delta [" + delta.fromVersion() + "->" + delta.toVersion()
+                            + "] is not shard-bound: a full_chain_verify watch requires the serving node's "
+                            + "gid-bound signature (shard_bound)");
                 }
-                matching.add(switch (m) {
-                    case ConfigMutation.Put put -> ConfigChange.put(put.key(), put.valueUnsafe(), delta.toVersion());
-                    case ConfigMutation.Delete del -> ConfigChange.delete(del.key(), delta.toVersion());
-                });
+                int gid = ChainAttestation.shardHintGid(delta.nonce());
+                requireCovered(gid, "NOTIFY");
+                long known = cursor.get(gid);
+                if (notification.seq() <= known) {
+                    continue; // at-least-once redelivery (W6-1)
+                }
+                // Only a pure from-now component may be anchored by a delta. Once a base was requested the shard
+                // starts at the attested base (or at version 0 if it is empty), so a delta cannot stand in for it.
+                boolean anchoring = known == 0L
+                        && (negotiatedFlags & EdgeFrame.WATCH_FLAG_WITH_INITIAL_SNAPSHOT) == 0;
+                verifier.verifyShardBound(gid, topologyEpoch, notification, anchoring);
+                if (delta.toVersion() != notification.seq()) {
+                    throw new ChainVerificationException("NOTIFY seq " + notification.seq()
+                            + " disagrees with the signed toVersion " + delta.toVersion());
+                }
+                if (!anchoring && delta.fromVersion() != known) {
+                    throw new ChainVerificationException("delta [" + delta.fromVersion() + "->" + delta.toVersion()
+                            + "] does not link to cursor " + known + " of shard " + Integer.toUnsignedString(gid));
+                }
+                verifier.advance(gid, delta.epoch());
+                cursor.put(gid, delta.toVersion());
+                advanced = true;
+                List<ConfigChange> matching = new ArrayList<>();
+                for (ConfigMutation m : delta.mutations()) {
+                    if (!target.matches(m.key())) {
+                        continue;
+                    }
+                    matching.add(switch (m) {
+                        case ConfigMutation.Put put ->
+                                ConfigChange.put(put.key(), put.valueUnsafe(), delta.toVersion());
+                        case ConfigMutation.Delete del -> ConfigChange.delete(del.key(), delta.toVersion());
+                    });
+                }
+                if (!matching.isEmpty()) {
+                    emit(new WatchEvent(gid, delta.toVersion(), notification.commitTimestampMillis(), matching));
+                }
             }
-            // The full-chain plane is single-group today (gid 0); the notification seq is the applied S.
-            cursor.merge(0, notification.seq(), Math::max);
-            if (!matching.isEmpty()) {
-                emit(new WatchEvent(0, notification.seq(), notification.commitTimestampMillis(), matching));
+        } finally {
+            if (advanced) {
+                persistCursorThenEpochs();
             }
         }
+    }
+
+    /**
+     * W8-4b: a catch-up snapshot on a full_chain_verify watch is accepted only with a base attestation whose
+     * signature verifies and whose (gid, topologyEpoch, snapshotSeq) are exactly this substream's. A base older than
+     * the cursor is discarded (never regress). The snapshot is whole-shard (match-all); the target filters locally.
+     */
+    private void handleSignedBaseEnd(EdgeFrame.WatchSnapshotEnd e) {
+        SnapshotReassembler r = reassemblerFor(e.gid());
+        long beginSeq = r.snapshotSeq();
+        byte[] body = r.endBody(new EdgeFrame.SnapshotEnd(e.snapshotSeq())); // structural failure -> re-bootstrap
+        catchUp.remove(e.gid());
+        EdgeSnapshotCodec.Parsed parsed;
+        try {
+            parsed = EdgeSnapshotCodec.deserializeWithTrailer(body);
+        } catch (IllegalArgumentException malformed) {
+            throw new ChainVerificationException("attested snapshot body of shard "
+                    + Integer.toUnsignedString(e.gid()) + " is malformed: " + malformed.getMessage(), malformed);
+        }
+        ChainAttestation.BaseAttestation a = parsed.baseAttestation();
+        String where = "shard " + Integer.toUnsignedString(e.gid()) + " seq " + e.snapshotSeq();
+        if (a == null) {
+            throw new ChainVerificationException("snapshot for " + where + " carries no base attestation");
+        }
+        if (a.gid() != e.gid() || a.topologyEpoch() != topologyEpoch || a.snapshotSeq() != e.snapshotSeq()
+                || beginSeq != e.snapshotSeq() || parsed.snapshot().version() != e.snapshotSeq()) {
+            throw new ChainVerificationException("base attestation " + a + " does not describe " + where
+                    + " (begin seq " + beginSeq + ", body seq " + parsed.snapshot().version()
+                    + ", topology epoch " + topologyEpoch + ")");
+        }
+        verifier.verifyBase(a, ChainAttestation.sha256Prefix(body, parsed.trailerStart()));
+        long seq = e.snapshotSeq();
+        if (seq < cursor.get(e.gid())) {
+            return; // an older (genuine) base: never regress
+        }
+        cursor.put(e.gid(), seq);
+        verifier.advance(e.gid(), a.signingEpoch());
+        List<ConfigChange> changes = new ArrayList<>();
+        parsed.snapshot().data().forEach((key, vv) -> {
+            if (target.matches(key)) {
+                changes.add(ConfigChange.put(key, vv.valueUnsafe(), seq));
+            }
+        });
+        if (!changes.isEmpty()) {
+            emit(new WatchEvent(e.gid(), seq, a.commitTimestampMillis(), changes));
+        }
+        persistCursorThenEpochs();
+    }
+
+    private void persistCursorThenEpochs() {
         ackAndPersist();
+        try {
+            verifier.persistEpochs();
+        } catch (RuntimeException e) {
+            throw new UnavailableException("failed to persist the epoch high-water: " + e.getMessage(), e);
+        }
     }
 
     private SnapshotReassembler reassemblerFor(int gid) {
@@ -450,7 +663,11 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
             }
         }
         if (cursorKey != null) {
-            cursorStore.save(cursorKey, buildCursor());
+            try {
+                cursorStore.save(cursorKey, buildCursor());
+            } catch (RuntimeException e) {
+                throw new UnavailableException("failed to persist the watch cursor: " + e.getMessage(), e);
+            }
         }
     }
 

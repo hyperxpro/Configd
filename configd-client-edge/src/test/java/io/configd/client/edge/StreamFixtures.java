@@ -1,6 +1,7 @@
 package io.configd.client.edge;
 
 import io.configd.distribution.CommitNotification;
+import io.configd.distribution.wire.ChainAttestation;
 import io.configd.distribution.wire.EdgeFrame;
 import io.configd.distribution.wire.EdgeSnapshotCodec;
 import io.configd.store.ConfigDelta;
@@ -90,6 +91,61 @@ final class StreamFixtures {
         }
         frames.add(new EdgeFrame.WatchSnapshotEnd(watchId, gid, seq));
         return frames;
+    }
+
+    /**
+     * A serving-node re-signed delta for a {@code shard_bound} full_chain_verify watch (RFC 02 W8-4a), byte-identical
+     * to the server's {@code WatchMultiplexSink}: the gid hint nonce plus a signature over the gid-bound payload.
+     */
+    static CommitNotification shardBound(KeyPair signer, int gid, long topologyEpoch, long seq, long commitTs,
+                                         ConfigDelta delta) throws Exception {
+        byte[] sig = sign(signer.getPrivate(),
+                ChainAttestation.shardBoundPayload(gid, topologyEpoch, commitTs, delta));
+        return new CommitNotification(seq, commitTs, ChainAttestation.shardBound(gid, delta, sig));
+    }
+
+    /** A shard-bound {@code PUT key=value} at {@code from -> to} (seq {@code to}) for {@code gid}, topology epoch 1. */
+    static CommitNotification shardPut(KeyPair signer, int gid, long from, long to, long epoch, String key,
+                                       String value) throws Exception {
+        ConfigDelta delta = new ConfigDelta(from, to,
+                List.of(new ConfigMutation.Put(key, value.getBytes(StandardCharsets.UTF_8))), null, epoch,
+                new byte[0]);
+        return shardBound(signer, gid, 1L, to, 100L, delta);
+    }
+
+    static EdgeFrame.Notify notifyOf(CommitNotification... notifications) {
+        return new EdgeFrame.Notify(List.of(notifications));
+    }
+
+    /** A {@code WATCH_SNAPSHOT_*} substream whose body carries a valid W8-4b base attestation (topology epoch 1). */
+    static List<EdgeFrame> attestedWatchSnapshotFrames(KeyPair signer, long watchId, int gid, long seq,
+                                                       long signingEpoch, Map<String, String> entries,
+                                                       int chunkBytes) throws Exception {
+        byte[] body = EdgeSnapshotCodec.serialize(snapshotOf(seq, entries));
+        byte[] payload = ChainAttestation.BaseAttestation.signingPayload(gid, 1L, seq, signingEpoch, 100L,
+                ChainAttestation.sha256Prefix(body, body.length));
+        byte[] full = EdgeSnapshotCodec.appendBaseAttestation(body, new ChainAttestation.BaseAttestation(
+                gid, 1L, seq, signingEpoch, 100L, sign(signer.getPrivate(), payload)));
+        return watchSnapshotFramesOf(watchId, gid, seq, full, chunkBytes);
+    }
+
+    static List<EdgeFrame> watchSnapshotFramesOf(long watchId, int gid, long seq, byte[] body, int chunkBytes) {
+        List<EdgeFrame.SnapshotChunk> chunks = EdgeSnapshotCodec.chunk(body, chunkBytes);
+        List<EdgeFrame> frames = new ArrayList<>();
+        frames.add(new EdgeFrame.WatchSnapshotBegin(watchId, gid, seq, chunks.size(), body.length));
+        for (EdgeFrame.SnapshotChunk c : chunks) {
+            frames.add(new EdgeFrame.WatchSnapshotChunk(watchId, gid, c.index(), c.bytes()));
+        }
+        frames.add(new EdgeFrame.WatchSnapshotEnd(watchId, gid, seq));
+        return frames;
+    }
+
+    static ConfigSnapshot snapshotOf(long seq, Map<String, String> entries) {
+        HamtMap<String, VersionedValue> data = HamtMap.empty();
+        for (Map.Entry<String, String> e : entries.entrySet()) {
+            data = data.put(e.getKey(), new VersionedValue(e.getValue().getBytes(StandardCharsets.UTF_8), seq, 0L));
+        }
+        return new ConfigSnapshot(data, seq, 0L);
     }
 
     static Map<String, String> entries(String... kv) {
