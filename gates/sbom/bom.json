@@ -3847,6 +3847,880 @@
     },
     {
       "type" : "library",
+      "bom-ref" : "pkg:maven/io.configd/configd-kms-azure@0.1.0-SNAPSHOT?type=jar",
+      "group" : "io.configd",
+      "name" : "configd-kms-azure",
+      "version" : "0.1.0-SNAPSHOT",
+      "licenses" : [ ],
+      "purl" : "pkg:maven/io.configd/configd-kms-azure@0.1.0-SNAPSHOT?type=jar"
+    },
+    {
+      "type" : "library",
+      "bom-ref" : "pkg:maven/com.azure/azure-security-keyvault-keys@4.12.1?type=jar",
+      "publisher" : "Microsoft Corporation",
+      "group" : "com.azure",
+      "name" : "azure-security-keyvault-keys",
+      "version" : "4.12.1",
+      "description" : "This module contains client library for Microsoft Azure KeyVault Keys.",
+      "scope" : "required",
+      "hashes" : [
+        {
+          "alg" : "MD5",
+          "content" : "1eec112e708d186bd219def296891633"
+        },
+        {
+          "alg" : "SHA-1",
+          "content" : "b6a22e7948437481b3740b814db4a267689090f8"
+        },
+        {
+          "alg" : "SHA-256",
+          "content" : "cef43e31d786de0d9aebbacd7afe598220399e2b77658f95bd1e67720d4c3d4f"
+        },
+        {
+          "alg" : "SHA-512",
+          "content" : "eecc2e33c5c0e43167e28e691bd7d1987e409c8f446e68da8abe7ca0aa93f7fa07f281e9b2e1c2143816013932a73e9ee8bed3b3f5cd130bc9c8c0194043469d"
+        },
+        {
+          "alg" : "SHA-384",
+          "content" : "11a943142e82094941adc6422e1d7676df9b023181e82dfef5ce81313cfb2ffdfc72389e6dd259b6e5377ee77d05ebea"
+        },
+        {
+          "alg" : "SHA3-384",
+          "content" : "39038c73712148a9891286d8e5b551879a21d7ee26576db0f0d3b74d660061847ce458597d1b0827964f931e712778dc"
+        },
+        {
+          "alg" : "SHA3-256",
+          "content" : "23de1aa050fb61a05d2a135ba0e4d3bd63043af95548236b1478ff483d3b2bb3"
+        },
+        {
+          "alg" : "SHA3-512",
+          "content" : "fb731dd26e4b41fad457ff39bbe05ffb5a52f96c25df8e44d8d2011bc137fa544e6bde192df2695dfcf8071a6c55e6354002a45c11a90195dd777ca7143a01ff"
+        }
+      ],
+      "licenses" : [
+        {
+          "license" : {
+            "id" : "MIT"
+          }
+        }
+      ],
+      "purl" : "pkg:maven/com.azure/azure-security-keyvault-keys@4.12.1?type=jar",
+      "externalReferences" : [
+        {
+          "type" : "website",
+          "url" : "https://github.com/Azure/azure-sdk-for-java"
+        },
+        {
+          "type" : "issue-tracker",
+          "url" : "https://github.com/Azure/azure-sdk-for-java/issues"
+        },
+        {
+          "type" : "vcs",
+          "url" : "scm:git:https://github.com/Azure/azure-sdk-for-java"
+        }
+      ]
+    },
+    {
+      "type" : "library",
+      "bom-ref" : "pkg:maven/com.azure/azure-core@1.61.0?type=jar",
+      "publisher" : "Microsoft Corporation",
+      "group" : "com.azure",
+      "name" : "azure-core",
+      "version" : "1.61.0",
+      "description" : "This package contains core types for Azure Java clients.",
+      "scope" : "required",
+      "hashes" : [
+        {
+          "alg" : "MD5",
+          "content" : "9ff230ebb7cc5ec4968e0952da48bc6d"
+        },
+        {
+          "alg" : "SHA-1",
+          "content" : "cc1bfdf6d0020a582972d3eab608502ba2894afc"
+        },
+        {
+          "alg" : "SHA-256",
+          "content" : "4f128671b71b874f1a8581ee8ad2906fbe3922df052674d3648c9af33ae6669a"
+        },
+        {
+          "alg" : "SHA-512",
+          "content" : "ff1fa11df9fb69e678025d363c6d75e0bc5daa5ac9b55df49f34577b812cd2152ad35bad228a46ffc1d6ef1011dc1d4406a4506fdc21711a70afe47960195e19"
+        },
+        {
+          "alg" : "SHA-384",
+          "content" : "ff9bf7519d26996697429e7be128be59d51f5f2fdaf11c3e8d925dba5e96642d9d3349dfca706a49f8e81c38db7b612f"
+        },
+        {
+          "alg" : "SHA3-384",
+          "content" : "29d9920b5b1605f510624be2ba7454d576cf289b223f84bb6fba4e7d70dadcc7e3e99792fa09bd3ac4107a5291425ff4"
+        },
+        {
+          "alg" : "SHA3-256",
+          "content" : "e1c8fb07dbbf3b627022fd8def4673d997efafdb2c34fd720eab9ebce795257f"
+        },
+        {
+          "alg" : "SHA3-512",
+          "content" : "af52d4c95576ad40f1eb8ce367d6830eaf792d4e5c0870bce83e62498d271dd628e1bcbb1b5acc3d7c9e7b3985210103e3ca96d0f969f484f1c71790682c411d"
+        }
+      ],
+      "licenses" : [
+        {
+          "license" : {
+            "id" : "MIT"
+          }
+        }
+      ],
+      "purl" : "pkg:maven/com.azure/azure-core@1.61.0?type=jar",
+      "externalReferences" : [
+        {
+          "type" : "website",
+          "url" : "https://github.com/Azure/azure-sdk-for-java"
+        },
+        {
+          "type" : "issue-tracker",
+          "url" : "https://github.com/Azure/azure-sdk-for-java/issues"
+        },
+        {
+          "type" : "vcs",
+          "url" : "https://github.com/Azure/azure-sdk-for-java"
+        }
+      ]
+    },
+    {
+      "type" : "library",
+      "bom-ref" : "pkg:maven/com.azure/azure-xml@1.2.1?type=jar",
+      "publisher" : "Microsoft Corporation",
+      "group" : "com.azure",
+      "name" : "azure-xml",
+      "version" : "1.2.1",
+      "description" : "This package provides interfaces for reading and writing XML.",
+      "scope" : "required",
+      "hashes" : [
+        {
+          "alg" : "MD5",
+          "content" : "16dafb30f7c6292475014932e885a4e0"
+        },
+        {
+          "alg" : "SHA-1",
+          "content" : "053ffe8a1d5cb26a0fd94a40db7eeb7b6ae715f3"
+        },
+        {
+          "alg" : "SHA-256",
+          "content" : "08b458481b656554605215ab0b165f68e6025359e52bea4736d032328d40ba3b"
+        },
+        {
+          "alg" : "SHA-512",
+          "content" : "8d49fc33e90a35559b3c3318af8f62515c860cd6bd9386a09e0818a5ab8a8c561dd13c7d24534d26c2d7181804902f41e6f79fc187e361ee015f94cca4d2a765"
+        },
+        {
+          "alg" : "SHA-384",
+          "content" : "4ca2250d2854482424c597a52093ea2006f3374e4a33908924a2d7014d7e247493f73853e9eda6f812d8036c1d13dd48"
+        },
+        {
+          "alg" : "SHA3-384",
+          "content" : "096068619762d3b535a4ee9f202c7779dfd033c022935c00f6ffca1ac3f64e5cc3cb5ec8a254bf4823c0d27fd44bb74c"
+        },
+        {
+          "alg" : "SHA3-256",
+          "content" : "0ed42e7c49d5b5bd9db9a1b99a9e32bd2d92ec42299d3912e46238c695828d2d"
+        },
+        {
+          "alg" : "SHA3-512",
+          "content" : "134af085e867c314813eb76854a24d65779244d0eb2d615fe1ca83324506c26364fca24e5e7d621213d25f6a1e44b70c1f1dbb173ec6547f0a636d07a56bb352"
+        }
+      ],
+      "licenses" : [
+        {
+          "license" : {
+            "id" : "MIT"
+          }
+        }
+      ],
+      "purl" : "pkg:maven/com.azure/azure-xml@1.2.1?type=jar",
+      "externalReferences" : [
+        {
+          "type" : "website",
+          "url" : "https://github.com/Azure/azure-sdk-for-java"
+        },
+        {
+          "type" : "issue-tracker",
+          "url" : "https://github.com/Azure/azure-sdk-for-java/issues"
+        },
+        {
+          "type" : "vcs",
+          "url" : "https://github.com/Azure/azure-sdk-for-java"
+        }
+      ]
+    },
+    {
+      "type" : "library",
+      "bom-ref" : "pkg:maven/com.fasterxml.jackson.core/jackson-annotations@2.18.11?type=jar",
+      "publisher" : "FasterXML",
+      "group" : "com.fasterxml.jackson.core",
+      "name" : "jackson-annotations",
+      "version" : "2.18.11",
+      "description" : "Core annotations used for value types, used by Jackson data binding package.",
+      "scope" : "required",
+      "hashes" : [
+        {
+          "alg" : "MD5",
+          "content" : "075983686012895da7c0a97298b15421"
+        },
+        {
+          "alg" : "SHA-1",
+          "content" : "cef2d24077753bb4f537d266139adb274f103447"
+        },
+        {
+          "alg" : "SHA-256",
+          "content" : "9eab0d36da981645392427eedcb087e13be542488e37f935723dc0be50d18a53"
+        },
+        {
+          "alg" : "SHA-512",
+          "content" : "13f46940bc3f515610e35816a440a1e17986291a950b2ecc016347ed2908f6f410300b20318a73c7f7c7420fdee228a45d7e673f90fd756ed5d4d223d9d54cfb"
+        },
+        {
+          "alg" : "SHA-384",
+          "content" : "8c89976b48444b3f77b72f636ae187e3920d58d300d88e49c89bf6506106e843a4e0058d47d52f67372ee7a2233b782b"
+        },
+        {
+          "alg" : "SHA3-384",
+          "content" : "f1dcb134613a418535117118cd75b08f4124fd79e6394e9728a1bd51f2d5b67b705d9721e2ee7763f7b8b77486b266cd"
+        },
+        {
+          "alg" : "SHA3-256",
+          "content" : "e70cbff08cb5218bad7d35f089890671e7e32b2f9ea624f8554c8a3b634ae335"
+        },
+        {
+          "alg" : "SHA3-512",
+          "content" : "f83a168b8852e8bc868abf507b5b8a0cd561cb24003d77b737e37f19da2344bf05753be1a7c34cbf0754c10effbd0cd15031621f81fb66c781eae0e12c060863"
+        }
+      ],
+      "licenses" : [
+        {
+          "license" : {
+            "id" : "Apache-2.0"
+          }
+        }
+      ],
+      "purl" : "pkg:maven/com.fasterxml.jackson.core/jackson-annotations@2.18.11?type=jar",
+      "externalReferences" : [
+        {
+          "type" : "website",
+          "url" : "https://github.com/FasterXML/jackson"
+        },
+        {
+          "type" : "distribution-intake",
+          "url" : "https://central.sonatype.com/api/v1/publisher"
+        },
+        {
+          "type" : "issue-tracker",
+          "url" : "https://github.com/FasterXML/jackson-annotations/issues"
+        },
+        {
+          "type" : "vcs",
+          "url" : "https://github.com/FasterXML/jackson-annotations"
+        }
+      ]
+    },
+    {
+      "type" : "library",
+      "bom-ref" : "pkg:maven/com.fasterxml.jackson.core/jackson-core@2.18.11?type=jar",
+      "publisher" : "FasterXML",
+      "group" : "com.fasterxml.jackson.core",
+      "name" : "jackson-core",
+      "version" : "2.18.11",
+      "description" : "Core Jackson processing abstractions (aka Streaming API), implementation for JSON",
+      "scope" : "required",
+      "hashes" : [
+        {
+          "alg" : "MD5",
+          "content" : "58bd9a51f100289d1a86545eda198e8d"
+        },
+        {
+          "alg" : "SHA-1",
+          "content" : "b5c602a7ffc5124c3d6b1f9a291e5014d5695025"
+        },
+        {
+          "alg" : "SHA-256",
+          "content" : "825fa72dfb9e2f8a642322f1390dbac22c30d15ebd6dc6b3772158821ee124eb"
+        },
+        {
+          "alg" : "SHA-512",
+          "content" : "af002b10ee66ca91d7c500ee1ded28180f2b53fe543040cdf9b9a9ff87f5507f7d0652bfbf2cae792c0059ed2c335825f5e2c2b4f37678cd10ec212a608a4709"
+        },
+        {
+          "alg" : "SHA-384",
+          "content" : "40c90d13b61e3d4fada8023f3f86f1dd6dd74ded68ba8280ae94656c52d5ad94b48e71024c03f4c8a383cd4fd705feaa"
+        },
+        {
+          "alg" : "SHA3-384",
+          "content" : "b45e32f0881bd899a4646afb718e1258ed87d68853124ed239709ea8dd89d9f41a3261f79c11cae925141098fb74b836"
+        },
+        {
+          "alg" : "SHA3-256",
+          "content" : "a283ce89819b882576ab6bb227a5e9c03210f4169c8b40b89ccaf4a27ce4d1a8"
+        },
+        {
+          "alg" : "SHA3-512",
+          "content" : "9573eca0e83605638e20f1cc5de86fcac75f99a3dc6fe6b67d499a7139c7a7ed679899349e7cdcd3bee96c65501775458ec1c1386c1a0ed36eee5babf36109b5"
+        }
+      ],
+      "licenses" : [
+        {
+          "license" : {
+            "id" : "Apache-2.0"
+          }
+        }
+      ],
+      "purl" : "pkg:maven/com.fasterxml.jackson.core/jackson-core@2.18.11?type=jar",
+      "externalReferences" : [
+        {
+          "type" : "website",
+          "url" : "https://github.com/FasterXML/jackson-core"
+        },
+        {
+          "type" : "distribution-intake",
+          "url" : "https://central.sonatype.com/api/v1/publisher"
+        },
+        {
+          "type" : "issue-tracker",
+          "url" : "https://github.com/FasterXML/jackson-core/issues"
+        },
+        {
+          "type" : "vcs",
+          "url" : "https://github.com/FasterXML/jackson-core"
+        }
+      ]
+    },
+    {
+      "type" : "library",
+      "bom-ref" : "pkg:maven/com.fasterxml.jackson.core/jackson-databind@2.18.11?type=jar",
+      "publisher" : "FasterXML",
+      "group" : "com.fasterxml.jackson.core",
+      "name" : "jackson-databind",
+      "version" : "2.18.11",
+      "description" : "General data-binding functionality for Jackson: works on core streaming API",
+      "scope" : "required",
+      "hashes" : [
+        {
+          "alg" : "MD5",
+          "content" : "ee8843bc05ef57e862c202953cae364b"
+        },
+        {
+          "alg" : "SHA-1",
+          "content" : "625e36b952b4d7766e6df729c458f1e5223468a4"
+        },
+        {
+          "alg" : "SHA-256",
+          "content" : "075ad94a76c3edf83e1972dc26f476361eb6b9d0e260d93fc11105509bc79cab"
+        },
+        {
+          "alg" : "SHA-512",
+          "content" : "171e95ce8d9efda2c6806c05a4d0e62642234c451476d0d1e8b770d88c2992366dbc800729396b01ef4fe891f094005fe7ee5c5dbda7bb4153eb8dc1bf44c5ac"
+        },
+        {
+          "alg" : "SHA-384",
+          "content" : "86e1a81940de5f3bec72b1112aab58c8594fa9bb69e5027c169ed17a0fe3591ba35c32b5fecee3b897828015d62aa278"
+        },
+        {
+          "alg" : "SHA3-384",
+          "content" : "cfcaee837b4ffbe66776c227374618cfe53bc048adcf7e2627ee4e4ebc64b5f39e822db25122fd3427e4a1dde6d58b10"
+        },
+        {
+          "alg" : "SHA3-256",
+          "content" : "d26cffade1959344b07a5fde7336a097a73698ecdb6ecb3874b3e7364a5240e5"
+        },
+        {
+          "alg" : "SHA3-512",
+          "content" : "704e1d31723022439f0355f8000123f5a898a2f5e2bdb22c3124f2513e0ed39d89af2aca620bcdcdae6340c781e43c3d1429301dd7227f17d99f084a1453c36a"
+        }
+      ],
+      "licenses" : [
+        {
+          "license" : {
+            "id" : "Apache-2.0"
+          }
+        }
+      ],
+      "purl" : "pkg:maven/com.fasterxml.jackson.core/jackson-databind@2.18.11?type=jar",
+      "externalReferences" : [
+        {
+          "type" : "website",
+          "url" : "https://github.com/FasterXML/jackson"
+        },
+        {
+          "type" : "distribution-intake",
+          "url" : "https://central.sonatype.com/api/v1/publisher"
+        },
+        {
+          "type" : "issue-tracker",
+          "url" : "https://github.com/FasterXML/jackson-databind/issues"
+        },
+        {
+          "type" : "vcs",
+          "url" : "https://github.com/FasterXML/jackson-databind"
+        }
+      ]
+    },
+    {
+      "type" : "library",
+      "bom-ref" : "pkg:maven/com.fasterxml.jackson.datatype/jackson-datatype-jsr310@2.18.11?type=jar",
+      "publisher" : "FasterXML",
+      "group" : "com.fasterxml.jackson.datatype",
+      "name" : "jackson-datatype-jsr310",
+      "version" : "2.18.11",
+      "description" : "Add-on module to support JSR-310 (Java 8 Date & Time API) data types.",
+      "scope" : "required",
+      "hashes" : [
+        {
+          "alg" : "MD5",
+          "content" : "bb41e17a0fb914f913f9298846c48641"
+        },
+        {
+          "alg" : "SHA-1",
+          "content" : "f80c5b50b10403059f8087ae943eeb4edb422e15"
+        },
+        {
+          "alg" : "SHA-256",
+          "content" : "b2bab3e2c34f7b0b7f83bdb4de4c869c884466f756d76ed661ab3d2d9f35d1d3"
+        },
+        {
+          "alg" : "SHA-512",
+          "content" : "0059e29f24358616614589a614d1de2a8fe211a5e116d41f6280052aa5113845c3a63df063351d08caef4379cfebb04d35cb5e01cd4f9715f3ab05554aeb308b"
+        },
+        {
+          "alg" : "SHA-384",
+          "content" : "b40abd9b3c8832cbc70bdf696d3a5c9ddb18fef5c39884b7ffa78cc0b84da83a4bedff8fde318526dc3ecf2b7d2a383d"
+        },
+        {
+          "alg" : "SHA3-384",
+          "content" : "f11733863b62ed00bc42e4f4c1fc37aaef7d664c463494a5c1f35b8f06c9cd2adcdcaffa59abb9889e1d3ce1f4e5a9e1"
+        },
+        {
+          "alg" : "SHA3-256",
+          "content" : "19d1f1a163645c1e961910ba29bd57e235205a02c1b9ae521e9ca701769c51f4"
+        },
+        {
+          "alg" : "SHA3-512",
+          "content" : "2de867270de4147234937e7a0ca9378cf16a4d9a4ee7ac962f6b00bb65aee320f5f92e2f6f5b36f91702f90a5a428804b687c2f77d538575f661c5361bcc6fb4"
+        }
+      ],
+      "licenses" : [
+        {
+          "license" : {
+            "id" : "Apache-2.0"
+          }
+        }
+      ],
+      "purl" : "pkg:maven/com.fasterxml.jackson.datatype/jackson-datatype-jsr310@2.18.11?type=jar",
+      "externalReferences" : [
+        {
+          "type" : "website",
+          "url" : "https://github.com/FasterXML/jackson-modules-java8/jackson-datatype-jsr310"
+        },
+        {
+          "type" : "distribution-intake",
+          "url" : "https://central.sonatype.com/api/v1/publisher"
+        },
+        {
+          "type" : "issue-tracker",
+          "url" : "https://github.com/FasterXML/jackson-modules-java8/issues"
+        },
+        {
+          "type" : "vcs",
+          "url" : "http://github.com/FasterXML/jackson-modules-java8/jackson-datatype-jsr310"
+        }
+      ]
+    },
+    {
+      "type" : "library",
+      "bom-ref" : "pkg:maven/io.projectreactor/reactor-core@3.8.7?type=jar",
+      "publisher" : "reactor",
+      "group" : "io.projectreactor",
+      "name" : "reactor-core",
+      "version" : "3.8.7",
+      "description" : "Non-Blocking Reactive Foundation for the JVM",
+      "scope" : "required",
+      "hashes" : [
+        {
+          "alg" : "MD5",
+          "content" : "700898d9011bb7e3e1c8c6f3f141df0a"
+        },
+        {
+          "alg" : "SHA-1",
+          "content" : "cf54bb43d59d6bb9b3ba5c160c975d4a18f351ab"
+        },
+        {
+          "alg" : "SHA-256",
+          "content" : "9a5f1bfc5ad0416a410ff63beaa279cc30c2da3ae9b111a678c83c99298a1551"
+        },
+        {
+          "alg" : "SHA-512",
+          "content" : "4c5a566d4b3d6618e9e0346a867493f10618b9a8c41b0dda48e7fea083294a9bd9c13be6e37c45669ef213b03204e78535b277bc01267d7f0c2bd039254714db"
+        },
+        {
+          "alg" : "SHA-384",
+          "content" : "acf46c572a39720c3e453efe63c2d1e0664c62e56d43fe654d17d1c1607d987e81e8fa43af02617aa2e81c32db54728a"
+        },
+        {
+          "alg" : "SHA3-384",
+          "content" : "313a08da5ad5e768615b947208b785ad2253b83c59fa333d7b1eba7f43a0c0e5bd8b13aa0ac2b9bf4d352465f6acddb9"
+        },
+        {
+          "alg" : "SHA3-256",
+          "content" : "78e3cc3e595c72330412e47653fc44c3140ac4950f5279b157d53c53cc0803bb"
+        },
+        {
+          "alg" : "SHA3-512",
+          "content" : "d3fdec1a4bf8e6cfb56d2ff25b0a303f707b8d43a22182da3764b6f567e861759d3ac981266790f2ba7c4719e700afa8205b8a6a295724c137aae3e0dcd07c0d"
+        }
+      ],
+      "licenses" : [
+        {
+          "license" : {
+            "id" : "Apache-2.0"
+          }
+        }
+      ],
+      "purl" : "pkg:maven/io.projectreactor/reactor-core@3.8.7?type=jar",
+      "externalReferences" : [
+        {
+          "type" : "website",
+          "url" : "https://github.com/reactor/reactor-core"
+        },
+        {
+          "type" : "issue-tracker",
+          "url" : "https://github.com/reactor/reactor-core/issues"
+        },
+        {
+          "type" : "vcs",
+          "url" : "https://github.com/reactor/reactor-core"
+        }
+      ]
+    },
+    {
+      "type" : "library",
+      "bom-ref" : "pkg:maven/org.jspecify/jspecify@1.0.0?type=jar",
+      "group" : "org.jspecify",
+      "name" : "jspecify",
+      "version" : "1.0.0",
+      "description" : "An artifact of well-named and well-specified annotations to power static analysis checks",
+      "scope" : "required",
+      "hashes" : [
+        {
+          "alg" : "MD5",
+          "content" : "9133aba420d0ca3b001dbb6ae9992cf6"
+        },
+        {
+          "alg" : "SHA-1",
+          "content" : "7425a601c1c7ec76645a78d22b8c6a627edee507"
+        },
+        {
+          "alg" : "SHA-256",
+          "content" : "1fad6e6be7557781e4d33729d49ae1cdc8fdda6fe477bb0cc68ce351eafdfbab"
+        },
+        {
+          "alg" : "SHA-512",
+          "content" : "efded31ef5b342f09422935076e599789076431e93a746685c0607e7de5592719ba6aacde0be670b3f064d1e85630d58d5bce6b34aed2a288fdb34f745efb7bc"
+        },
+        {
+          "alg" : "SHA-384",
+          "content" : "814f860e5a44ead6c457676841eef471a8b87be31b84c60a8a4477a18a9cbcb6e3c2ae700969d5c5e52309d961e0537a"
+        },
+        {
+          "alg" : "SHA3-384",
+          "content" : "c8844e5b71e5ecfbb7366097ce34af2f5863d86d5ccc3f9ec384d8ade4b60ccc8124c7fc88664f1afd2b0962fc8775bf"
+        },
+        {
+          "alg" : "SHA3-256",
+          "content" : "4b4f08ad7606a3ac62997779484919a302267b26d26ee19125f8a7eea60e8a71"
+        },
+        {
+          "alg" : "SHA3-512",
+          "content" : "65c6845ebae981cb81b61107707ced39f5b377dae970b47606ef482aaf10e3729def0da40d9377c43abbfb483a5ceae039b0d51c129c50a6d36ad351a5d6b01e"
+        }
+      ],
+      "licenses" : [
+        {
+          "license" : {
+            "id" : "Apache-2.0"
+          }
+        }
+      ],
+      "purl" : "pkg:maven/org.jspecify/jspecify@1.0.0?type=jar",
+      "externalReferences" : [
+        {
+          "type" : "website",
+          "url" : "http://jspecify.org/"
+        },
+        {
+          "type" : "vcs",
+          "url" : "https://github.com/jspecify/jspecify/"
+        }
+      ]
+    },
+    {
+      "type" : "library",
+      "bom-ref" : "pkg:maven/com.azure/azure-json@1.5.1?type=jar",
+      "publisher" : "Microsoft Corporation",
+      "group" : "com.azure",
+      "name" : "azure-json",
+      "version" : "1.5.1",
+      "description" : "This package provides interfaces for reading and writing JSON.",
+      "scope" : "required",
+      "hashes" : [
+        {
+          "alg" : "MD5",
+          "content" : "bc41e321654a25ce827e966dfb878876"
+        },
+        {
+          "alg" : "SHA-1",
+          "content" : "29c6d074e9c72d877e0a6bfd65e725b9e34c7a4c"
+        },
+        {
+          "alg" : "SHA-256",
+          "content" : "bad21d5eb306d82b85951b58a1d9e501a9b09970e452bee6d4d445fd5a91c519"
+        },
+        {
+          "alg" : "SHA-512",
+          "content" : "d38607cfc28f8a6000d123cd5f289a5a331d3691c67bad5d96daf7ca78b27a73730b7de3556d72d14f7703596dd7254d3f35f4d5ff04072fa8a08db52432b04d"
+        },
+        {
+          "alg" : "SHA-384",
+          "content" : "dcfbfa242dae4af05941ebab37674cc2c8f37f0e5519b9d202b132a0539a55e3ada2933ae7badc253ce1725eaa80cd89"
+        },
+        {
+          "alg" : "SHA3-384",
+          "content" : "8c5f4f69582316602fb3f965a0d003ec75678abaee20c463a4fdaea6a73be9167ca38604689dcc21a389ddaa0e21849a"
+        },
+        {
+          "alg" : "SHA3-256",
+          "content" : "0cf6134ea21ebee88f382449272dcf4cd0432798e4a45e8fcb70402f70f9b311"
+        },
+        {
+          "alg" : "SHA3-512",
+          "content" : "107f5772edb4a92a25e892e6d72a7893f3e30b66aa81d22643e223b61283f64bf57f7e0d4618871a44d12ab0b60e146e3af14cada1ede3a15ac79c52c0003f49"
+        }
+      ],
+      "licenses" : [
+        {
+          "license" : {
+            "id" : "MIT"
+          }
+        }
+      ],
+      "purl" : "pkg:maven/com.azure/azure-json@1.5.1?type=jar",
+      "externalReferences" : [
+        {
+          "type" : "website",
+          "url" : "https://github.com/Azure/azure-sdk-for-java"
+        },
+        {
+          "type" : "issue-tracker",
+          "url" : "https://github.com/Azure/azure-sdk-for-java/issues"
+        },
+        {
+          "type" : "vcs",
+          "url" : "https://github.com/Azure/azure-sdk-for-java"
+        }
+      ]
+    },
+    {
+      "type" : "library",
+      "bom-ref" : "pkg:maven/com.azure/azure-identity@1.19.0?type=jar",
+      "publisher" : "Microsoft Corporation",
+      "group" : "com.azure",
+      "name" : "azure-identity",
+      "version" : "1.19.0",
+      "description" : "This module contains client library for Microsoft Azure Identity.",
+      "scope" : "required",
+      "hashes" : [
+        {
+          "alg" : "MD5",
+          "content" : "6d0d933d9c7be01470b2f0be9add9410"
+        },
+        {
+          "alg" : "SHA-1",
+          "content" : "b182e192cac53c7c55c095a3d9531960b1f5c3dd"
+        },
+        {
+          "alg" : "SHA-256",
+          "content" : "23a894e499d55f672a2b3ec313e862736b50a678812ea49ad5dae38690d01dbe"
+        },
+        {
+          "alg" : "SHA-512",
+          "content" : "919c8ae72b8ae3ea065fc3786334c9e603b6dd1f831ce08f00842d0d83972661a60a2af04e62d24c96ffb98450859ac4c8d8490eae9113b9360168c979eac36a"
+        },
+        {
+          "alg" : "SHA-384",
+          "content" : "c4d9920f5edcb4f732b73da8c46f0d2dab523010cb16eff300ce520813f9d983490aa61e2df5a40f8104980011373b12"
+        },
+        {
+          "alg" : "SHA3-384",
+          "content" : "5ff0d603ffef681f5495a86a38806a91a8f9ce715a0797d91afd71337b164253a554a2756aa7483af0d88b397bbf9a1a"
+        },
+        {
+          "alg" : "SHA3-256",
+          "content" : "1a86cb6ce97ea89a83190c5bafe5adefed0448c34f4a37272bbc98e68191028e"
+        },
+        {
+          "alg" : "SHA3-512",
+          "content" : "3ff0fe17b24cc8b7ddf6158783d6cf10d9571e7cacfddfced21fe8e8d08120631ffe35b34c20d2d9598d833abecf0d2da43d13370c658734f6964145ff3dc66d"
+        }
+      ],
+      "licenses" : [
+        {
+          "license" : {
+            "id" : "MIT"
+          }
+        }
+      ],
+      "purl" : "pkg:maven/com.azure/azure-identity@1.19.0?type=jar",
+      "externalReferences" : [
+        {
+          "type" : "website",
+          "url" : "https://github.com/Azure/azure-sdk-for-java"
+        },
+        {
+          "type" : "issue-tracker",
+          "url" : "https://github.com/Azure/azure-sdk-for-java/issues"
+        },
+        {
+          "type" : "vcs",
+          "url" : "https://github.com/Azure/azure-sdk-for-java/sdk/identity/azure-identity"
+        }
+      ]
+    },
+    {
+      "type" : "library",
+      "bom-ref" : "pkg:maven/com.microsoft.azure/msal4j@1.26.0?type=jar",
+      "group" : "com.microsoft.azure",
+      "name" : "msal4j",
+      "version" : "1.26.0",
+      "description" : "Microsoft Authentication Library for Java gives you the ability to obtain tokens from Azure AD v2 (work and school accounts, MSA) and Azure AD B2C, gaining access to Microsoft Cloud API and any other API secured by Microsoft identities",
+      "scope" : "required",
+      "hashes" : [
+        {
+          "alg" : "MD5",
+          "content" : "a4853ee83c5e26ac62333d8d0913e1c1"
+        },
+        {
+          "alg" : "SHA-1",
+          "content" : "0a2eb839dbdb7208879b80a181a65f1b376ee226"
+        },
+        {
+          "alg" : "SHA-256",
+          "content" : "2536ab4e804d79bcf86529e3413e27edca540bdfe2030f501ea52a0de1312a70"
+        },
+        {
+          "alg" : "SHA-512",
+          "content" : "d073b73c5e29061da9ed452279c5602a4a661a564d92ecd5ec4bdf1e0d4896da747e8498c3141b6c0fd4d4606170a61f93da497e55763e25b83cd5f924ffb0e4"
+        },
+        {
+          "alg" : "SHA-384",
+          "content" : "c7eb2b17a428c00870822d16375f198050053d4dde685cb1be281a23719298b8d150800f63181bbceeeb23ad325abea8"
+        },
+        {
+          "alg" : "SHA3-384",
+          "content" : "cd5bf6b07f9ad425bceeceefcf3048228b45ed76bd2c12192a7c79e701939d838e9ed996f6db752579004e778f767d15"
+        },
+        {
+          "alg" : "SHA3-256",
+          "content" : "51031163546d8ac6427b264af5402700b20b8879e072b6447d4ea7a663e07edd"
+        },
+        {
+          "alg" : "SHA3-512",
+          "content" : "c32f2e499d1011ebff16d11f29b53d4301d8c7c0936559770019454652c021ef2f518b7dda227e4f1dd57b92c08d0bfa5b0762353dc99772e57b0a2f2e648742"
+        }
+      ],
+      "licenses" : [
+        {
+          "license" : {
+            "id" : "MIT",
+            "url" : "https://opensource.org/license/mit/"
+          }
+        }
+      ],
+      "purl" : "pkg:maven/com.microsoft.azure/msal4j@1.26.0?type=jar",
+      "externalReferences" : [
+        {
+          "type" : "website",
+          "url" : "https://github.com/AzureAD/microsoft-authentication-library-for-java"
+        },
+        {
+          "type" : "vcs",
+          "url" : "https://github.com/AzureAD/microsoft-authentication-library-for-java"
+        }
+      ]
+    },
+    {
+      "type" : "library",
+      "bom-ref" : "pkg:maven/com.azure/azure-core-http-jdk-httpclient@1.3.0?type=jar",
+      "publisher" : "Microsoft Corporation",
+      "group" : "com.azure",
+      "name" : "azure-core-http-jdk-httpclient",
+      "version" : "1.3.0",
+      "description" : "This package contains the Azure HTTP client library using the JDK HttpClient API.",
+      "scope" : "required",
+      "hashes" : [
+        {
+          "alg" : "MD5",
+          "content" : "d51bc682025d34a4d91a5abde730d3a4"
+        },
+        {
+          "alg" : "SHA-1",
+          "content" : "8fdbbcfe4e79541afd8e9cd60b5edbfdfec96155"
+        },
+        {
+          "alg" : "SHA-256",
+          "content" : "622d2e07bfc83d9a18fc1f3356dd267463341bd5c480e5bce85b34c69c99fda1"
+        },
+        {
+          "alg" : "SHA-512",
+          "content" : "064374bb5c712e08af03587d09d3b5c28868bbe6b94001cca46114dc6636f1ed7891028ff4bc6e3be6e320fc16d296908f358d76ecc6fdff5369517e1b351d5e"
+        },
+        {
+          "alg" : "SHA-384",
+          "content" : "9e903b455484362d491958b61c00c877122df45a0d336cb3763c4c7ae92213a55f4b2b268a9c4f90b3d35d50f1a99002"
+        },
+        {
+          "alg" : "SHA3-384",
+          "content" : "e257378bb9fc8a513e66448847c040076b9c81fc8961d24ee572940711ebd8c4c800bd7b761d1facac33f7493d01cbd5"
+        },
+        {
+          "alg" : "SHA3-256",
+          "content" : "a9308bccf300ac07498f1b009f162532ad5c3d215606e4b4654b1f1c06de7d0e"
+        },
+        {
+          "alg" : "SHA3-512",
+          "content" : "7da584149b5d9bd43da7d25290e58a5924ba088c64642f22860b08299610b59c9b2ad03f34e472016fa4ea7b3d2672d63608fd9d87b86e4022a1741f204d4820"
+        }
+      ],
+      "licenses" : [
+        {
+          "license" : {
+            "id" : "MIT"
+          }
+        }
+      ],
+      "purl" : "pkg:maven/com.azure/azure-core-http-jdk-httpclient@1.3.0?type=jar",
+      "externalReferences" : [
+        {
+          "type" : "website",
+          "url" : "https://github.com/Azure/azure-sdk-for-java"
+        },
+        {
+          "type" : "issue-tracker",
+          "url" : "https://github.com/Azure/azure-sdk-for-java/issues"
+        },
+        {
+          "type" : "vcs",
+          "url" : "https://github.com/Azure/azure-sdk-for-java"
+        }
+      ]
+    },
+    {
+      "type" : "library",
       "bom-ref" : "pkg:maven/io.configd/configd-server@0.1.0-SNAPSHOT?type=jar",
       "group" : "io.configd",
       "name" : "configd-server",
@@ -4690,6 +5564,7 @@
         "pkg:maven/io.configd/configd-authn-oidc@0.1.0-SNAPSHOT?type=jar",
         "pkg:maven/io.configd/configd-kms-vault@0.1.0-SNAPSHOT?type=jar",
         "pkg:maven/io.configd/configd-kms-aws@0.1.0-SNAPSHOT?type=jar",
+        "pkg:maven/io.configd/configd-kms-azure@0.1.0-SNAPSHOT?type=jar",
         "pkg:maven/io.configd/configd-server@0.1.0-SNAPSHOT?type=jar",
         "pkg:maven/io.configd/configd-edge-node@0.1.0-SNAPSHOT?type=jar",
         "pkg:maven/io.configd/configd-testkit@0.1.0-SNAPSHOT?type=jar",
@@ -5258,6 +6133,99 @@
       "ref" : "pkg:maven/org.slf4j/slf4j-jdk14@1.7.36?type=jar",
       "dependsOn" : [
         "pkg:maven/org.slf4j/slf4j-api@1.7.36?type=jar"
+      ]
+    },
+    {
+      "ref" : "pkg:maven/io.configd/configd-kms-azure@0.1.0-SNAPSHOT?type=jar",
+      "dependsOn" : [
+        "pkg:maven/io.configd/configd-common@0.1.0-SNAPSHOT?type=jar",
+        "pkg:maven/com.azure/azure-security-keyvault-keys@4.12.1?type=jar",
+        "pkg:maven/com.azure/azure-identity@1.19.0?type=jar",
+        "pkg:maven/com.azure/azure-core-http-jdk-httpclient@1.3.0?type=jar",
+        "pkg:maven/org.slf4j/slf4j-jdk14@1.7.36?type=jar"
+      ]
+    },
+    {
+      "ref" : "pkg:maven/com.azure/azure-security-keyvault-keys@4.12.1?type=jar",
+      "dependsOn" : [
+        "pkg:maven/com.azure/azure-core@1.61.0?type=jar",
+        "pkg:maven/com.azure/azure-json@1.5.1?type=jar"
+      ]
+    },
+    {
+      "ref" : "pkg:maven/com.azure/azure-core@1.61.0?type=jar",
+      "dependsOn" : [
+        "pkg:maven/com.azure/azure-json@1.5.1?type=jar",
+        "pkg:maven/com.azure/azure-xml@1.2.1?type=jar",
+        "pkg:maven/com.fasterxml.jackson.core/jackson-annotations@2.18.11?type=jar",
+        "pkg:maven/com.fasterxml.jackson.core/jackson-core@2.18.11?type=jar",
+        "pkg:maven/com.fasterxml.jackson.core/jackson-databind@2.18.11?type=jar",
+        "pkg:maven/com.fasterxml.jackson.datatype/jackson-datatype-jsr310@2.18.11?type=jar",
+        "pkg:maven/org.slf4j/slf4j-api@1.7.36?type=jar",
+        "pkg:maven/io.projectreactor/reactor-core@3.8.7?type=jar"
+      ]
+    },
+    {
+      "ref" : "pkg:maven/com.azure/azure-json@1.5.1?type=jar",
+      "dependsOn" : [ ]
+    },
+    {
+      "ref" : "pkg:maven/com.azure/azure-xml@1.2.1?type=jar",
+      "dependsOn" : [ ]
+    },
+    {
+      "ref" : "pkg:maven/com.fasterxml.jackson.core/jackson-annotations@2.18.11?type=jar",
+      "dependsOn" : [ ]
+    },
+    {
+      "ref" : "pkg:maven/com.fasterxml.jackson.core/jackson-core@2.18.11?type=jar",
+      "dependsOn" : [ ]
+    },
+    {
+      "ref" : "pkg:maven/com.fasterxml.jackson.core/jackson-databind@2.18.11?type=jar",
+      "dependsOn" : [
+        "pkg:maven/com.fasterxml.jackson.core/jackson-annotations@2.18.11?type=jar",
+        "pkg:maven/com.fasterxml.jackson.core/jackson-core@2.18.11?type=jar"
+      ]
+    },
+    {
+      "ref" : "pkg:maven/com.fasterxml.jackson.datatype/jackson-datatype-jsr310@2.18.11?type=jar",
+      "dependsOn" : [
+        "pkg:maven/com.fasterxml.jackson.core/jackson-annotations@2.18.11?type=jar",
+        "pkg:maven/com.fasterxml.jackson.core/jackson-core@2.18.11?type=jar",
+        "pkg:maven/com.fasterxml.jackson.core/jackson-databind@2.18.11?type=jar"
+      ]
+    },
+    {
+      "ref" : "pkg:maven/io.projectreactor/reactor-core@3.8.7?type=jar",
+      "dependsOn" : [
+        "pkg:maven/org.reactivestreams/reactive-streams@1.0.4?type=jar",
+        "pkg:maven/org.jspecify/jspecify@1.0.0?type=jar"
+      ]
+    },
+    {
+      "ref" : "pkg:maven/org.jspecify/jspecify@1.0.0?type=jar",
+      "dependsOn" : [ ]
+    },
+    {
+      "ref" : "pkg:maven/com.azure/azure-identity@1.19.0?type=jar",
+      "dependsOn" : [
+        "pkg:maven/com.azure/azure-core@1.61.0?type=jar",
+        "pkg:maven/com.azure/azure-json@1.5.1?type=jar",
+        "pkg:maven/com.microsoft.azure/msal4j@1.26.0?type=jar"
+      ]
+    },
+    {
+      "ref" : "pkg:maven/com.microsoft.azure/msal4j@1.26.0?type=jar",
+      "dependsOn" : [
+        "pkg:maven/org.slf4j/slf4j-api@1.7.36?type=jar",
+        "pkg:maven/com.azure/azure-json@1.5.1?type=jar"
+      ]
+    },
+    {
+      "ref" : "pkg:maven/com.azure/azure-core-http-jdk-httpclient@1.3.0?type=jar",
+      "dependsOn" : [
+        "pkg:maven/com.azure/azure-core@1.61.0?type=jar"
       ]
     },
     {
