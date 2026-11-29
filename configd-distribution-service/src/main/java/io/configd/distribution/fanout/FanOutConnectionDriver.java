@@ -416,9 +416,14 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
             // superseded topology generation is refused STALE_TOPOLOGY (ERROR_CLOSE) - the client's
             // only correct recovery is to drop the cursor and fully re-hydrate. Checked FIRST so a
             // stale token yields STALE_TOPOLOGY (re-hydrate) rather than the N>1 partial-view
-            // BAD_SUBSCRIBE below. Epoch 0 is already FRAME_CORRUPT at decode. Under the current
-            // static-N topology (one deploy-time epoch) this never fires - byte-identical.
-            if (sub.topologyEpoch() != topologyEpoch) {
+            // BAD_SUBSCRIBE below. Epoch 0 is already FRAME_CORRUPT at decode.
+            //
+            // A SUBSCRIBE at cursor 0 carries no position of any topology, so it is that re-hydration
+            // and is served at this node's epoch, which its snapshot names (RFC 06 F5-3): ERROR_CLOSE and
+            // SUBSCRIBE_OK are fixed-layout and cannot carry it, and without it a client could never
+            // learn an epoch other than the initial one.
+            boolean otherEpoch = sub.topologyEpoch() != topologyEpoch;
+            if (otherEpoch && sub.effectiveResumeCursor() != 0L) {
                 teardownHook.accept(ErrorCode.STALE_TOPOLOGY,
                         "SUBSCRIBE resume token is from a superseded topology epoch "
                                 + sub.topologyEpoch() + " (current " + topologyEpoch
@@ -447,7 +452,7 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
                 return;
             }
             connType = ConnType.LEGACY;
-            admitLegacySubscribe(sub);
+            admitLegacySubscribe(sub, otherEpoch);
         } else if (frame instanceof EdgeFrame.WatchCreate create) {
             // A WATCH_CREATE-first connection is a watch connection regardless of whether an
             // authorizer is wired: a null authorizer fails CLOSED (every create rejected
@@ -476,7 +481,12 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
      * authorization gate runs BEFORE any session command is posted, so a denied feed emits zero data
      * frames.
      */
-    private void admitLegacySubscribe(EdgeFrame.Subscribe sub) {
+    /**
+     * @param namesEpoch the SUBSCRIBE named another topology epoch at cursor 0: every snapshot of the session names
+     *                   this node's epoch (F7-2 TLV 0x0003), and the first is sent even when the store is empty, so
+     *                   the driver learns the epoch before it holds a position
+     */
+    private void admitLegacySubscribe(EdgeFrame.Subscribe sub, boolean namesEpoch) {
         EdgeFrame.Subscribe bound = bindIdentity(sub);
         if (!authorizeSubscribe()) {
             teardownHook.accept(ErrorCode.NOT_AUTHORIZED,
@@ -513,7 +523,13 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
                 filteringReplaySources.get(primaryGid).setPredicate(new ServerPrefixFilter(
                         admitted.prefixes(), config.strongReadPrefixes()).keyPredicate());
             }
-            cores.get(primaryGid).onSubscribe(admitted);
+            FanOutSessionCore core = cores.get(primaryGid);
+            if (namesEpoch) {
+                core.setSnapshotBodyDecorator(
+                        (replay, body) -> EdgeSnapshotCodec.appendTopologyEpoch(body, topologyEpoch));
+                core.requireSnapshotFirst();
+            }
+            core.onSubscribe(admitted);
         });
     }
 

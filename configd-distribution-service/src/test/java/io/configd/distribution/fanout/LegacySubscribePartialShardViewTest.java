@@ -91,7 +91,8 @@ class LegacySubscribePartialShardViewTest {
     @Test
     void staleEpochLegacySubscribeIsRefusedStaleTopologyBeforePartialViewGuard() {
         setup(3, false, grantSubscribe("edge-1"));
-        feed(new EdgeFrame.Subscribe(true, List.of(), 2L, 0L, -1L, "edge-1", false));
+        // A positioned token: a cursor-0 SUBSCRIBE holds no position of any epoch and is served (F5-3).
+        feed(new EdgeFrame.Subscribe(true, List.of(), 2L, 7L, -1L, "edge-1", false));
         assertEquals(List.of(ErrorCode.STALE_TOPOLOGY), teardowns,
                 "a SUBSCRIBE bound to a superseded epoch is refused STALE_TOPOLOGY, not the partial-view "
                         + "BAD_SUBSCRIBE");
