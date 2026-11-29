@@ -42,8 +42,12 @@ public final class VaultTransitKmsProvider implements KmsProvider {
                     + " on every seal and unseal - and with the custody secret and a copy of the data volume,"
                     + " every at-rest key. Use https:// in production.");
         }
-        String jdkLog = System.getProperty(JDK_HTTP_LOG_PROPERTY);
-        if (jdkHttpLogExposesSecrets(jdkLog)) {
+        // Reached only for a loopback address: VaultConfig refuses this switch for any other.
+        java.util.List<String> jdkLogs = io.configd.common.kms.JdkHttpClientSwitches.values(JDK_HTTP_LOG_PROPERTY,
+                io.configd.common.kms.JdkHttpClientSwitches.process());
+        String jdkLog = jdkLogs.stream().filter(VaultTransitKmsProvider::jdkHttpLogExposesSecrets).findFirst()
+                .orElse(null);
+        if (jdkLog != null) {
             LOG.warning("INSECURE: " + JDK_HTTP_LOG_PROPERTY + "=" + jdkLog + " makes the JDK HTTP client log"
                     + " request headers and/or bodies unredacted, which prints the X-Vault-Token (and can print"
                     + " the AppRole secret id) for every Vault call this node makes. Remove the property, or"
@@ -58,21 +62,7 @@ public final class VaultTransitKmsProvider implements KmsProvider {
      * line, not header values.
      */
     static boolean jdkHttpLogExposesSecrets(String value) {
-        if (value == null) {
-            return false;
-        }
-        for (String token : value.split(",")) {
-            String category = token.trim().toLowerCase(java.util.Locale.ROOT);
-            int colon = category.indexOf(':');
-            if (colon >= 0) {
-                category = category.substring(0, colon);
-            }
-            if (category.equals("headers") || category.equals("content") || category.equals("frames")
-                    || category.equals("all")) {
-                return true;
-            }
-        }
-        return false;
+        return io.configd.common.kms.JdkHttpClientSwitches.logValueExposesSecrets(value);
     }
 
     @Override

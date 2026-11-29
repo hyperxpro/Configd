@@ -71,8 +71,14 @@ class AzureKeyVaultEnvironmentTest {
     }
 
     private static String run(Map<String, String> env, String... args) throws Exception {
+        return run(List.of(), env, args);
+    }
+
+    private static String run(List<String> jvmArgs, Map<String, String> env, String... args) throws Exception {
         List<String> cmd = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                "--enable-preview", "-cp", System.getProperty("java.class.path"), EnvironmentProbe.class.getName()));
+                "--enable-preview"));
+        cmd.addAll(jvmArgs);
+        cmd.addAll(List.of("-cp", System.getProperty("java.class.path"), EnvironmentProbe.class.getName()));
         cmd.addAll(List.of(args));
         ProcessBuilder pb = new ProcessBuilder(cmd).redirectErrorStream(true);
         pb.environment().keySet().removeIf(k -> k.startsWith("AZURE_") || k.startsWith("IDENTITY_")
@@ -99,6 +105,56 @@ class AzureKeyVaultEnvironmentTest {
         assertTrue(out.lines().filter(l -> l.startsWith("LOG[provider]")).noneMatch(l -> l.contains(b64)),
                 "the provider's pipeline must never log the wrap body:\n" + out);
         assertEquals(0, trapped.get(), "HTTPS_PROXY must never be used");
+    }
+
+    /**
+     * {@code -Djdk.internal.httpclient.disableHostnameVerification} cannot weaken the provider's own client: it pins
+     * hostname verification in its SSL parameters, which the JDK keeps whatever the switch says. A plain JDK client in
+     * the same JVM, trusting the same certificate, connects to the impostor (the switch is really in force).
+     */
+    @Test
+    void theHostnameVerificationSwitchCannotWeakenTheProvidersClient(@org.junit.jupiter.api.io.TempDir Path dir)
+            throws Exception {
+        TestTls wrongName = TestTls.forSan(dir, "dns:not-the-vault.invalid");
+        AtomicInteger reached = new AtomicInteger();
+        com.sun.net.httpserver.HttpsServer impostor = com.sun.net.httpserver.HttpsServer.create(
+                new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        impostor.setHttpsConfigurator(new com.sun.net.httpserver.HttpsConfigurator(wrongName.server));
+        impostor.createContext("/", ex -> {
+            reached.incrementAndGet();
+            ex.sendResponseHeaders(204, -1);
+            ex.close();
+        });
+        impostor.start();
+        try {
+            String out = run(List.of("-Djdk.internal.httpclient.disableHostnameVerification"
+                    + "=true"), Map.of(), "pin", "https://127.0.0.1:" + impostor.getAddress().getPort(),
+                    wrongName.caPem.toString());
+            assertTrue(out.contains("CONTROL-CONNECTED"), "control: the switch must be in force in the child:\n" + out);
+            assertTrue(out.contains("PIN-REFUSED"), "the provider's client accepted a certificate for another host:\n"
+                    + out);
+            assertEquals(1, reached.get(), "only the control reached the impostor");
+        } finally {
+            impostor.stop(0);
+        }
+    }
+
+    /**
+     * The JDK reads its HttpClient switches once. A switch given at launch and cleared from the live properties
+     * afterwards is still in force, so the provider must still refuse a non-loopback vault.
+     */
+    @Test
+    void aSwitchClearedAfterLaunchStillRefusesTheProvider() throws Exception {
+        String vault = "https://configd-prod.vault.azure.net/keys/configd-root";
+        for (String property : List.of("jdk.internal.httpclient.disableHostnameVerification=true",
+                "jdk.httpclient.HttpClient.log=headers")) {
+            String name = property.substring(0, property.indexOf('='));
+            String out = run(List.of("-D" + property), Map.of(), "guard", name, vault);
+            assertTrue(out.contains("GUARD-REFUSED"), "-D" + property + " cleared after launch fooled the guard:\n"
+                    + out);
+        }
+        String out = run(List.of(), Map.of(), "guard", "unset.property", vault);
+        assertTrue(out.contains("GUARD-ACCEPTED"), "control: with no switch the config is accepted:\n" + out);
     }
 
     @Test

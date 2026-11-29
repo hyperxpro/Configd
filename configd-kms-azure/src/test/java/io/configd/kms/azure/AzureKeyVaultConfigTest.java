@@ -218,25 +218,34 @@ class AzureKeyVaultConfigTest {
 
     @Test
     void jdkHostnameVerificationSwitchRefusesTheProviderUnlessTheVaultIsLoopback() {
-        String prop = AzureKeyVaultConfig.JDK_DISABLE_HOSTNAME_VERIFICATION;
-        for (String value : new String[]{"", "true", "TRUE", " true"}) {
-            boolean disables = value.isEmpty() || Boolean.parseBoolean(value);
-            Map<String, String> jvm = Map.of(prop, value);
-            if (disables) {
-                String msg = assertThrows(ConfigException.class,
-                        () -> AzureKeyVaultConfig.parse(new MapConfig(minimal()), CTX, jvm::get)).getMessage();
-                assertTrue(msg.contains("-D" + prop) && msg.contains("https://configd-prod.vault.azure.net"), msg);
-            } else {
-                AzureKeyVaultConfig.parse(new MapConfig(minimal()), CTX, jvm::get);
-            }
+        String prop = io.configd.common.kms.JdkHttpClientSwitches.DISABLE_HOSTNAME_VERIFICATION;
+        for (FixedSwitches on : new FixedSwitches[]{FixedSwitches.live(prop, ""), FixedSwitches.live(prop, "TRUE"),
+                // Set at launch and cleared since: the JDK read it once, so it is still in force.
+                FixedSwitches.launchedWith("-D" + prop + "=true")}) {
+            String msg = assertThrows(ConfigException.class,
+                    () -> AzureKeyVaultConfig.parse(new MapConfig(minimal()), CTX, on)).getMessage();
+            assertTrue(msg.contains("-D" + prop) && msg.contains("https://configd-prod.vault.azure.net"), msg);
         }
-        Map<String, String> off = Map.of(prop, "false");
-        AzureKeyVaultConfig.parse(new MapConfig(minimal()), CTX, off::get);
-        Map<String, String> on = Map.of(prop, "true");
+        AzureKeyVaultConfig.parse(new MapConfig(minimal()), CTX, FixedSwitches.live(prop, "false"));
+        AzureKeyVaultConfig.parse(new MapConfig(minimal()), CTX, FixedSwitches.none());
         Map<String, String> emulator = minimal();
         emulator.put(P + "key.id", "https://localhost:8443/keys/configd-root");
-        AzureKeyVaultConfig.parse(new MapConfig(emulator), CTX, on::get);
-        AzureKeyVaultConfig.parse(new MapConfig(minimal()), CTX, k -> null);
+        AzureKeyVaultConfig.parse(new MapConfig(emulator), CTX, FixedSwitches.live(prop, "true"));
+    }
+
+    @Test
+    void jdkHeaderLoggingRefusesTheProviderUnlessTheVaultIsLoopback() {
+        String prop = io.configd.common.kms.JdkHttpClientSwitches.LOG;
+        for (FixedSwitches on : new FixedSwitches[]{FixedSwitches.live(prop, "headers"),
+                FixedSwitches.live(prop, "errors,all"), FixedSwitches.launchedWith("-D" + prop + "=headers")}) {
+            String msg = assertThrows(ConfigException.class,
+                    () -> AzureKeyVaultConfig.parse(new MapConfig(minimal()), CTX, on)).getMessage();
+            assertTrue(msg.contains("-D" + prop) && msg.contains("bearer token"), msg);
+        }
+        AzureKeyVaultConfig.parse(new MapConfig(minimal()), CTX, FixedSwitches.live(prop, "errors,requests"));
+        Map<String, String> emulator = minimal();
+        emulator.put(P + "key.id", "https://127.0.0.1:8443/keys/configd-root");
+        AzureKeyVaultConfig.parse(new MapConfig(emulator), CTX, FixedSwitches.live(prop, "headers"));
     }
 
     @Test

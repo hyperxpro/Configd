@@ -4,9 +4,17 @@ import io.configd.common.config.ConfigException;
 import io.configd.common.config.ConfigSource;
 import io.configd.common.kms.KmsBootContext;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.cert.CertificateException;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -40,7 +48,9 @@ record AwsKmsConfig(
         URI proxy,
         Duration timeout,
         Duration attemptTimeout,
-        String aadContext) {
+        String aadContext,
+        Path caFile,
+        List<X509Certificate> caCertificates) {
 
     static final String PREFIX = "configd.kms.aws.";
 
@@ -52,10 +62,16 @@ record AwsKmsConfig(
     static final String TIMEOUT_MS = "timeout.ms";
     static final String ATTEMPT_TIMEOUT_MS = "attempt.timeout.ms";
     static final String AAD_CONTEXT = "aad.context";
+    static final String TLS_CA_FILE = "tls.ca.file";
 
     /** Every key suffix this config reads (under {@link #PREFIX}). */
     static final List<String> KEYS = List.of(KEY_ID, REGION, ENDPOINT, ALLOW_INSECURE_HTTP, PROXY_URL, TIMEOUT_MS,
-            ATTEMPT_TIMEOUT_MS, AAD_CONTEXT);
+            ATTEMPT_TIMEOUT_MS, AAD_CONTEXT, TLS_CA_FILE);
+    private static final int MAX_CA_CERTIFICATES = 64;
+
+    AwsKmsConfig {
+        caCertificates = List.copyOf(caCertificates);
+    }
 
     /** Generous because a cold JVM's first SDK call spends seconds initialising on a CPU-starved node. */
     static final long DEFAULT_TIMEOUT_MS = 10_000L;
@@ -85,7 +101,8 @@ record AwsKmsConfig(
         return "AwsKmsConfig[keyId=" + keyId + ", region=" + region + ", endpoint="
                 + (endpoint == null ? "<sdk default>" : origin(endpoint)) + ", allowInsecureHttp=" + allowInsecureHttp
                 + ", proxy=" + (proxy == null ? "<none>" : origin(proxy)) + ", timeout=" + timeout
-                + ", attemptTimeout=" + attemptTimeout + ", aadContext=" + aadContext + "]";
+                + ", attemptTimeout=" + attemptTimeout + ", aadContext=" + aadContext + ", tlsCaFile="
+                + (caFile == null ? "<jdk default>" : caFile + " (" + caCertificates.size() + " certificates)") + "]";
     }
 
     static AwsKmsConfig parse(ConfigSource cfg, KmsBootContext ctx) {
@@ -134,8 +151,30 @@ record AwsKmsConfig(
                     + " characters with no control characters: it is the EncryptionContext value KMS records in"
                     + " CloudTrail");
         }
+        Path caFile = optional(cfg, TLS_CA_FILE).map(Path::of).orElse(null);
+        List<X509Certificate> caCertificates = caFile == null ? List.of() : loadCertificates(caFile);
         return new AwsKmsConfig(keyId, region, endpoint, allowInsecureHttp, proxy, Duration.ofMillis(timeoutMs),
-                Duration.ofMillis(attemptMs), aadContext);
+                Duration.ofMillis(attemptMs), aadContext, caFile, caCertificates);
+    }
+
+    private static List<X509Certificate> loadCertificates(Path file) {
+        List<X509Certificate> out = new ArrayList<>();
+        try (InputStream in = Files.newInputStream(file)) {
+            for (var c : CertificateFactory.getInstance("X.509").generateCertificates(in)) {
+                out.add((X509Certificate) c);
+            }
+        } catch (IOException e) {
+            throw new ConfigException(PREFIX + TLS_CA_FILE + " " + file + " cannot be read ["
+                    + e.getClass().getName() + "]");
+        } catch (CertificateException | ClassCastException e) {
+            throw new ConfigException(PREFIX + TLS_CA_FILE + " " + file + " is not a PEM or DER X.509 certificate"
+                    + " bundle");
+        }
+        if (out.isEmpty() || out.size() > MAX_CA_CERTIFICATES) {
+            throw new ConfigException(PREFIX + TLS_CA_FILE + " " + file + " must hold 1.." + MAX_CA_CERTIFICATES
+                    + " certificates, holds " + out.size());
+        }
+        return out;
     }
 
     /** True when {@code arn} is a well-formed KMS key ARN (not an alias ARN). */

@@ -2,6 +2,7 @@ package io.configd.kms.azure;
 
 import io.configd.common.config.ConfigException;
 import io.configd.common.config.ConfigSource;
+import io.configd.common.kms.JdkHttpClientSwitches;
 import io.configd.common.kms.KmsBootContext;
 
 import java.io.IOException;
@@ -19,7 +20,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
 
 /**
@@ -45,7 +45,9 @@ record AzureKeyVaultConfig(
         List<X509Certificate> caCertificates,
         String managedIdentityClientId,
         boolean challengeResourceVerification,
-        boolean instanceDiscovery) {
+        boolean instanceDiscovery,
+        boolean jdkHostnameVerificationOff,
+        boolean jdkSecretLogging) {
 
     static final String PREFIX = "configd.kms.azure.";
 
@@ -59,7 +61,6 @@ record AzureKeyVaultConfig(
     static final String MANAGED_IDENTITY_CLIENT_ID = "managed.identity.client.id";
     static final String CHALLENGE_RESOURCE_VERIFICATION = "challenge.resource.verification";
     static final String INSTANCE_DISCOVERY = "identity.instance.discovery";
-    static final String JDK_DISABLE_HOSTNAME_VERIFICATION = "jdk.internal.httpclient.disableHostnameVerification";
 
     /** Every key suffix this config reads (under {@link #PREFIX}). */
     static final List<String> KEYS = List.of(KEY_ID, AAD_CONTEXT, TIMEOUT_MS, ATTEMPT_TIMEOUT_MS, ALLOW_INSECURE_HTTP,
@@ -92,11 +93,11 @@ record AzureKeyVaultConfig(
     }
 
     static AzureKeyVaultConfig parse(ConfigSource cfg, KmsBootContext ctx) {
-        return parse(cfg, ctx, System::getProperty);
+        return parse(cfg, ctx, JdkHttpClientSwitches.process());
     }
 
-    /** @param jvmProperty the JVM system-property lookup; injectable so tests never set the real, read-once switch */
-    static AzureKeyVaultConfig parse(ConfigSource cfg, KmsBootContext ctx, UnaryOperator<String> jvmProperty) {
+    /** @param jvm where the JDK reads its HttpClient switches; injectable so tests never set the real, read-once ones */
+    static AzureKeyVaultConfig parse(ConfigSource cfg, KmsBootContext ctx, JdkHttpClientSwitches.Sources jvm) {
         Objects.requireNonNull(ctx, "ctx");
         KeyVaultKeyId keyId;
         try {
@@ -104,8 +105,12 @@ record AzureKeyVaultConfig(
         } catch (IllegalArgumentException e) {
             throw new ConfigException(PREFIX + KEY_ID + " " + e.getMessage());
         }
-        if (hostnameVerificationDisabled(jvmProperty) && !keyId.loopback()) {
-            throw new ConfigException(hostnameVerificationRefusal("Key Vault at " + keyId.vaultUrl()));
+        boolean hostnameOff = JdkHttpClientSwitches.hostnameVerificationDisabled(jvm);
+        boolean secretLogging = JdkHttpClientSwitches.secretLoggingEnabled(jvm);
+        String refusal = jdkSwitchRefusal(hostnameOff, secretLogging, "Key Vault at " + keyId.vaultUrl(),
+                keyId.loopback());
+        if (refusal != null) {
+            throw new ConfigException(refusal);
         }
         String aadContext = optional(cfg, AAD_CONTEXT).orElse(ctx.nodeId());
         if (aadContext.length() > MAX_AAD_CONTEXT_CHARS || aadContext.chars().anyMatch(Character::isISOControl)) {
@@ -142,26 +147,36 @@ record AzureKeyVaultConfig(
         }
         boolean instanceDiscovery = cfg.getBoolean(PREFIX + INSTANCE_DISCOVERY, true);
         return new AzureKeyVaultConfig(keyId, aadContext, Duration.ofMillis(timeoutMs), Duration.ofMillis(attemptMs),
-                allowInsecureHttp, proxy, caFile, caCertificates, miClientId, verifyChallenge, instanceDiscovery);
+                allowInsecureHttp, proxy, caFile, caCertificates, miClientId, verifyChallenge, instanceDiscovery,
+                hostnameOff, secretLogging);
     }
 
     /**
-     * Whether the JVM runs with {@value #JDK_DISABLE_HOSTNAME_VERIFICATION}, read as the JDK reads it
-     * ({@code jdk.internal.net.http.common.Utils}): set and empty, or {@code true} in any case. It turns off TLS
-     * hostname verification for every {@code java.net.http.HttpClient} in the JVM, and the JDK reads it once, so the
-     * provider cannot turn it back on for its own connections.
+     * Why the provider will not talk to {@code endpoint} under the JVM's JDK HttpClient switches, or {@code null}.
+     * Header logging prints every request header unredacted, the bearer token included, so it is refused for any
+     * endpoint that is not loopback. Hostname verification is pinned on in the provider's own clients
+     * ({@code ProviderHttpClient}), so the switch cannot weaken them; the provider still refuses to run custody in a
+     * JVM configured that way, as a second line should a future JDK stop honouring the pin.
      */
-    static boolean hostnameVerificationDisabled(UnaryOperator<String> jvmProperty) {
-        String v = jvmProperty.apply(JDK_DISABLE_HOSTNAME_VERIFICATION);
-        return v != null && (v.isEmpty() || Boolean.parseBoolean(v));
-    }
-
-    static String hostnameVerificationRefusal(String endpoint) {
-        return "the JVM runs with -D" + JDK_DISABLE_HOSTNAME_VERIFICATION + ", which turns off TLS hostname"
-                + " verification for every JDK HttpClient: anyone on the network path to " + endpoint + " could"
-                + " impersonate it with any trusted certificate and read the key material and tokens it is sent."
-                + " Refusing to build the Azure Key Vault provider; remove the property (it is accepted only when every"
-                + " https endpoint is a literal loopback host, as with an emulator)";
+    static String jdkSwitchRefusal(boolean hostnameOff, boolean secretLogging, String endpoint, boolean loopback) {
+        if (loopback) {
+            return null;
+        }
+        if (secretLogging) {
+            return "the JVM runs with -D" + JdkHttpClientSwitches.LOG + " naming a category (headers, all, content or"
+                    + " frames) that makes the JDK print every request header unredacted: the bearer token for "
+                    + endpoint + " would reach the log. Refusing to build the Azure Key Vault provider; restrict the"
+                    + " property to errors,requests (it is accepted with headers only when every endpoint is a literal"
+                    + " loopback host, as with an emulator)";
+        }
+        if (hostnameOff) {
+            return "the JVM runs with -D" + JdkHttpClientSwitches.DISABLE_HOSTNAME_VERIFICATION + ", which turns off"
+                    + " TLS hostname verification for every JDK HttpClient that does not pin it. The provider pins it"
+                    + " for " + endpoint + ", but refuses to run key custody in a JVM configured to accept impostors;"
+                    + " remove the property (it is accepted only when every endpoint is a literal loopback host, as"
+                    + " with an emulator)";
+        }
+        return null;
     }
 
     private static List<X509Certificate> loadCertificates(Path file) {
