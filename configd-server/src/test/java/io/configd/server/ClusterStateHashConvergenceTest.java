@@ -1,11 +1,14 @@
 package io.configd.server;
 
+import io.configd.raft.CommitOutcome;
 import io.configd.raft.ProposalResult;
 import io.configd.raft.ProposeOutcome;
+import io.configd.raft.RaftLog;
 import io.configd.raft.RaftNode;
 import io.configd.raft.RaftRole;
 import io.configd.replication.MultiRaftDriver;
 import io.configd.store.CommandCodec;
+import io.configd.store.ConfigStateMachine;
 import io.configd.store.SigningKeyStore;
 
 import org.junit.jupiter.api.AfterEach;
@@ -25,7 +28,10 @@ import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -37,6 +43,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * by replaying the log, and each node's hash equals {@code sha256(snapshot()[12:])}, the value
  * {@code ops/scripts/restore-conformance-check.sh} computes over a snapshot file. The keys include a set
  * whose {@code hashCode()}s collide, the case where HAMT iteration order depends on history.
+ * <p>
+ * The hashes are compared at a common applied index: each node's hash, applied index and contents are
+ * read together on its owner thread, and the comparison waits until every node has applied the same
+ * prefix. Two nodes that applied the same committed prefix must hold the same state; nodes read at
+ * different indexes may legitimately differ, because the hash covers the signing epoch and every
+ * mutating entry, even a repeated put of an unchanged value, advances it.
  */
 @Timeout(300) // hang detection only; every phase bounds itself with a deadline-poll
 class ClusterStateHashConvergenceTest {
@@ -44,6 +56,8 @@ class ClusterStateHashConvergenceTest {
     private static final int NODES = 3;
     private static final long STABILIZE_MS = 60_000;
     private static final long REPLICATE_MS = 45_000;
+    /** How long one accepted proposal may stay undecided before it is proposed again. */
+    private static final long ATTEMPT_MS = 10_000;
     private static final long POLL_MS = 50;
 
     private static final String[] PROPS = {
@@ -57,6 +71,8 @@ class ClusterStateHashConvergenceTest {
     };
     private final Map<String, String> saved = new HashMap<>();
     private final List<ConfigdServer> running = new ArrayList<>();
+    /** Every proposal attempt and its fate, printed with a failure. */
+    private final List<String> proposals = new ArrayList<>();
 
     @BeforeEach
     void setPosture() {
@@ -105,8 +121,10 @@ class ClusterStateHashConvergenceTest {
             running.add(servers[i]);
         }
 
-        int leader = awaitStableLeader(servers, -1);
-        assertTrue(leader >= 0, "the cluster must elect a stable leader");
+        // Any elected leader will do: the lagging node only has to miss writes, and propose() follows the
+        // leadership wherever it moves.
+        int leader = awaitLeader(servers);
+        assertTrue(leader >= 0, "the cluster must elect a leader");
         int lagging = (leader + 1) % NODES;
 
         commit(servers, -1, "warm/up", "v0");
@@ -120,34 +138,110 @@ class ClusterStateHashConvergenceTest {
         commitDelete(servers, lagging, "Aa");
         commit(servers, lagging, "Aa", "v:Aa-again");
 
-        // Compact the leader's log past everything the lagging node holds, so it can only catch up from
-        // a snapshot.
-        int current = awaitStableLeader(servers, lagging);
-        MultiRaftDriver leaderDriver = servers[current].driver();
-        assertTrue(leaderDriver.ownerExecutor(0).submit(() -> leaderDriver.getGroup(0).triggerSnapshot())
-                .get(10, TimeUnit.SECONDS), "the leader must take a snapshot");
+        // Compact every live node's log past everything the lagging node holds, so whichever of them
+        // leads when it rejoins, it can only catch up from a snapshot.
+        for (int i = 0; i < NODES; i++) {
+            if (i != lagging) {
+                assertTrue(onOwner(servers[i], RaftNode::triggerSnapshot), "node " + i + " must take a snapshot");
+            }
+        }
 
         ConfigdServer rejoined = ConfigdServer.start(configs[lagging]);
         servers[lagging] = rejoined;
         running.add(rejoined);
         long committed = commit(servers, -1, "after/rejoin", "v1");
-        assertTrue(awaitUntil(() -> appliedIndex(rejoined) >= committed),
-                "the lagging node must catch up to " + committed + " (got " + appliedIndex(rejoined) + ")");
         long rejoinedSnapshotIndex = onOwner(rejoined, node -> node.log().snapshotIndex());
-        assertTrue(rejoinedSnapshotIndex > 0, "the lagging node must have been restored from a snapshot");
+        assertTrue(rejoinedSnapshotIndex > 0, () -> "the lagging node (" + lagging
+                + ") must have been restored from a snapshot" + diagnostics(servers, -1));
 
-        String expected = servers[current].stateMachine().stateMachineHashHex();
-        for (int i = 0; i < NODES; i++) {
-            ConfigdServer s = servers[i];
-            assertEquals(expected, s.stateMachine().stateMachineHashHex(), "node " + i + "'s state hash");
-            byte[] snap = onOwner(s, node -> s.stateMachine().snapshot());
-            assertEquals(sha256HexOfPayload(snap), s.stateMachine().stateMachineHashHex(),
-                    "node " + i + ": hash == sha256(snapshot()[12:]), the restore-conformance check");
+        List<NodeView> cut = awaitCommonAppliedIndex(servers, committed);
+        assertTrue(cut != null, () -> "the nodes never applied the same index at or past " + committed
+                + diagnostics(servers, -1));
+        String expected = cut.get(0).hash();
+        for (NodeView v : cut) {
+            assertEquals(expected, v.hash(), () -> "node " + v.node() + "'s state hash at applied index "
+                    + v.lastApplied() + " (lagging node " + lagging + ")" + diagnostics(cut));
+            assertEquals(v.snapshotPayloadHash(), v.hash(), () -> "node " + v.node()
+                    + ": hash == sha256(snapshot()[12:]), the restore-conformance check" + diagnostics(cut));
         }
     }
 
+    /** One node's state, read in a single owner-thread task so every field describes the same applied index. */
+    private record NodeView(int node, RaftRole role, long term, long commitIndex, long lastApplied, long lastIndex,
+                            long snapshotIndex, long signingEpoch, long sequence, String hash,
+                            String snapshotPayloadHash, Map<String, String> contents) {
+
+        @Override
+        public String toString() {
+            return "node " + node + ": role=" + role + " term=" + term + " commit=" + commitIndex
+                    + " applied=" + lastApplied + " lastIndex=" + lastIndex + " snapshotIndex=" + snapshotIndex
+                    + " signingEpoch=" + signingEpoch + " sequence=" + sequence + " hash=" + hash
+                    + "\n    contents=" + contents;
+        }
+    }
+
+    private static NodeView view(int index, ConfigdServer s) throws Exception {
+        ConfigStateMachine sm = s.stateMachine();
+        return onOwner(s, node -> {
+            RaftLog log = node.log();
+            Map<String, String> contents = new TreeMap<>();
+            sm.store().snapshot().data().forEach((k, v) ->
+                    contents.put(k, new String(v.value(), StandardCharsets.UTF_8) + "@" + v.version()));
+            return new NodeView(index, node.role(), node.currentTerm(), log.commitIndex(), log.lastApplied(),
+                    log.lastIndex(), log.snapshotIndex(), sm.signingEpoch(), sm.sequenceCounter(),
+                    sm.stateMachineHashHex(), sha256HexOfPayload(sm.snapshot()), contents);
+        });
+    }
+
+    private static List<NodeView> viewsOf(ConfigdServer[] servers, int excluded) throws Exception {
+        List<NodeView> views = new ArrayList<>();
+        for (int i = 0; i < servers.length; i++) {
+            if (i != excluded) {
+                views.add(view(i, servers[i]));
+            }
+        }
+        return views;
+    }
+
+    /**
+     * Polls until every node has applied the same index, at or past {@code floor}, and returns those views;
+     * null if that never happens within the replication budget.
+     */
+    private static List<NodeView> awaitCommonAppliedIndex(ConfigdServer[] servers, long floor) throws Exception {
+        long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(REPLICATE_MS);
+        do {
+            List<NodeView> views = viewsOf(servers, -1);
+            long applied = views.get(0).lastApplied();
+            if (applied >= floor && views.stream().allMatch(v -> v.lastApplied() == applied)) {
+                return views;
+            }
+            Thread.sleep(POLL_MS);
+        } while (System.nanoTime() < end);
+        return null;
+    }
+
+    /** Failure diagnostics read fresh from every live node; never throws, so it cannot mask the failure. */
+    private String diagnostics(ConfigdServer[] servers, int excluded) {
+        try {
+            return diagnostics(viewsOf(servers, excluded));
+        } catch (Exception e) {
+            return diagnostics(List.of()) + "\n  node state unavailable: " + e;
+        }
+    }
+
+    private String diagnostics(List<NodeView> views) {
+        StringBuilder sb = new StringBuilder("\n  proposals:");
+        for (String p : proposals) {
+            sb.append("\n    ").append(p);
+        }
+        for (NodeView v : views) {
+            sb.append("\n  ").append(v);
+        }
+        return sb.toString();
+    }
+
     private interface OwnerCall<T> {
-        T call(RaftNode node);
+        T call(RaftNode node) throws Exception;
     }
 
     private static <T> T onOwner(ConfigdServer s, OwnerCall<T> call) throws Exception {
@@ -163,7 +257,15 @@ class ClusterStateHashConvergenceTest {
         return propose(servers, excluded, CommandCodec.encodeDelete(key), "delete " + key);
     }
 
-    /** Proposes on the current leader, retrying across leadership changes, until every live node applied it. */
+    /**
+     * Proposes on the current leader until the entry is known to have committed, then waits until every live
+     * node applied it; returns the entry's index. The outcome is the entry's own, from the same
+     * {@code whenCommitOutcome} registration the write path uses, never "the applied index moved". The propose
+     * task is awaited for the whole budget: a task that timed out would still run on the owner later, beside
+     * the retry. An accepted entry still undecided after {@link #ATTEMPT_MS}, typically because its leader was
+     * deposed before it committed, is proposed again and may then commit twice, which the common-applied-index
+     * comparison tolerates.
+     */
     private long propose(ConfigdServer[] servers, int excluded, byte[] cmd, String what) throws Exception {
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(REPLICATE_MS);
         long committed = -1;
@@ -174,35 +276,50 @@ class ClusterStateHashConvergenceTest {
                 continue;
             }
             MultiRaftDriver driver = servers[leader].driver();
-            long before = appliedIndex(servers[leader]);
+            CompletableFuture<CommitOutcome> fate = new CompletableFuture<>();
             ProposeOutcome outcome;
             try {
-                outcome = driver.ownerExecutor(0).submit(() -> driver.propose(0, cmd)).get(5, TimeUnit.SECONDS);
-            } catch (Exception e) {
-                Thread.sleep(POLL_MS);
-                continue;
+                outcome = driver.ownerExecutor(0).submit(() -> {
+                    ProposeOutcome o = driver.propose(0, cmd);
+                    if (o.result() == ProposalResult.ACCEPTED) {
+                        driver.getGroup(0).whenCommitOutcome(o.index(), o.term(), fate::complete);
+                    }
+                    return o;
+                }).get(Math.max(1, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+            } catch (TimeoutException e) {
+                proposals.add("'" + what + "' on node " + leader + ": propose task did not run in time");
+                break;
             }
             if (outcome.result() != ProposalResult.ACCEPTED) {
+                proposals.add("'" + what + "' on node " + leader + ": " + outcome.result());
                 Thread.sleep(POLL_MS);
                 continue;
             }
-            while (System.nanoTime() < deadline) {
-                long now = appliedIndex(servers[leader]);
-                if (now > before) {
-                    committed = now;
-                    break;
-                }
-                Thread.sleep(POLL_MS);
+            long wait = Math.min(TimeUnit.MILLISECONDS.toNanos(ATTEMPT_MS), deadline - System.nanoTime());
+            CommitOutcome result;
+            try {
+                result = fate.get(Math.max(1, wait), TimeUnit.NANOSECONDS);
+            } catch (TimeoutException e) {
+                proposals.add("'" + what + "' on node " + leader + " at " + outcome.index() + "/t" + outcome.term()
+                        + ": undecided");
+                continue;
+            }
+            proposals.add("'" + what + "' on node " + leader + " at " + outcome.index() + "/t" + outcome.term()
+                    + ": " + result.kind());
+            if (result.kind() == CommitOutcome.Kind.COMMITTED) {
+                committed = outcome.index();
             }
         }
-        assertTrue(committed > 0, "'" + what + "' did not commit in time");
+        assertTrue(committed > 0, () -> "'" + what + "' did not commit in time" + diagnostics(servers, excluded));
         final long target = committed;
         for (int i = 0; i < servers.length; i++) {
             if (i == excluded) {
                 continue;
             }
             ConfigdServer s = servers[i];
-            assertTrue(awaitUntil(() -> appliedIndex(s) >= target), "node " + i + " did not apply " + what);
+            int node = i;
+            assertTrue(awaitUntil(() -> appliedIndex(s) >= target), () -> "node " + node + " did not apply " + what
+                    + " at " + target + diagnostics(servers, excluded));
         }
         return committed;
     }
@@ -229,19 +346,12 @@ class ClusterStateHashConvergenceTest {
         return leader;
     }
 
-    private static int awaitStableLeader(ConfigdServer[] servers, int excluded) throws InterruptedException {
+    private static int awaitLeader(ConfigdServer[] servers) throws InterruptedException {
         long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(STABILIZE_MS);
-        int candidate = -1;
-        int stable = 0;
         while (System.nanoTime() < end) {
-            int leader = leaderFor(servers, excluded);
-            if (leader >= 0 && leader == candidate) {
-                if (++stable >= 10) {
-                    return leader;
-                }
-            } else {
-                candidate = leader;
-                stable = (leader >= 0) ? 1 : 0;
+            int leader = leaderFor(servers, -1);
+            if (leader >= 0) {
+                return leader;
             }
             Thread.sleep(POLL_MS);
         }
