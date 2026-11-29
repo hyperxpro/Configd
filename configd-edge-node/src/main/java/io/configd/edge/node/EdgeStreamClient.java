@@ -5,7 +5,6 @@ import io.configd.common.auth.Credential;
 import io.configd.common.auth.CredentialExpiryPolicy;
 import io.configd.distribution.wire.EdgeFrame;
 import io.configd.distribution.wire.EdgeFrameCodec;
-import io.configd.distribution.wire.WatchCursor;
 import io.configd.edge.EdgeClientCore;
 import io.configd.transport.TlsConfig;
 import io.configd.transport.TlsManager;
@@ -396,16 +395,13 @@ public final class EdgeStreamClient implements AutoCloseable {
             // writer thread exists, so frame order is deterministic. Resume cursor = the
             // core's applied cursor; the failover-resume reserved field carries the same
             // cursor once a PREVIOUS endpoint had been reached.
-            // While a poison quarantine is in flight the resume cursor is 0 (the forced
-            // snapshot re-bootstrap) — derived from core state, not from a one-shot
-            // directive memory, so a failed connect attempt cannot lose it.
-            long cursor = core.poisonPolicy().quarantinedSeq() >= 0 ? 0L : core.cursor();
-            // Bind the topology epoch to the resume token. This edge is static-N, so it stamps
-            // the single deploy-time epoch (INITIAL_TOPOLOGY_EPOCH); a superseded epoch is
-            // refused STALE_TOPOLOGY, driving a full re-hydrate. It does not track live topology
-            // changes.
+            // While a poison quarantine or a topology re-hydration is owed the resume cursor is
+            // 0 — derived from core state, not from a one-shot directive memory, so a failed
+            // connect attempt cannot lose it. The epoch is the one the cursor belongs to, which
+            // the core adopts from a snapshot naming another (RFC 06 F5-3).
+            long cursor = core.subscribeCursor();
             EdgeFrame.Subscribe subscribe = new EdgeFrame.Subscribe(
-                    prefixes.isEmpty(), prefixes, WatchCursor.INITIAL_TOPOLOGY_EPOCH, cursor,
+                    prefixes.isEmpty(), prefixes, core.topologyEpoch(), cursor,
                     failedOver ? cursor : -1L, edgeId, acceptFiltered);
             OutputStream out = socket.getOutputStream();
             if (authCredential != null) {

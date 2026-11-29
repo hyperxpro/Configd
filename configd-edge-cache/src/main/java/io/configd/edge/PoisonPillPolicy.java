@@ -104,6 +104,26 @@ public final class PoisonPillPolicy {
         }
     }
 
+    /**
+     * Forgets the failing and quarantined seqs after the edge adopted another topology epoch: they are positions of
+     * the old epoch, and the same seq in the new one is a different delta. The snapshot that brought the new epoch
+     * applied, so a forced re-bootstrap in flight has succeeded.
+     */
+    public void forgetPositions() {
+        if (terminal) {
+            return;
+        }
+        if (lastFailingSeq >= 0) {
+            detector.recordSuccess(key(lastFailingSeq));
+            lastFailingSeq = -1L;
+        }
+        if (quarantinedSeq >= 0) {
+            LOG.info("poison pill quarantine of seq " + quarantinedSeq + " released: the edge adopted another "
+                    + "topology epoch from a snapshot that applied");
+            clearQuarantine();
+        }
+    }
+
     private Action recordFailure(long seq, String kind, RuntimeException cause) {
         retries++;
         increment(retriesCounter);

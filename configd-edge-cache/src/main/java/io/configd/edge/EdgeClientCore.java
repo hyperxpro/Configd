@@ -4,6 +4,7 @@ import io.configd.common.Clock;
 import io.configd.distribution.CommitNotification;
 import io.configd.distribution.wire.EdgeFrame;
 import io.configd.distribution.wire.EdgeSnapshotCodec;
+import io.configd.distribution.wire.WatchCursor;
 import io.configd.observability.InvariantMonitor;
 import io.configd.observability.MetricsRegistry;
 import io.configd.store.ConfigDelta;
@@ -22,8 +23,8 @@ import java.util.Objects;
  * Transport-agnostic edge client session engine (client-side analogue of
  * {@code FanOutSessionCore}). Owns ALL protocol handling for one fan-out connection:
  * frame decode-effects, the signed-chain apply, snapshot reassembly + cutover, the
- * covered-frontier staleness measure, periodic cursor acknowledgement, and reconnect
- * directives on server silence. It is:
+ * covered-frontier staleness measure, periodic cursor acknowledgement, the topology epoch, and
+ * reconnect directives on server silence. It is:
  * <ul>
  *   <li><b>transport-free</b> - no socket, TLS, or {@code java.net} type appears here; the
  *       only boundary is the {@link FrameSink} (outbound) and the {@link ConnectionDirective}
@@ -66,11 +67,15 @@ import java.util.Objects;
  *   <li><b>SNAPSHOT_BEGIN / SNAPSHOT_CHUNK / SNAPSHOT_END</b> - reassemble via
  *       {@link EdgeSnapshotCodec}; REFUSE a backward snapshot ({@code seq < cursor},
  *       re-acking the real position - monotonicity guard); else atomic
- *       {@code loadSnapshot} + {@code resetGap}, {@code cursor = snapshotSeq}, ack.</li>
+ *       {@code loadSnapshot} + {@code resetGap}, {@code cursor = snapshotSeq}, ack. A snapshot
+ *       whose trailer names another topology epoch (TLV {@code 0x0003}) is never backward: its
+ *       epoch is adopted and every position of the old one dropped (RFC 06 F5-3).</li>
  *   <li><b>HEARTBEAT</b> - covered-frontier advance: advance the staleness frontier only when
  *       {@code latestSeq == cursor}; always record cursor-lag = {@code latestSeq - cursor}.</li>
  *   <li><b>ERROR_CLOSE</b> - recorded; {@code DEMOTED_TO_CATCHUP} is informational (the
- *       snapshot follows); a fatal close queues a reconnect directive at the current cursor.</li>
+ *       snapshot follows); {@code STALE_TOPOLOGY} queues a reconnect from cursor 0, whose
+ *       snapshot names the server's epoch, while the view keeps serving until it lands; any
+ *       other fatal close queues a reconnect directive at the current cursor.</li>
  * </ul>
  *
  * <h2>{@link #tick(long)}</h2>
@@ -190,6 +195,16 @@ public final class EdgeClientCore {
     /** Wall time (injected clock) of the last frame received on this connection, -1 until the first. */
     private long lastFrameAtMillis = -1L;
 
+    /** The topology epoch {@link #cursor} belongs to (RFC 06 F5-3), named in every {@code SUBSCRIBE}. */
+    private volatile long topologyEpoch = WatchCursor.INITIAL_TOPOLOGY_EPOCH;
+
+    /**
+     * Set by a {@code STALE_TOPOLOGY} refusal until a snapshot or a {@code TAIL} answer settles it: the next
+     * {@code SUBSCRIBE} asks from 0, which a server at any epoch serves, while {@link #cursor} stays the floor
+     * against a server that turns out to be at this edge's epoch after all.
+     */
+    private boolean rehydrateOwed;
+
     /** Server-chosen subscription mode from SUBSCRIBE_OK; null until subscribed. */
     private EdgeFrame.Mode mode;
 
@@ -266,6 +281,8 @@ public final class EdgeClientCore {
     private int verifyRejections;
     private int disconnectedRebootstraps;
     private int snapshotChunksRejected;
+    private int staleTopologyRefusals;
+    private int topologyEpochChanges;
 
     /**
      * Sim/test constructor: no signature verifier, no epoch persistence (signature rows
@@ -416,6 +433,11 @@ public final class EdgeClientCore {
         // SNAPSHOT_FIRST: the server owes us a snapshot -- the heal is already in flight,
         // so the gap/DISCONNECTED resubscribe directives stay suppressed until it lands.
         this.snapshotExpected = (ok.mode() == EdgeFrame.Mode.SNAPSHOT_FIRST);
+        if (ok.mode() == EdgeFrame.Mode.TAIL) {
+            // A server serves a SUBSCRIBE naming another epoch only with a snapshot, so TAIL means it is
+            // at this edge's epoch and the cursor is a position there.
+            rehydrateOwed = false;
+        }
         // latestSeq from the handshake seeds the cursor-lag view until the first heartbeat.
         this.lastHeartbeatLatestSeq = ok.latestSeq();
         this.cursorLag = Math.max(0L, ok.latestSeq() - cursor);
@@ -586,17 +608,22 @@ public final class EdgeClientCore {
         long seq = e.snapshotSeq();
         try {
             byte[] body = EdgeSnapshotCodec.reassemble(pendingChunks);
-            ConfigSnapshot snapshot = EdgeSnapshotCodec.deserialize(body);
+            EdgeSnapshotCodec.Parsed parsed = EdgeSnapshotCodec.deserializeWithTrailer(body);
+            ConfigSnapshot snapshot = parsed.snapshot();
             inSnapshot = false;
             pendingChunks.clear();
             pendingSnapshotSeq = -1L;
             snapshotExpected = false;
+            long servedEpoch = parsed.topologyEpoch();
+            boolean newEpoch = servedEpoch != 0L && servedEpoch != topologyEpoch;
 
             // Refuse a backward snapshot (seq < cursor) -- the edge never regresses.
             // Re-ack the real (higher) cursor so the server's ack-lag clears and it stops
-            // re-sending the stale snapshot.
-            if (seq < cursor) {
+            // re-sending the stale snapshot. A snapshot of another epoch is never backward:
+            // the cursor is a position of the old epoch and orders nothing in the new one.
+            if (!newEpoch && seq < cursor) {
                 backwardSnapshotsRefused++;
+                rehydrateOwed = false; // a server at this edge's epoch: the cursor is a position there
                 ackCursor();
                 return;
             }
@@ -613,6 +640,15 @@ public final class EdgeClientCore {
             client.loadSnapshot(snapshot);
             readStore.loadSnapshot(snapshot);
             applier.resetGap();
+            if (newEpoch) {
+                // Every position of the old epoch is void (RFC 06 F5-3): the ack watermark and the
+                // poison policy's seqs name nothing in the new one.
+                topologyEpoch = servedEpoch;
+                topologyEpochChanges++;
+                lastAckedSeq = -1L;
+                poisonPolicy.forgetPositions();
+            }
+            rehydrateOwed = false;
             cursor = seq;
             refreshCursorLag();
             poisonPolicy.onProgress(cursor);
@@ -670,6 +706,14 @@ public final class EdgeClientCore {
                 // No reconnect -- the session continues; the snapshot heals the cursor. The
                 // owed snapshot suppresses the gap/DISCONNECTED resubscribe directives.
                 snapshotExpected = true;
+            case STALE_TOPOLOGY -> {
+                // The cursor belongs to an epoch this server no longer serves (RFC 06 F5-3). The refusal
+                // names no epoch; a SUBSCRIBE from 0 is served at the server's, and its snapshot names it.
+                // Until that snapshot replaces the view whole, the view keeps serving as it is.
+                staleTopologyRefusals++;
+                rehydrateOwed = true;
+                queueReconnect(0L, "error-close:" + err.code());
+            }
             default -> queueReconnect(cursor, "error-close:" + err.code());
         }
     }
@@ -798,6 +842,29 @@ public final class EdgeClientCore {
 
     public long cursor() {
         return cursor;
+    }
+
+    /**
+     * The resume cursor the next {@code SUBSCRIBE} carries: 0 while a forced snapshot re-bootstrap
+     * (a poison quarantine) or a topology re-hydration is owed, else {@link #cursor()}.
+     */
+    public long subscribeCursor() {
+        return (rehydrateOwed || poisonPolicy.quarantinedSeq() >= 0) ? 0L : cursor;
+    }
+
+    /** The topology epoch the cursor belongs to, which the next {@code SUBSCRIBE} names (RFC 06 F5-3). */
+    public long topologyEpoch() {
+        return topologyEpoch;
+    }
+
+    /** {@code STALE_TOPOLOGY} refusals received: positioned subscribes a server refused for their epoch. */
+    public int staleTopologyRefusals() {
+        return staleTopologyRefusals;
+    }
+
+    /** Snapshots that named a topology epoch other than this edge's, which the edge then adopted. */
+    public int topologyEpochChanges() {
+        return topologyEpochChanges;
     }
 
     /** The current store version (== cursor on the steady state). */
