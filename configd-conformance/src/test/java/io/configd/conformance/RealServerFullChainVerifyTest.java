@@ -209,6 +209,57 @@ class RealServerFullChainVerifyTest {
         }
     }
 
+    /**
+     * Red-team regression (round 3): the honest server's own refusal must reach the application. When the serving
+     * node refuses to re-sign a delta (here an unsigned one in its buffer), {@code WatchMultiplexSink} ends the watch
+     * with {@code WATCH_CANCELED(SERVER_SHUTDOWN)} and closes. The client took that as the cancel-ack of a
+     * {@code WATCH_CANCEL} it had never sent and marked the watch closed. That disabled W8-4c staleness and the
+     * reconnect re-create, and delivered no terminal, so the watch was abandoned. It must now end visibly, on its
+     * own terms.
+     *
+     * <p>The sink queues that frame and the transport teardown then writes its {@code ERROR_CLOSE} and closes, so
+     * the frame reaches the client in only some runs (2 of 4 observed). This test therefore catches the
+     * vulnerable build only when the frame wins that race; the deterministic regression is
+     * {@code WatchCancelAckPocTest} in configd-client-edge.
+     */
+    @Test
+    @Tag("clause:W8-4c")
+    void aReSigningRefusalByTheRealServerEndsTheWatchVisibly() throws Exception {
+        KeyPair clusterKey = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        ConfigSigner signer = new ConfigSigner(clusterKey);
+        startServer(signer);
+        publish(signer, 1, "/app/a", "1");
+        relay = new Relay(server.localPort());
+        ConfigdClientConfig cfg = ConfigdClientConfig.builder()
+                .endpoint("127.0.0.1", relay.port()).allowPlaintext(true).verifyWith(clusterKey.getPublic())
+                .credentialSource(CredentialSource.staticBearer(TOKEN))
+                .retryPolicy(new RetryPolicy(Duration.ofMillis(10), Duration.ofMillis(100), 2))
+                .fullChainMaxStaleness(Duration.ofSeconds(3)).limits(longIdle()).build();
+        try (ConfigdEdgeClient client = ConfigdEdgeClient.open(cfg)) {
+            Watch watch = client.watch(WatchTarget.prefix("/app/")
+                    .with(WatchTarget.Flag.FULL_CHAIN_VERIFY, WatchTarget.Flag.WITH_INITIAL_SNAPSHOT),
+                    WatchOptions.defaults());
+            List<WatchEvent> events = subscribe(watch);
+            await("the attested base delivered /app/a", () -> values(events).contains("1"));
+
+            // An unsigned delta reaches the serving node's buffer: it refuses to re-sign it (never launders).
+            byte[] bytes = "2".getBytes(StandardCharsets.UTF_8);
+            buffer.publish(new CommitNotification(2, T0 + 2, new ConfigDelta(1, 2,
+                    List.of(new ConfigMutation.Put("/app/b", bytes)), null, 2, null)));
+            ExecutionException ee = assertThrows(ExecutionException.class,
+                    () -> watch.terminalFuture().get(20, TimeUnit.SECONDS),
+                    "the application is told the watch ended; it does not go silent");
+            // The vulnerable build abandoned the watch: it reconnected without a WATCH_CREATE and only the server's
+            // pre-SUBSCRIBE deadline ended it, as a misleading PROTOCOL_VIOLATION. A relay heartbeating the bare
+            // connection avoids that deadline and the watch then never ends (WatchCancelAckPocTest).
+            assertFalse(ee.getCause() instanceof io.configd.client.ProtocolViolationException,
+                    "the watch was re-created and ended on its own terms, not abandoned: " + ee.getCause());
+            assertTrue(relay.serverFrames().stream().filter(f -> f instanceof EdgeFrame.WatchCreated).count() >= 2,
+                    "the client re-created the watch after the server ended it");
+            assertEquals(List.of("1"), values(events), "nothing unsigned was delivered");
+        }
+    }
+
     // ---------------------------------------------------------------------------------------------------
 
     /** A pass-through TCP relay that decodes and records every server-to-client frame. */

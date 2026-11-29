@@ -124,7 +124,12 @@ the **carrier** names the **scope**. A driver **MUST** combine them:
   (13) and, on a **token/basic** edge, `AUTH_FAIL` (4) — both connection-fatal framed closes (§06 §6A).
 - **`WATCH_CANCELED` (`0x0F`)** is **per-watch-scope** (the connection and sibling watches survive); it carries
   `NOT_AUTHORIZED` (11), `GAP_UNRECOVERABLE` (6) on the `0x02` plane, `STALE_TOPOLOGY` (12) for a watch, and
-  `SERVER_SHUTDOWN` (9) as a `WATCH_CANCEL` ack.
+  `SERVER_SHUTDOWN` (9) as a `WATCH_CANCEL` ack. A `SERVER_SHUTDOWN` on a `WATCH_CANCELED` for a watch with **no
+  `WATCH_CANCEL` outstanding** is **not** an ack: the server sends it when it ends a watch it will not serve (e.g.
+  a refused `shard_bound` re-signing), and the frame is unsigned, so a relay can forge it. A driver **MUST** treat it
+  as the server ending that watch, like any other retryable per-watch terminal: reconnect a dedicated watch, and end
+  a shared one visibly. It **MUST NOT** silently stop the watch, disable a W8-4c staleness check, or skip the
+  re-create on reconnect.
 - **`STALE_TOPOLOGY` (12)** is **carrier-dependent** like `GAP_UNRECOVERABLE`: per-watch (`WATCH_CANCELED`) for
   a watch, connection-fatal (`ERROR_CLOSE`) for a legacy `SUBSCRIBE`. It is a **v2-only** code (never emitted at
   v1 static-N).

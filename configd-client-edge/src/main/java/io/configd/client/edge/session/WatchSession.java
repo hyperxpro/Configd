@@ -102,6 +102,8 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
     private final java.util.concurrent.CompletableFuture<Void> created = new java.util.concurrent.CompletableFuture<>();
     private final java.util.concurrent.CompletableFuture<Void> watchTerminal = new java.util.concurrent.CompletableFuture<>();
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    /** Set by {@link #close()}: only then is a {@code WATCH_CANCELED(SERVER_SHUTDOWN)} the ack of our own cancel. */
+    private final AtomicBoolean cancelRequested = new AtomicBoolean(false);
 
     private final AtomicReference<Flow.Subscriber<? super WatchEvent>> subscriber = new AtomicReference<>();
     private final Object deliverLock = new Object();
@@ -194,7 +196,10 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
     }
 
     public void close() {
-        closed.set(true);
+        cancelRequested.set(true);
+        synchronized (deliverLock) {
+            closed.set(true); // under deliverLock: no event is emitted once the end is visible (see emit)
+        }
         watchTerminal.complete(null); // a user cancel is a normal end
         EdgeConnection c = connection;
         if (c != null) {
@@ -232,7 +237,9 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
 
     /** Ends only this watch's consumer (reactive subscriber / awaitCreated) without touching the connection. */
     public void errorStream(ConfigdException error) {
-        closed.set(true);
+        synchronized (deliverLock) {
+            closed.set(true); // under deliverLock: no event is emitted once the end is visible (see emit)
+        }
         if (!created.isDone()) {
             created.completeExceptionally(error);
         }
@@ -248,6 +255,11 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
 
     public boolean isClosed() {
         return closed.get();
+    }
+
+    /** True once the application cancelled this watch ({@link #close()}), so a cancel-ack is expected. */
+    boolean cancelRequested() {
+        return cancelRequested.get();
     }
 
     @Override
@@ -308,7 +320,7 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
 
     /** (Re)creates the watch on a freshly authenticated connection (fresh watch_id, saved cursor). */
     public void onConnected(EdgeConnection conn) {
-        if (closed.get()) {
+        if (closed.get() || watchTerminal.isDone()) {
             // The watch already ended (e.g. failed closed on staleness, W8-4c). Do NOT re-create it on a
             // background reconnect: that would resurrect a watch the application was already told is dead.
             return;
@@ -489,7 +501,9 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
     }
 
     private void checkFreshness() {
-        if (!fullChain || closed.get()) {
+        // Stops only once the application has been TOLD the watch ended (watchTerminal), never on a bare flag:
+        // anything that could set a flag without a terminal would otherwise switch W8-4c off silently.
+        if (!fullChain || watchTerminal.isDone()) {
             return;
         }
         long now = wallClock.getAsLong();
@@ -603,9 +617,18 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
 
     @Override
     public void onCancelAck() {
-        // The expected acknowledgement of our own WATCH_CANCEL (SERVER_SHUTDOWN on WATCH_CANCELED); the watch
-        // is done. We already closed the session on cancel(); nothing more to do.
-        closed.set(true);
+        if (cancelRequested.get()) {
+            // The expected acknowledgement of our own WATCH_CANCEL (SERVER_SHUTDOWN on WATCH_CANCELED); the watch
+            // is done. close() already completed watchTerminal; nothing more to do.
+            closed.set(true);
+            return;
+        }
+        // Not an ack: this client never sent WATCH_CANCEL. An honest server ends a watch this way when it refuses
+        // to serve it (WatchMultiplexSink.close), and WATCH_CANCELED is unsigned, so a relay can forge it. Marking
+        // the watch closed here ended it silently: no terminal, no re-create on reconnect, and the W8-4c staleness
+        // check switched off. Treat it as the server ending the watch: retryable, routed like any other terminal.
+        onWatchTerminal.accept(new UnavailableException(
+                "the server ended the watch (SERVER_SHUTDOWN) without a WATCH_CANCEL from this client"));
     }
 
     @Override
@@ -832,6 +855,9 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
 
     private void emit(WatchEvent event) {
         synchronized (deliverLock) {
+            if (closed.get()) {
+                return; // the watch ended (and the end may already be visible): nothing is emitted after it
+            }
             if (subscriber.get() == null) {
                 blockingQueue.offer(event); // blocking-facade mode; bounded via wantsMoreFrames
                 return;

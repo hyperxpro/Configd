@@ -78,10 +78,19 @@ public final class WatchMultiplexHandler implements InboundFrameHandler {
 
     @Override
     public void onCancelAck(long watchId) {
-        WatchSession w = byWatchId.remove(watchId);
-        if (w != null) {
-            all.remove(w);
+        WatchSession w = byWatchId.get(watchId);
+        if (w == null) {
+            return;
         }
+        if (w.cancelRequested()) {
+            byWatchId.remove(watchId);
+            all.remove(w); // the ack of the app's own cancel
+            return;
+        }
+        // Unsolicited (never a WATCH_CANCEL of ours): dropping the watch here ended it silently and it was never
+        // re-created. End it visibly instead; its siblings keep streaming.
+        terminateOne(w, new io.configd.client.UnavailableException(
+                "the server ended the watch (SERVER_SHUTDOWN) without a WATCH_CANCEL from this client"));
     }
 
     @Override
