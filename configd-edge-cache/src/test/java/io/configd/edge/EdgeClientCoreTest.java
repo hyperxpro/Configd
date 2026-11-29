@@ -29,7 +29,7 @@ import static org.junit.jupiter.api.Assertions.*;
  * <p>Covers the frame-handling matrix (SUBSCRIBE_OK mode, NOTIFY verify->filter->apply +
  * per-batch CURSOR_ACK, SNAPSHOT_* reassembly + cutover, backward-snapshot refusal,
  * HEARTBEAT covered-frontier including {@code latestSeq > cursor} never advancing it,
- * ERROR_CLOSE handling), the tick CURSOR_ACK + heartbeat-silence reconnect directive,
+ * ERROR_CLOSE handling), the tick CURSOR_ACK + server-silence reconnect directive,
  * and the monotonic-read seam routing.
  */
 class EdgeClientCoreTest {
@@ -428,6 +428,19 @@ class EdgeClientCoreTest {
     @Nested
     class DisconnectedRebootstrapDirective {
 
+        /**
+         * The frontier stalls for {@code ms} on a live connection: the server keeps sending
+         * HEARTBEATs, but each names a seq the edge has not applied, so none advances the
+         * frontier and the silence detector never fires.
+         */
+        private void stallOnALiveConnection(long ms) {
+            for (long t = 0; t < ms; t += 1_000) {
+                clock.advance(1_000);
+                core.onFrame(new EdgeFrame.Heartbeat(core.cursor() + 1, clock.currentTimeMillis()));
+                core.tick(clock.currentTimeMillis());
+            }
+        }
+
         @Test
         void liveTransitionIntoDisconnectedQueuesResubscribeAtCurrentCursor() {
             // Frontier established (CURRENT) and observed by a tick.
@@ -436,10 +449,9 @@ class EdgeClientCoreTest {
             assertEquals(StalenessTracker.State.CURRENT, core.stalenessState());
             assertFalse(core.hasDirective());
 
-            // The frontier stalls past the DISCONNECTED threshold (30s) with NO heartbeat
-            // ever seen (so this is not the silence detector firing).
-            clock.advance(31_000);
-            core.tick(clock.currentTimeMillis());
+            // The frontier stalls past the DISCONNECTED threshold (30s) while frames keep
+            // arriving (so this is not the silence detector firing).
+            stallOnALiveConnection(31_000);
 
             assertEquals(StalenessTracker.State.DISCONNECTED, core.stalenessState());
             assertEquals(1, core.disconnectedRebootstraps());
@@ -476,17 +488,16 @@ class EdgeClientCoreTest {
         void recoveryReArmsAfterTheEdgeHealsToCurrent() {
             core.onFrame(new EdgeFrame.Notify(List.of(notif(1, 0, 1, clock.timeMs, "a", "1"))));
             core.tick(clock.currentTimeMillis());
-            clock.advance(31_000);
-            core.tick(clock.currentTimeMillis());
+            stallOnALiveConnection(31_000);
             assertEquals(1, core.disconnectedRebootstraps());
             core.pollDirective();
+            assertFalse(core.hasDirective(), "the stall fired once, not once per tick");
             core.onReconnected();
 
             core.onFrame(new EdgeFrame.Notify(List.of(notif(2, 1, 2, clock.timeMs, "a", "2"))));
             core.tick(clock.currentTimeMillis());
             assertEquals(StalenessTracker.State.CURRENT, core.stalenessState());
-            clock.advance(31_000);
-            core.tick(clock.currentTimeMillis());
+            stallOnALiveConnection(31_000);
             assertEquals(2, core.disconnectedRebootstraps(), "one firing per DISCONNECTED entry");
         }
     }
@@ -594,11 +605,76 @@ class EdgeClientCoreTest {
 
         @Test
         void neverConnectedSessionDoesNotReconnectOnSilence() {
-            // No heartbeat ever seen -> the silence detector is dormant (connect is the shell's
+            // No frame ever seen -> the silence detector is dormant (connect is the shell's
             // concern, not a silence reconnect). A long idle must NOT queue a directive.
             clock.advance(100_000);
             core.tick(clock.currentTimeMillis());
             assertFalse(core.hasDirective());
+        }
+    }
+
+    /**
+     * RFC 06 F6-8: every server frame proves liveness. The server sends HEARTBEAT only when a
+     * session has sent nothing else for heartbeatMs, so a write storm streams NOTIFY frames and
+     * no HEARTBEAT at all.
+     */
+    @Nested
+    class LivenessOnEveryFrame {
+
+        @Test
+        void aWriteStormWithNoHeartbeatFramesDoesNotReconnect() {
+            core.onFrame(new EdgeFrame.SubscribeOk(0, EdgeFrame.Mode.TAIL));
+            core.onFrame(new EdgeFrame.Heartbeat(0, clock.currentTimeMillis()));
+            // Four seconds of commits every 10 ms: twice the 2000 ms window with no HEARTBEAT.
+            for (long seq = 1; seq <= 400; seq++) {
+                clock.advance(10);
+                core.onFrame(new EdgeFrame.Notify(List.of(
+                        notif(seq, seq - 1, seq, clock.timeMs, "k", "v" + seq))));
+                core.tick(clock.currentTimeMillis());
+                assertFalse(core.hasDirective(), "a NOTIFY stream is a live server (seq " + seq + ")");
+            }
+            assertEquals(400, core.cursor());
+            assertEquals(1, core.heartbeatsObserved(), "fixture: no HEARTBEAT during the storm");
+        }
+
+        @Test
+        void silenceAfterTheLastFrameOfAnyTypeStillReconnects() {
+            core.onFrame(new EdgeFrame.Notify(List.of(notif(1, 0, 1, clock.timeMs, "k", "v1"))));
+            clock.advance(2001);
+            core.tick(clock.currentTimeMillis());
+
+            var r = assertInstanceOf(EdgeClientCore.ConnectionDirective.ReconnectNextEndpoint.class,
+                    core.pollDirective());
+            assertTrue(r.reason().startsWith("server-silence:"), r.reason());
+            assertEquals(1, r.resumeCursor());
+        }
+
+        @Test
+        void everyFrameTypeRestartsTheWindow() {
+            core.onFrame(new EdgeFrame.SubscribeOk(5, EdgeFrame.Mode.SNAPSHOT_FIRST));
+            List<EdgeFrame> frames = new ArrayList<>();
+            frames.add(new EdgeFrame.ErrorClose(ErrorCode.DEMOTED_TO_CATCHUP, "ack-lag"));
+            frames.addAll(snapshotFrames(snapshot(5, "a", "1"), 5));
+            frames.add(new EdgeFrame.Heartbeat(5, clock.currentTimeMillis()));
+            for (EdgeFrame f : frames) {
+                clock.advance(1500);
+                core.tick(clock.currentTimeMillis());
+                core.onFrame(f);
+            }
+            clock.advance(2000);
+            core.tick(clock.currentTimeMillis());
+            assertFalse(core.hasDirective(), "each frame restarted the window");
+            clock.advance(1);
+            core.tick(clock.currentTimeMillis());
+            assertTrue(core.hasDirective(), "silence past the window after the last frame");
+        }
+
+        @Test
+        void theConnectionsFirstFrameArmsTheDetector() {
+            core.onFrame(new EdgeFrame.SubscribeOk(0, EdgeFrame.Mode.TAIL));
+            clock.advance(2001);
+            core.tick(clock.currentTimeMillis());
+            assertTrue(core.hasDirective(), "a SUBSCRIBE_OK and then nothing is a silent server");
         }
     }
 
