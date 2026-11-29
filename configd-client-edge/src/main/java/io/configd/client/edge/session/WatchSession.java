@@ -410,6 +410,15 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
             }
         } catch (io.configd.client.StaleStreamException stale) {
             failStaleClosed(stale);
+        } catch (ChainVerificationException rejected) {
+            if (fullChain) {
+                // W8-4a rule 4 is terminal in every state. The reader runs before onConnected (connect() starts it
+                // before doAuthenticate), so a frame can arrive while the connection reference is null or the
+                // previous, already-terminal connection, where failConnection is a no-op and the terminal is lost.
+                failStaleClosed(rejected);
+            } else {
+                onWatchTerminal.accept(rejected);
+            }
         } catch (ConfigdException fatal) {
             onWatchTerminal.accept(fatal);
         }
@@ -423,7 +432,8 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
      * {@code staleFired} stayed latched, so the watch neither failed closed nor ever retried: the relay could
      * withhold or freeze the stream forever with the application still believing its last state current. So the
      * app-visible terminal is delivered directly through {@link #errorStream} (which never depends on a live
-     * connection), and the live connection, when present, is still failed to stop the session promptly.
+     * connection), and the live connection, when present, is still failed to stop the session promptly. A
+     * full_chain_verify {@link ChainVerificationException} takes the same path, for the same reason.
      */
     private void failStaleClosed(ConfigdException stale) {
         EdgeConnection c = connection;
