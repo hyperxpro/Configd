@@ -457,10 +457,15 @@ state outlives the driver drops every key whose latest change has a version belo
 **client-emitted**). This is **mandatory flow-control**, not optional progress: see F10-3.
 
 **F6-8 `HEARTBEAT` (`0x08`)** — *server→client*; golden `heartbeat.bin`: `[8 u64] latestSeq` (RAW — F5-2)
-`[8 u64] serverNowMillis` (`[0,2^63)` — F5-1). A driver **SHOULD** treat a prolonged absence of `HEARTBEAT`
-(beyond a configured read-idle deadline) as a liveness failure and reconnect (F10-3). On an unfiltered
-session `latestSeq` is the buffer tip (the staleness clock); a driver **MUST NOT** advance its applied cursor
-from it (the tip may include commits it has not received).
+`[8 u64] serverNowMillis` (`[0,2^63)` — F5-1). A driver **SHOULD** treat a read-idle period, a span longer than
+a configured deadline in which no server→client frame of any type arrives, as a liveness failure and reconnect.
+Every frame proves the server alive, not only `HEARTBEAT`: the server sends a `HEARTBEAT` only when the session has
+sent no other frame for `heartbeatMs` (`edge.fanout.heartbeatMs`, default 250 ms), so a session that streams
+`NOTIFY` frames under sustained writes sends none, and a driver that timed `HEARTBEAT` frames alone would declare a
+healthy server dead and reconnect. The deadline **SHOULD** span several heartbeat intervals; the reference edge
+node's is `edge.heartbeat.silenceFactor` intervals (default 8, so 2 s) since the last frame of any type. On an
+unfiltered session `latestSeq` is the buffer tip (the staleness clock); a driver **MUST NOT** advance its applied
+cursor from it (the tip may include commits it has not received).
 
 **F6-8a filtered-HEARTBEAT semantics** (a `0x03` session that got `SUBSCRIBE_OK.filtered = 1`, ADR-0045). The
 frame layout is unchanged; `latestSeq` is **re-typed as the drained-through covered-S**: the server MUST have
@@ -789,7 +794,8 @@ within 10 s, so this never trips it.
 > **The deadline is DISARMED after the first routed frame — it is NOT a read-idle timeout for an established
 > subscriber.** A fan-out subscriber is idle **by design** (the server pushes; the client rarely sends), so
 > once the first frame arrives the deadline is cancelled and the connection is never read-idle-reaped; its
-> liveness is instead the server→client `HEARTBEAT` (F6-8) and the driver's own read-idle reconnect (F10-3). A
+> liveness is instead the server→client frame stream, which carries a `HEARTBEAT` whenever it is otherwise idle,
+> and the driver's own read-idle reconnect (F6-8). A
 > driver **MUST** send its first `SUBSCRIBE`/`WATCH_CREATE` promptly after the handshake (do not idle a
 > just-opened connection), and **SHOULD** still close connections it is no longer using so it does not hold a
 > session slot (F10-2).
@@ -957,6 +963,9 @@ F6-1…F6-9; a watch driver additionally needs §02 + F7.
       `DEMOTED_TO_CATCHUP` is a non-fatal mode to handle, not a close; continued lag ⇒ `QUARANTINED` with an
       identity cooldown to honor before reconnecting, retried at your backoff until it ends, never given up on
       (F10-3, F10-4).
+- [ ] Time liveness on **every** server frame, not on `HEARTBEAT` alone: a session that streams `NOTIFY` sends
+      no `HEARTBEAT`; reconnect only after a read-idle deadline of several heartbeat intervals with no frame at
+      all (F6-8).
 - [ ] Hand **every applied hydration snapshot** to the application as a **replacement** of the subscription's
       state, with an explicit signal, even an empty one (F6-6b).
 - [ ] A view that is not persisted re-hydrates from **cursor 0** after a restart; the persisted cursor is a
