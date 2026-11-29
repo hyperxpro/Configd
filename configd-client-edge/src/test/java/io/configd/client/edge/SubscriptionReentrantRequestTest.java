@@ -4,7 +4,6 @@ import io.configd.client.ConfigdClientConfig;
 import io.configd.client.HostileServerLimits;
 import io.configd.client.RetryPolicy;
 import io.configd.distribution.wire.EdgeFrame;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -20,22 +19,16 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
-/**
- * Verification round 6, property 6 (an application callback that re-enters the client API). Fails on purpose
- * against b3cb9f1.
- */
-@Tag("verify6-finding")
+/** An application callback that re-enters the subscription's reactive API. */
 @Timeout(90)
-class Verify6ReentrancyFindingsTest {
+class SubscriptionReentrantRequestTest {
 
     /**
      * Reactive Streams 3.3 ("Subscription.request MUST place an upper bound on possible synchronous recursion between
      * Publisher and Subscriber"), RFC 06 F6-6b (the whole base reaches the stream): the canonical subscriber that asks
-     * for one more item from inside onNext. Subscription.drainToSubscriber calls onNext under deliverLock, and
-     * request(n) calls drainToSubscriber again on the same thread, so a base of N keys recurses N deep on the
-     * connection's reader thread. With a 50 000-key store the reader thread dies of StackOverflowError (an Error, so
-     * neither drainToSubscriber's nor onFrame's catch sees it): no onError, no terminal, no reconnect, and the
-     * subscription silently stops part-way through its base.
+     * for one more item from inside onNext receives every change of a 50 000-key base and its BASE. The request made
+     * inside onNext adds demand to the drain already running on the reader thread instead of starting another, so the
+     * recursion stays one level deep however large the base.
      */
     @Test
     void aSubscriberThatRequestsFromOnNextReceivesAWholeLargeBase() throws Exception {

@@ -128,6 +128,7 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
     private long demand;         // guarded by deliverLock
     private long deliveredSeq;   // highest notification seq fully delivered to the subscriber (guarded)
     private boolean cancelled;   // guarded by deliverLock
+    private boolean draining;    // guarded by deliverLock: a drain is running further up this thread's stack
 
     private record Buffered(ConfigChange change, long ackSeq) {
         // ackSeq >= 0 iff this is the last change of its notification (delivering it advances deliveredSeq).
@@ -233,7 +234,7 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
             }
             long acked = drainToSubscriber();
             EdgeConnection c = connection;
-            if (c != null) {
+            if (c != null && acked >= 0) {
                 sendCursorAck(acked);
                 c.wakeReader(); // freed buffer space / new demand — resume reads
             }
@@ -497,6 +498,12 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
         }
     }
 
+    /**
+     * Hands buffered changes to the subscriber while it has demand and returns the delivered position, or {@code -1}
+     * when called from inside {@code onNext} (a {@code request} the subscriber makes there): the drain already
+     * running picks up the new demand, so the recursion stays one level deep (Reactive Streams 3.3) and that drain's
+     * caller acknowledges.
+     */
     private long drainToSubscriber() {
         Flow.Subscriber<? super ConfigChange> sub = subscriber.get();
         synchronized (deliverLock) {
@@ -505,18 +512,26 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
                 deliveredSeq = Math.max(deliveredSeq, cursor);
                 return cursor;
             }
-            while (!cancelled && demand > 0 && !deliveryBuffer.isEmpty()) {
-                Buffered b = deliveryBuffer.pollFirst();
-                demand--;
-                try {
-                    sub.onNext(b.change());
-                } catch (RuntimeException ex) {
-                    cancelled = true;
-                    break;
+            if (draining) {
+                return -1L;
+            }
+            draining = true;
+            try {
+                while (!cancelled && demand > 0 && !deliveryBuffer.isEmpty()) {
+                    Buffered b = deliveryBuffer.pollFirst();
+                    demand--;
+                    try {
+                        sub.onNext(b.change());
+                    } catch (RuntimeException ex) {
+                        cancelled = true;
+                        break;
+                    }
+                    if (b.ackSeq() >= 0) {
+                        deliveredSeq = Math.max(deliveredSeq, b.ackSeq());
+                    }
                 }
-                if (b.ackSeq() >= 0) {
-                    deliveredSeq = Math.max(deliveredSeq, b.ackSeq());
-                }
+            } finally {
+                draining = false;
             }
             return deliveredSeq;
         }

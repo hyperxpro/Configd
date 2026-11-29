@@ -83,6 +83,7 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
     private final ArrayDeque<Pending> buffer = new ArrayDeque<>();
     private long demand;       // guarded by deliverLock
     private boolean cancelled; // guarded by deliverLock
+    private boolean draining;  // guarded by deliverLock: a drain is running further up this thread's stack
     private final java.util.concurrent.LinkedBlockingQueue<Pending> blockingQueue =
             new java.util.concurrent.LinkedBlockingQueue<>();
     /** The last emitted event the application has not taken yet; the cursor to persist rides on it. */
@@ -712,19 +713,26 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
     private void drain() {
         Flow.Subscriber<? super WatchEvent> sub = subscriber.get();
         synchronized (deliverLock) {
-            if (sub == null) {
+            // A request(n) from inside onNext lands here; the drain already running picks up its demand, so the
+            // recursion stays one level deep (Reactive Streams 3.3).
+            if (sub == null || draining) {
                 return;
             }
-            while (!cancelled && demand > 0 && !buffer.isEmpty()) {
-                Pending p = buffer.pollFirst();
-                demand--;
-                try {
-                    sub.onNext(p.event);
-                } catch (RuntimeException ex) {
-                    cancelled = true;
-                    break;
+            draining = true;
+            try {
+                while (!cancelled && demand > 0 && !buffer.isEmpty()) {
+                    Pending p = buffer.pollFirst();
+                    demand--;
+                    try {
+                        sub.onNext(p.event);
+                    } catch (RuntimeException ex) {
+                        cancelled = true;
+                        break;
+                    }
+                    handedOver(p);
                 }
-                handedOver(p);
+            } finally {
+                draining = false;
             }
         }
     }
