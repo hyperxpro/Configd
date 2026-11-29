@@ -475,6 +475,78 @@ class RaftNodeTest {
                     "a leader that lost its quorum must not keep blocking a replacement");
         }
 
+        /**
+         * The shape of the nightly failure (testkit seed 602675466188): node 1's timer fires and it
+         * asks for PreVote at term 1; before the grants come back it votes for node 2's real term-1
+         * election. The grants were permission to run at term 1, so they must not start an election
+         * at term 2 that deposes the leader node 1 just voted for.
+         */
+        @Test
+        void preVoteGrantArrivingAfterVotingForAnotherCandidateDoesNotStartAnElection() {
+            TestCluster cluster = new TestCluster(3);
+            RaftNode node1 = cluster.nodes.get(NodeId.of(1));
+            RaftNode node3 = cluster.nodes.get(NodeId.of(3));
+            cluster.triggerElectionTimeout(NodeId.of(1));
+            List<RequestVoteRequest> preVotes =
+                    cluster.transports.get(NodeId.of(1)).messagesTo(NodeId.of(3), RequestVoteRequest.class);
+            assertEquals(1, preVotes.size());
+            assertTrue(preVotes.getFirst().preVote());
+            cluster.transports.get(NodeId.of(1)).clear();
+
+            node3.handleMessage(preVotes.getFirst());
+            List<RequestVoteResponse> grant =
+                    cluster.transports.get(NodeId.of(3)).messagesTo(NodeId.of(1), RequestVoteResponse.class);
+            assertTrue(grant.getFirst().voteGranted(), "node 3 has no leader and an equal log");
+
+            RaftLog log2 = cluster.logs.get(NodeId.of(2));
+            node1.handleMessage(new RequestVoteRequest(1, NodeId.of(2), log2.lastIndex(), log2.lastTerm(), false));
+            assertEquals(NodeId.of(2), node1.votedFor());
+            cluster.transports.get(NodeId.of(1)).clear();
+
+            node1.handleMessage(grant.getFirst());
+
+            assertEquals(RaftRole.FOLLOWER, node1.role());
+            assertEquals(1, node1.currentTerm(), "a stale PreVote round must not bump the term");
+            assertEquals(NodeId.of(2), node1.votedFor());
+            assertTrue(cluster.transports.get(NodeId.of(1)).messagesOfType(RequestVoteRequest.class).isEmpty(),
+                    "no RequestVote may follow a PreVote round the node abandoned");
+        }
+
+        /**
+         * Section 9.6: a pre-candidate that hears the leader returns to the follower state in the same
+         * term. A grant from its abandoned round arriving afterwards must not depose that leader.
+         */
+        @Test
+        void preVoteRoundEndsWhenTheCurrentLeaderIsHeard() {
+            TestCluster cluster = new TestCluster(3);
+            cluster.electLeader(NodeId.of(1));
+            RaftNode leader = cluster.nodes.get(NodeId.of(1));
+            RaftNode node3 = cluster.nodes.get(NodeId.of(3));
+            long term = leader.currentTerm();
+            cluster.transports.values().forEach(TestTransport::clear);
+
+            // Node 3 misses heartbeats long enough for its timer to fire.
+            cluster.triggerElectionTimeout(NodeId.of(3));
+            List<RequestVoteRequest> preVotes =
+                    cluster.transports.get(NodeId.of(3)).messagesTo(NodeId.of(2), RequestVoteRequest.class);
+            assertTrue(preVotes.getFirst().preVote());
+            cluster.transports.get(NodeId.of(3)).clear();
+
+            RaftLog log3 = cluster.logs.get(NodeId.of(3));
+            node3.handleMessage(new AppendEntriesRequest(term, NodeId.of(1), log3.lastIndex(), log3.lastTerm(),
+                    List.of(), log3.commitIndex()));
+            assertEquals(NodeId.of(1), node3.leaderId());
+            cluster.transports.get(NodeId.of(3)).clear();
+
+            // A grant from a peer that had also stopped hearing the leader, delivered late.
+            node3.handleMessage(new RequestVoteResponse(term, true, NodeId.of(2), true));
+
+            assertEquals(RaftRole.FOLLOWER, node3.role());
+            assertEquals(term, node3.currentTerm());
+            assertTrue(cluster.transports.get(NodeId.of(3)).messagesOfType(RequestVoteRequest.class).isEmpty());
+            assertEquals(RaftRole.LEADER, leader.role());
+        }
+
         @Test
         void leaderStillStepsDownOnRealHigherTermRequestVote() {
             // Stickiness is PreVote-only. RequestVote has no transfer flag on the wire, so a real
@@ -870,30 +942,38 @@ class RaftNodeTest {
         void splitVoteResolvesViaRandomizedTimeout() {
             TestCluster cluster = new TestCluster(3);
 
-            cluster.triggerElectionTimeout(NodeId.of(1));
-            cluster.triggerElectionTimeout(NodeId.of(2));
-
+            // Every node times out on its own clock, so all three run for the same term and each
+            // votes for itself: a three-way split with no leader.
+            for (NodeId id : cluster.nodes.keySet()) {
+                cluster.triggerElectionTimeout(id);
+            }
             cluster.deliverAllMessages(10);
+            assertNull(cluster.findLeader());
+            long splitTerm = cluster.nodes.get(NodeId.of(1)).currentTerm();
+            for (RaftNode node : cluster.nodes.values()) {
+                assertEquals(RaftRole.CANDIDATE, node.role());
+                assertEquals(splitTerm, node.currentTerm());
+            }
 
-            for (int i = 0; i < 10; i++) {
-                for (var node : cluster.nodes.values()) {
-                    for (int t = 0; t < 301; t++) {
-                        node.tick();
-                    }
+            // On a shared clock the candidate whose randomized timeout is shortest fires first and wins
+            // the next term before any other times out.
+            for (int t = 0; t < 10 * 301; t++) {
+                for (RaftNode node : cluster.nodes.values()) {
+                    node.tick();
                 }
                 cluster.deliverAllMessages(10);
-
                 RaftNode leader = cluster.findLeader();
                 if (leader != null) {
                     long leaderCount = cluster.nodes.values().stream()
                             .filter(n -> n.role() == RaftRole.LEADER)
                             .count();
                     assertEquals(1, leaderCount, "Should have exactly one leader");
+                    assertEquals(splitTerm + 1, leader.currentTerm(), "the first timeout after the split wins");
                     return;
                 }
             }
 
-            fail("Should have elected a leader within 10 rounds");
+            fail("Should have elected a leader within 10 election timeouts");
         }
     }
 
