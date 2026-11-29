@@ -630,7 +630,9 @@ snapshot: an initial-state request, a W6-3 catch-up, and every re-bootstrap afte
 `STALE_TOPOLOGY`, a broken snapshot or an unreadable cursor. Without it a deletion that falls in a gap is lost: the
 newer snapshot simply omits the key and an upsert-only delivery leaves the deleted value in place. A key maps to one
 shard (W2-3), so an application identifies the keys a base replaces by the `gid` of the events that delivered
-them. The reference driver emits a `WatchEvent` of kind `BASE`. On a `full_chain_verify` watch whose shard owes a
+them. The reference driver emits a `WatchEvent` of kind `BASE`. The connection-level `SUBSCRIBE` plane (W5-12)
+follows the same rule for the whole subscription ([`06-wire-framing.md`](06-wire-framing.md) F6-6b). On a
+`full_chain_verify` watch whose shard owes a
 base (W8-4a rule 10) but has no data (an empty shard is served `TAIL`, with no snapshot), the first verified delta
 from version `0` proves that the state at `0` was empty, so the driver delivers an empty base at `0` before it. On a
 trusted-edge watch a shard that `with_initial_snapshot` asked a base for is served `TAIL` only when it holds no data,

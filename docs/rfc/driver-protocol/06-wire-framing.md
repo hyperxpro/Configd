@@ -428,6 +428,23 @@ applied over that base. Four consequences a conforming driver **MUST** internali
    watch plane a connection can carry one `WATCH_SNAPSHOT_*` transfer per shard at once, so the ceiling applies to
    the bytes held across all of a connection's in-flight transfers, not only to each (§02 W5-10).
 
+**F6-6b (a hydration snapshot replaces the subscription's state, normative).** A completed snapshot is the
+**complete** state of the subscription as of `snapshotSeq`, not a list of upserts: every key of the subscription
+that exists is in it, and every key of the subscription that is not in it is gone. A driver that presents the
+subscription to the application as a change stream **MUST** hand every snapshot it applies to the stream as exactly
+that, so that an application that keeps only what the stream tells it holds the driver's view afterwards. This
+covers every snapshot: the initial hydration, a catch-up after `DEMOTED_TO_CATCHUP`, a re-bootstrap after a gap or a
+broken snapshot, a resume the server answers with `SNAPSHOT_FIRST`, and the first hydration after a process restart.
+The driver **MUST** signal the replacement explicitly, even when the snapshot is empty, and the signal **MUST NOT**
+depend on what the driver remembers having delivered, because the application's state can outlive the driver: a
+restarted process starts with no view, so it cannot name what was deleted while it was down. A driver that holds a
+view **SHOULD** also deliver a deletion for each key its view held that the snapshot does not hold, so an
+application that only applies changes, or that acts on a deletion, sees it. The scope is the whole subscription:
+this plane has a single position and is never split by shard, unlike a watch base, which is per shard (§02 W5-10a).
+The reference driver delivers a snapshot at `s` as a `DELETE` for each key its view held that the snapshot lacks, a
+`PUT` for every key of the snapshot, and a closing `BASE` change, all at version `s`. At `BASE` an application whose
+state outlives the driver drops every key whose latest change has a version below `s`.
+
 **F6-7 `CURSOR_ACK` (`0x07`)** — *client→server*; golden `cursor_ack.bin`: `[8 u64] seq` (`[0,2^63)` — F5-1;
 **client-emitted**). This is **mandatory flow-control**, not optional progress: see F10-3.
 
@@ -898,6 +915,8 @@ F6-1…F6-9; a watch driver additionally needs §02 + F7.
       queue 64 = drain your socket; session in-flight queue 256 = overflow-demotion bound);
       `DEMOTED_TO_CATCHUP` is a non-fatal mode to handle, not a close; continued lag ⇒ `QUARANTINED` with an
       identity cooldown to honor before reconnecting (F10-3, F10-4).
+- [ ] Hand **every applied hydration snapshot** to the application as a **replacement** of the subscription's
+      state, with an explicit signal, even an empty one (F6-6b).
 - [ ] Respect caps (≤1024 sessions [tunable], ≤1024 live watches/conn, ≤16384 lifetime `watch_id`s/conn,
       ≤1024 B target); the **session-cap refusal is a silent pre-handshake TCP close ⇒ retry with backoff**
       (not a protocol error) (F10-2).

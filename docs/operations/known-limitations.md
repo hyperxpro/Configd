@@ -137,6 +137,19 @@ is empty. Merging a base as ordinary upserts keeps deleted values alive. The eve
 shard (`gid`), and a key never changes shard, so an application that persists its own copy should persist each
 key's `gid` with it.
 
+**A subscription's change stream carries every snapshot as a base too.** When a `subscribeFullStore` or
+`subscribePrefixes` subscription loads a snapshot (its initial hydration, a catch-up, a re-bootstrap after a gap, a
+reconnect the server answers with a snapshot, or the first hydration after a restart), its `ConfigChange` stream
+carries a `DELETE` for each key the subscription's view held and the snapshot does not, a `PUT` for every key in the
+snapshot, and then one change of kind `BASE`, all at the snapshot's sequence, even when the snapshot is empty. An
+application that keeps its state in memory, for no longer than the subscription, converges to `view()` by applying
+`PUT` and `DELETE`. An application whose state outlives the process must also handle `BASE`: drop every key whose
+latest change has a version below the base's version. A restarted client starts with an empty view, so it cannot
+emit a `DELETE` for a key deleted while it was down, and only the `BASE` removes it. Such an application persists
+each key's version with the key. A base covers the whole subscription, not one shard. A subscriber sees the changes
+applied after it subscribes, so subscribe before hydration to see the initial state on the stream. The stream of a
+prefix subscription can also carry changes to keys outside its prefixes, which `view()` does not store; ignore them.
+
 **Shard reach depends on target kind.** A KEY watch resolves to exactly one shard; a PREFIX, FULL, or
 whole-chain target scatters to all shards and is authorized over the whole target (it requires the
 root-scope grant). `scope` itself carries no authorization isolation today - the gate, store keys, read
