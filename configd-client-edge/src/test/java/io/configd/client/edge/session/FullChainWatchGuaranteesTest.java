@@ -194,8 +194,11 @@ class FullChainWatchGuaranteesTest {
         assertEquals(42L, l2.watchId(), "precondition: the nonce repeats");
         h.now.set(signedAt + FcvHarness.MAX_STALE_MS - 100);
         frames(h, l2, recorded);
-        assertEquals(Phase.S2_AWAIT_BASE, h.phase(), "the recorded statements verify under the repeated nonce (the "
-                + "shards were at position 0, so this connection asked for their bases, W3-4a)");
+        assertEquals(Phase.S3_STREAMING, h.phase(), "the recorded statements verify under the repeated nonce (the "
+                + "shards were at position 0, so this connection asked for their bases, W3-4a, and a progress at 0 "
+                + "proves each base empty, W5-10a)");
+        assertEquals(List.of(true, true), h.events.stream().map(e -> e.isBase() && e.s() == 0L
+                && e.changes().isEmpty()).toList(), "the bases it proves are the state the watch held: empty at 0");
         h.now.set(signedAt + FcvHarness.MAX_STALE_MS + 1);
         h.post(new FullChainWatch.Tick());
         terminal(h, StaleStreamException.class);
