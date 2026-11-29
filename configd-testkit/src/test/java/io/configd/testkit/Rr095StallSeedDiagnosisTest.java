@@ -23,12 +23,23 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * (the network is still faulted at end-of-run - benign, no recovery was ever possible) or a
  * recoverable-but-stuck bug (the network healed but no leader emerged - a real liveness
  * defect)? This test reads the authoritative end-of-run network state to answer it per seed.
+ * <p>
+ * Seeds 869 and 5100 no longer stall. In each pre-fix run a node's PreVote round outlived a term
+ * change, and late grants completed it into an election one term beyond the one they approved.
+ * In 869, node 4 (a term-1 candidate with a round open for term 2) voted for node 2 at term 2 at
+ * tick 555, and a delayed grant at tick 618 sent it to term 3 against the candidate it had voted
+ * for. In 5100, node 1 (a round open at term 0) stepped to term 1 on a higher-term grant at tick 276,
+ * and the next grant at tick 282 sent it to term 2. A node now abandons its round when it changes
+ * term, so neither election happens, and both seeds elect a leader despite their open drop window.
+ * Each run is identical to its pre-fix run up to that tick. 5159 also hit the defect, at tick 1002,
+ * but stalls with the fix as well. 452, 4740, 5500 and 8319 run identically before and after it.
  */
 class Rr095StallSeedDiagnosisTest {
 
     private static final int NODES = 5;
     private static final int TICKS = 1_500;
-    private static final long[] STALL_SEEDS = {452, 869, 4740, 5100, 5159, 5500, 8319};
+    private static final long[] STALL_SEEDS = {452, 4740, 5159, 5500, 8319};
+    private static final long[] STALE_PREVOTE_SEEDS = {869, 5100};
 
     @Test
     void everyRr095StallSeedIsANeverHealedArtifactNotARecoverableStuckBug() {
@@ -74,6 +85,22 @@ class Rr095StallSeedDiagnosisTest {
                             + ", partitions=" + endPartitions + ") — that would be a real"
                             + " recoverable-but-stuck liveness bug, not a benign artifact; it must"
                             + " get its own register row, not be filed under RR-095");
+        }
+    }
+
+    @Test
+    void seedsThatStalledOnAStalePreVoteRoundNowElect() {
+        for (long seed : STALE_PREVOTE_SEEDS) {
+            AdversarialSim sim = new AdversarialSim(seed, NODES, TICKS);
+            sim.run(); // throws on any safety violation
+
+            assertTrue(sim.activity().leaderElected(),
+                    "seed " + seed + " stalled only because a stale PreVote round started an unapproved"
+                            + " election; if it stalls again, find the new cause rather than re-registering"
+                            + " it under RR-095");
+            assertTrue(sim.network().dropRateForTest() > 0.0,
+                    "seed " + seed + " elects with its drop window still open at the end; a healed end state"
+                            + " means the schedule changed and this pin no longer covers the stall");
         }
     }
 }
