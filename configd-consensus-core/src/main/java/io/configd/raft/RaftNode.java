@@ -1664,9 +1664,12 @@ public final class RaftNode {
 
     /**
      * Serializes a config change entry. Uses a 4-byte magic prefix "RCFG"
-     * to distinguish from normal application commands.
+     * to distinguish from normal application commands. Voter ids are written in ascending order: the
+     * voter sets are often {@code Set.of}/{@code Set.copyOf}, whose iteration order is seeded per JVM,
+     * and these bytes are replicated, persisted in the WAL and carried in every snapshot. The decoder
+     * builds a set, so it accepts any order.
      */
-    private static byte[] serializeConfigChange(ClusterConfig config) {
+    static byte[] serializeConfigChange(ClusterConfig config) {
         // Format: [RCFG:4bytes][isJoint:1byte][oldVoterCount:4bytes][oldVoterIds...][newVoterCount:4bytes][newVoterIds...]
         int size = 4 + 1 + 4 + config.voters().size() * 4;
         if (config.isJoint()) {
@@ -1675,20 +1678,27 @@ public final class RaftNode {
         var buf = java.nio.ByteBuffer.allocate(size);
         buf.put(CONFIG_CHANGE_MAGIC);
         buf.put(config.isJoint() ? (byte) 1 : (byte) 0);
-        buf.putInt(config.voters().size());
-        for (NodeId v : config.voters()) {
-            buf.putInt(v.id());
-        }
+        putSortedVoters(buf, config.voters());
         if (config.isJoint()) {
-            buf.putInt(config.newVoters().size());
-            for (NodeId v : config.newVoters()) {
-                buf.putInt(v.id());
-            }
+            putSortedVoters(buf, config.newVoters());
         }
         buf.flip();
         byte[] result = new byte[buf.remaining()];
         buf.get(result);
         return result;
+    }
+
+    private static void putSortedVoters(java.nio.ByteBuffer buf, Set<NodeId> voters) {
+        int[] ids = new int[voters.size()];
+        int i = 0;
+        for (NodeId v : voters) {
+            ids[i++] = v.id();
+        }
+        Arrays.sort(ids);
+        buf.putInt(ids.length);
+        for (int id : ids) {
+            buf.putInt(id);
+        }
     }
 
     static boolean isConfigChangeEntry(byte[] command) {

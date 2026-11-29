@@ -80,7 +80,7 @@ class StateMachineSnapshotHashTest {
 
     @Test
     void identicalLogicalStateHashesIdentically() {
-        // The snapshot format is deterministic for equal logical contents (HamtMap.forEach order),
+        // The snapshot format is deterministic for equal logical contents (canonical key order),
         // so two independently-built state machines with the same keys hash to the same digest -
         // the property a restore relies on (restored node matches the snapshot it was built from).
         VersionedConfigStore s1 = new VersionedConfigStore();

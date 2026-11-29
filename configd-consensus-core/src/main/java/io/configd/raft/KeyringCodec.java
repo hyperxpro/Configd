@@ -11,6 +11,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -77,7 +78,10 @@ final class KeyringCodec {
     }
 
 
+    /** Entries are written in ascending term order whatever order the model lists them in. */
     static byte[] encodeBody(Keyring k) {
+        List<KeyringEntry> byTerm = new ArrayList<>(k.entries());
+        byTerm.sort(Comparator.comparingInt(KeyringEntry::term));
         ByteBuffer head = ByteBuffer.allocate(2 + 8 + 4 + 4);
         head.putShort((short) k.keyringFormatVersion());
         head.putLong(k.keyringSeq());
@@ -85,7 +89,7 @@ final class KeyringCodec {
         head.putInt(k.entries().size());
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         out.writeBytes(head.array());
-        for (KeyringEntry e : k.entries()) {
+        for (KeyringEntry e : byTerm) {
             byte[] nonce = e.nonce();
             byte[] wrapped = e.wrappedRoot();
             if (nonce.length > 0xFF) {

@@ -92,8 +92,12 @@ cover all three forms.
 
 ### Determinism / signing contract
 
-Entries are serialized in the order returned by `HamtMap.forEach`,
-which is consistent for the same logical map contents. Keys are
+Entries are serialized in ascending order of their unsigned UTF-8 key
+bytes (`SnapshotEntries`), so the bytes are a function of the logical
+map contents alone. `HamtMap.forEach` order is not: keys whose
+`String.hashCode()` collide iterate in insertion order, so two nodes
+with the same state could otherwise write, and hash, different bytes.
+The reader accepts entries in any order. Keys are
 length-prefixed with `int` (not `short`); a 2-byte short would silently
 truncate keys longer than 65535 bytes.
 

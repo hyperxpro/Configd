@@ -1,6 +1,7 @@
 package io.configd.distribution.wire;
 
 import io.configd.store.ConfigSnapshot;
+import io.configd.store.SnapshotEntries;
 import io.configd.store.VersionedValue;
 
 import java.nio.ByteBuffer;
@@ -13,7 +14,7 @@ import java.util.List;
  * (SNAPSHOT_BEGIN/CHUNK/END flow).
  * <p>
  * Emits snapshot body only ([seq u64][entryCount u32][(keyLen u32, key, valLen u32, val)*]
- * in HamtMap.forEach order), interchangeable with durable form, round-trip-verified vs.
+ * in {@link SnapshotEntries} canonical key order), interchangeable with durable form, round-trip-verified vs.
  * ConfigStateMachine.restoreSnapshot.
  * <p>
  * Key/value each capped at MAX_ENTRY_FIELD_BYTES (1 MiB, matching CommandCodec.MAX_VALUE_SIZE
@@ -29,17 +30,14 @@ public final class EdgeSnapshotCodec {
     private EdgeSnapshotCodec() {
     }
 
-    /** Serializes snapshot to body bytes (no trailer) in HamtMap.forEach order. */
+    /** Serializes snapshot to body bytes (no trailer), entries in {@link SnapshotEntries} canonical order. */
     public static byte[] serialize(ConfigSnapshot snapshot) {
         if (snapshot == null) {
             throw new IllegalArgumentException("snapshot must not be null");
         }
-        List<byte[]> keys = new ArrayList<>();
-        List<byte[]> values = new ArrayList<>();
-        snapshot.data().forEach((key, vv) -> {
-            keys.add(key.getBytes(StandardCharsets.UTF_8));
-            values.add(vv.valueUnsafe());
-        });
+        SnapshotEntries entries = SnapshotEntries.canonical(snapshot.data());
+        List<byte[]> keys = entries.keys();
+        List<byte[]> values = entries.values();
 
         long size = 8L + 4L; // seq + entryCount
         for (int i = 0; i < keys.size(); i++) {

@@ -113,7 +113,7 @@ class EdgeSnapshotCodecFuzzTest {
         ConfigSnapshot back = EdgeSnapshotCodec.deserialize(body);
         org.junit.jupiter.api.Assertions.assertEquals(snap.version(), back.version());
         org.junit.jupiter.api.Assertions.assertEquals(hexView(snap), hexView(back));
-        // Re-serializing the decoded snapshot is byte-identical (canonical HamtMap.forEach order).
+        // Re-serializing the decoded snapshot is byte-identical (canonical key order).
         assertArrayEquals(body, EdgeSnapshotCodec.serialize(back));
     }
 

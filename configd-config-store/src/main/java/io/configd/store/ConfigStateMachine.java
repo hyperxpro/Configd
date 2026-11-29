@@ -9,7 +9,6 @@ import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
-import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
@@ -260,20 +259,19 @@ public final class ConfigStateMachine implements StateMachine {
      * <pre>
      *   [8-byte sequence counter]
      *   [4-byte entry count]
-     *   for each entry:
+     *   for each entry, ascending by unsigned UTF-8 key bytes ({@link SnapshotEntries}):
      *     [4-byte key length][key bytes][4-byte value length][value bytes]
      * </pre>
+     * The canonical order makes the bytes, and so {@code configd_state_machine_hash}, a function of the
+     * logical state alone; {@link #restoreSnapshot} accepts entries in any order.
      */
     @Override
     public byte[] snapshot() {
         ConfigSnapshot snap = store.snapshot();
 
-        List<byte[]> keys = new ArrayList<>();
-        List<byte[]> values = new ArrayList<>();
-        snap.data().forEach((key, vv) -> {
-            keys.add(key.getBytes(StandardCharsets.UTF_8));
-            values.add(vv.valueUnsafe());
-        });
+        SnapshotEntries entries = SnapshotEntries.canonical(snap.data());
+        List<byte[]> keys = entries.keys();
+        List<byte[]> values = entries.values();
 
         // Use 4-byte int for key length instead of 2-byte short. Short truncates keys > 65535
         // bytes silently; the snapshot format must be safe for all valid inputs.
@@ -316,7 +314,7 @@ public final class ConfigStateMachine implements StateMachine {
      * snapshot it was bootstrapped from by reading the {@code configd_state_machine_hash} metric.
      * <p>
      * The payload layout is reproduced byte-for-byte from {@link #snapshot()} (the per-entry
-     * {@code [4B keyLen][key][4B valLen][value]} records in {@link HamtMap#forEach} order, then the
+     * {@code [4B keyLen][key][4B valLen][value]} records in {@link SnapshotEntries} canonical order, then the
      * canonical TLV trailer carrying {@code signingEpoch}). This method and {@link #snapshot()} MUST
      * stay in lockstep; {@code StateMachineSnapshotHashTest} pins the equivalence so a format change to
      * one that is not mirrored in the other fails the build rather than silently drifting the digest.
@@ -335,12 +333,9 @@ public final class ConfigStateMachine implements StateMachine {
             return cache.hex();
         }
 
-        List<byte[]> keys = new ArrayList<>();
-        List<byte[]> values = new ArrayList<>();
-        snap.data().forEach((key, vv) -> {
-            keys.add(key.getBytes(StandardCharsets.UTF_8));
-            values.add(vv.valueUnsafe());
-        });
+        SnapshotEntries entries = SnapshotEntries.canonical(snap.data());
+        List<byte[]> keys = entries.keys();
+        List<byte[]> values = entries.values();
 
         // trailer = [4B magic][4B trailerPayloadLen=8][8B signingEpoch]; entries precede it.
         int size = 4 + 4 + 8;

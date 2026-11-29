@@ -138,7 +138,8 @@ final class KmsSealedRootStore {
             out.writeUTF(keyId.reference());
             out.writeInt(keyId.version());
             out.writeShort(context.size());
-            for (Map.Entry<String, String> e : context.entrySet()) {
+            // WrappedKey holds a Map.copyOf, whose iteration order is seeded per JVM; write sorted by key.
+            for (Map.Entry<String, String> e : new java.util.TreeMap<>(context).entrySet()) {
                 out.writeUTF(e.getKey());
                 out.writeUTF(e.getValue());
             }
