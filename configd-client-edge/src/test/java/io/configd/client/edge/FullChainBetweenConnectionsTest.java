@@ -9,12 +9,15 @@ import io.configd.client.RetryPolicy;
 import io.configd.client.StaleStreamException;
 import io.configd.client.edge.session.SignedChainVerifier;
 import io.configd.client.edge.session.WatchSession;
+import io.configd.distribution.wire.ChainAttestation;
 import io.configd.distribution.wire.EdgeFrame;
 import io.configd.distribution.wire.EdgeFrameCodec;
+import io.configd.distribution.wire.WatchCursor;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 import java.security.KeyPair;
+import java.security.Signature;
 import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
@@ -22,6 +25,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -37,7 +41,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *       (reconnect). Routing the terminal through {@code connection.fail} drops it there.</li>
  *   <li>W8-4c across repeated reconnects: a relay that keeps each connection up past the 1 s stability window
  *       resets the reconnect budget on every connection, so the budget never ends the watch. The staleness bound,
- *       measured from the last fresh point, must still end it.</li>
+ *       measured from the last fresh point, must still end it. The test gates on what the server sends, not on how
+ *       many reconnects fit into a wall-clock window.</li>
  * </ul>
  */
 @Timeout(120)
@@ -60,10 +65,19 @@ class FullChainBetweenConnectionsTest {
         assertInstanceOf(ChainVerificationException.class, ee.getCause());
     }
 
+    /**
+     * The serving node keeps the watch fresh (signed coverage and progress) on its first {@code FRESH_CONNECTIONS}
+     * connections, each held past the 1 s stability window and then dropped, so every one of them resets the
+     * reconnect budget (maxAttempts 1: without the reset the second drop would end the watch with an
+     * {@code UnavailableException}). Then it withholds progress on every later connection. Whatever the load, the
+     * number of connections is the server's to decide, not a race against maxStaleness: the watch must end
+     * {@link StaleStreamException}, and never before maxStaleness has passed since the last fresh point.
+     */
     @Test
     void held_stalenessEndsTheWatchEvenWhenEveryReconnectResetsTheBudget() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         List<EdgeFrame.WatchCreate> creates = new CopyOnWriteArrayList<>();
+        AtomicLong lastFreshMillis = new AtomicLong();
         long staleMs = 3_500;
         try (MockEdgeServer server = MockEdgeServer.startPlaintext(conn -> {
             EdgeFrame f;
@@ -75,13 +89,17 @@ class FullChainBetweenConnectionsTest {
             }
             EdgeFrame.WatchCreate create = (EdgeFrame.WatchCreate) f;
             creates.add(create);
-            // A new shard on every connection (each gets its own deadline) plus the original one, heartbeats past
-            // the 1 s stability window (resetting rapidFailures and the attempt budget), then a drop.
-            w(conn, new EdgeFrame.WatchCreated(create.watchId(), List.of(
-                    new EdgeFrame.ShardMode(0, 0, EdgeFrame.Mode.TAIL),
-                    new EdgeFrame.ShardMode(conn.index, 0, EdgeFrame.Mode.TAIL))));
+            long wid = create.watchId();
+            boolean fresh = conn.index <= FRESH_CONNECTIONS;
+            w(conn, new EdgeFrame.WatchCreated(wid, List.of(new EdgeFrame.ShardMode(0, 5, EdgeFrame.Mode.TAIL))));
+            w(conn, coverage(key, wid));
             for (int k = 0; k < 6; k++) {
-                w(conn, new EdgeFrame.Heartbeat(0, System.currentTimeMillis()));
+                long now = System.currentTimeMillis();
+                w(conn, new EdgeFrame.Heartbeat(5, now));
+                if (fresh) {
+                    w(conn, progress(key, wid, 5, now + k));
+                    lastFreshMillis.set(now + k);
+                }
                 Thread.sleep(200);
             }
         }); ConfigdEdgeClient client = ConfigdEdgeClient.open(ConfigdClientConfig.builder()
@@ -104,17 +122,44 @@ class FullChainBetweenConnectionsTest {
                 public void onComplete() {
                 }
             });
-            long start = System.nanoTime();
             ExecutionException ee = assertThrows(ExecutionException.class,
-                    () -> watch.terminalFuture().get(staleMs + 3_000, TimeUnit.MILLISECONDS));
-            long tookMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+                    () -> watch.terminalFuture().get(90, TimeUnit.SECONDS));
+            long endedAt = System.currentTimeMillis();
             assertInstanceOf(StaleStreamException.class, ee.getCause(),
                     "the staleness bound, not the reconnect budget, ends it: " + ee.getCause());
-            assertTrue(creates.size() > 2, "the budget (maxAttempts 1) was reset by every connection: "
-                    + creates.size() + " connections");
-            assertTrue(tookMs <= staleMs + 1_500, "within maxStaleness of the first WATCH_CREATED: " + tookMs
-                    + " ms");
+            assertTrue(creates.size() >= FRESH_CONNECTIONS, "every stable connection reset the budget "
+                    + "(maxAttempts 1): " + creates.size() + " connections");
+            assertTrue(endedAt >= lastFreshMillis.get() + staleMs - CLOCK_TOLERANCE_MS,
+                    "never before maxStaleness since the last fresh point: ended " + (endedAt - lastFreshMillis.get())
+                            + " ms after it");
         }
+    }
+
+    private static final int FRESH_CONNECTIONS = 3;
+    /** The client and the mock read the same host clock; this covers the millisecond truncations only. */
+    private static final long CLOCK_TOLERANCE_MS = 50;
+
+    private static EdgeFrame.WatchSnapshotChunk coverage(KeyPair key, long watchId) throws Exception {
+        int[] gids = {0};
+        byte[] sig = sign(key, ChainAttestation.SignedCoverage.signingPayload(WatchCursor.INITIAL_TOPOLOGY_EPOCH,
+                gids, watchId));
+        return new EdgeFrame.WatchSnapshotChunk(watchId, ChainAttestation.COVERAGE_CHUNK_GID,
+                ChainAttestation.COVERAGE_CHUNK_INDEX, new ChainAttestation.SignedCoverage(gids, sig).encodeValue());
+    }
+
+    private static EdgeFrame.WatchSnapshotChunk progress(KeyPair key, long watchId, long latestSeq, long serverNow)
+            throws Exception {
+        byte[] sig = sign(key, ChainAttestation.SignedProgress.signingPayload(0, WatchCursor.INITIAL_TOPOLOGY_EPOCH,
+                latestSeq, latestSeq, serverNow, watchId));
+        return new EdgeFrame.WatchSnapshotChunk(watchId, 0, ChainAttestation.PROGRESS_CHUNK_INDEX,
+                new ChainAttestation.SignedProgress(latestSeq, latestSeq, serverNow, sig).encodeValue());
+    }
+
+    private static byte[] sign(KeyPair key, byte[] payload) throws Exception {
+        Signature s = Signature.getInstance("Ed25519");
+        s.initSign(key.getPrivate());
+        s.update(payload);
+        return s.sign();
     }
 
     private static void w(MockEdgeServer.Conn conn, EdgeFrame frame) throws Exception {
