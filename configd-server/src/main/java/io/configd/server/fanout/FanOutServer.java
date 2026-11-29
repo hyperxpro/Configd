@@ -476,8 +476,12 @@ public final class FanOutServer implements FanOutEndpoint {
         private volatile FanOutConnectionDriver driver;
 
         
-        private Thread writer;
+        private volatile Thread writer;
         private Thread sessionThread;
+
+        /** The final ERROR_CLOSE, handed to the writer so it follows every frame queued before the teardown. */
+        private final java.util.concurrent.atomic.AtomicReference<byte[]> pendingBye =
+                new java.util.concurrent.atomic.AtomicReference<>();
 
         
         private volatile boolean connectedCounted;
@@ -815,15 +819,28 @@ public final class FanOutServer implements FanOutEndpoint {
             socket.setSoTimeout((int) Math.min(remainingMs, Integer.MAX_VALUE));
         }
 
+        /**
+         * The only thread that writes the socket once the session runs. After a teardown it drains what was queued
+         * before it, then writes the pending ERROR_CLOSE: a bye written from another thread could land ahead of
+         * queued frames (dropping, say, the WATCH_CANCELED the session just offered) or, on TLS, between the
+         * records of a frame this thread is still writing.
+         */
         private void writerLoop() {
             try {
                 OutputStream out = socket.getOutputStream();
-                while (alive.get()) {
-                    byte[] frame = outbound.take(); // blocks until a frame or POISON
-                    if (frame == POISON) {
-                        return;
+                while (true) {
+                    byte[] frame = alive.get() ? outbound.take() : outbound.poll(); // POISON wakes a take()
+                    if (frame == null) {
+                        break; // torn down and drained
                     }
-                    out.write(frame);
+                    if (frame != POISON) {
+                        out.write(frame);
+                        out.flush();
+                    }
+                }
+                byte[] bye = pendingBye.getAndSet(null);
+                if (bye != null) {
+                    out.write(bye);
                     out.flush();
                 }
             } catch (InterruptedException e) {
@@ -880,7 +897,24 @@ public final class FanOutServer implements FanOutEndpoint {
             // connection can be torn down BEFORE its session exists (a pre-auth reject / cap / expiry),
             // where d == null; it still deserves the AUTH_FAIL / CREDENTIAL_EXPIRED bye.
             boolean wantBye = (d == null) || (s != null && s.state() != FanOutSessionCore.SessionState.CLOSED);
-            if (wantBye) {
+            Thread w = writer;
+            if (w != null && w != Thread.currentThread()) {
+                // The writer owns the socket: it drains the queue, then writes the bye. Bounded: a peer that does
+                // not read leaves the writer stuck in a write, which closing the socket below unblocks.
+                pendingBye.set(wantBye ? encodeBye(code, message) : null);
+                outbound.offer(POISON); // unblock the writer's take(); a full queue means it is not in take()
+                try {
+                    w.join(BYE_WRITE_TIMEOUT_MS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                byte[] unwritten = pendingBye.getAndSet(null);
+                if (unwritten != null && !w.isAlive()) {
+                    writeQuietly(unwritten); // the writer had already stopped: nothing else can be writing
+                }
+            } else if (wantBye) {
+                // No session writer (a pre-auth reject, cap or expiry), or this is the writer itself: nothing else
+                // writes the socket, so the bye goes out directly.
                 // The bye-write is a BLOCKING socket write and Java has no write-timeout: a stuck peer
                 // (full send buffer, not draining) would block this thread. An expiry-fired teardown is
                 // dispatched OFF the shared single-threaded authExpiryScheduler (see tearDownOffScheduler)
@@ -893,24 +927,41 @@ public final class FanOutServer implements FanOutEndpoint {
                                 () -> closeQuietly(socket), BYE_WRITE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
                         : null;
                 try {
-                    byte[] bye = EdgeFrameCodec.encode(new EdgeFrame.ErrorClose(code, message), wireVersion);
-                    socket.getOutputStream().write(bye);
-                    socket.getOutputStream().flush();
-                } catch (Exception ignored) {
-                    // the peer may already be gone; teardown proceeds regardless
+                    writeQuietly(encodeBye(code, message));
                 } finally {
                     if (writeWatchdog != null) {
                         writeWatchdog.cancel(false);
                     }
                 }
             }
-            outbound.offer(POISON); // unblock the writer's take()
+            outbound.offer(POISON); // unblock a writer that has not reached its loop yet
             closeQuietly(socket);
             metrics.onSessionClosed(metricReason);
             if (connectedCounted) {
                 // Pairs the onSubscriberConnected the session start counted. A token connection that
                 // closed before authenticating never connected, so it must not emit a phantom disconnect.
                 metrics.onSubscriberDisconnected();
+            }
+        }
+
+        private byte[] encodeBye(ErrorCode code, String message) {
+            try {
+                return EdgeFrameCodec.encode(new EdgeFrame.ErrorClose(code, message), wireVersion);
+            } catch (RuntimeException e) {
+                LOG.log(Level.WARNING, "edge bye encode failure", e);
+                return null;
+            }
+        }
+
+        private void writeQuietly(byte[] bytes) {
+            if (bytes == null) {
+                return;
+            }
+            try {
+                socket.getOutputStream().write(bytes);
+                socket.getOutputStream().flush();
+            } catch (Exception ignored) {
+                // the peer may already be gone; teardown proceeds regardless
             }
         }
 
