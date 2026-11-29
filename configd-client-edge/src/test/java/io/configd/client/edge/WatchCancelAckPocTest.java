@@ -58,6 +58,7 @@ class WatchCancelAckPocTest {
         List<EdgeFrame.WatchCreate> creates = new CopyOnWriteArrayList<>();
         Throwable terminal = runFullChain(key, (conn, wid, index) -> {
             w(conn, created(wid));
+            w(conn, StreamFixtures.coverage(key, wid, 0));
             if (index == 1) {
                 Thread.sleep(40);
                 // Forged by a keyless relay: WATCH_CANCELED carries no signature.
@@ -78,6 +79,7 @@ class WatchCancelAckPocTest {
         List<EdgeFrame.WatchCreate> creates = new CopyOnWriteArrayList<>();
         Throwable terminal = runFullChain(key, (conn, wid, index) -> {
             w(conn, created(wid));
+            w(conn, StreamFixtures.coverage(key, wid, 0));
             heartbeatForever(conn);
         }, creates);
         assertInstanceOf(StaleStreamException.class, terminal,

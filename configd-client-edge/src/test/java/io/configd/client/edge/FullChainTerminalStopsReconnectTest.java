@@ -56,6 +56,7 @@ class FullChainTerminalStopsReconnectTest {
                 long wid = ((EdgeFrame.WatchCreate) f).watchId();
                 conn.send(new EdgeFrame.WatchCreated(wid, List.of(new EdgeFrame.ShardMode(0, 0, EdgeFrame.Mode.TAIL))),
                         EdgeFrameCodec.EDGE_WIRE_VERSION_V2);
+                conn.send(StreamFixtures.coverage(key, wid, 0), EdgeFrameCodec.EDGE_WIRE_VERSION_V2);
             }
             // then drop the connection: the session backs off for RECONNECT_DELAY_MS
         }); ConfigdEdgeClient client = ConfigdEdgeClient.open(ConfigdClientConfig.builder()

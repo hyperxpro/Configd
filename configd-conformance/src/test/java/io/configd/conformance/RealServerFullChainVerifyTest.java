@@ -153,7 +153,7 @@ class RealServerFullChainVerifyTest {
 
         ByteArrayOutputStream body = new ByteArrayOutputStream();
         for (EdgeFrame f : frames) {
-            if (f instanceof EdgeFrame.WatchSnapshotChunk c && c.index() != ChainAttestation.PROGRESS_CHUNK_INDEX) {
+            if (f instanceof EdgeFrame.WatchSnapshotChunk c && c.index() < ChainAttestation.COVERAGE_CHUNK_INDEX) {
                 body.write(c.bytes());
             }
         }

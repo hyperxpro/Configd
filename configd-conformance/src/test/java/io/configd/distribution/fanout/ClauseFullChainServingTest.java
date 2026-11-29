@@ -28,8 +28,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -234,6 +236,46 @@ class ClauseFullChainServingTest {
         assertTrue(deltaAt < out.frames.indexOf(progress.get(2)), "the delta precedes the statement claiming it");
     }
 
+    // ---- W8-4d: signed coverage ------------------------------------------------------------------------------
+
+    @Test
+    @Tag("clause:W8-4d")
+    void theCoverageStatementFollowsWatchCreatedNamesEveryShardAndIsBoundToTheWatchId() throws Exception {
+        setup(3, key);
+        long nonce = 0x636F766572L;
+        create(nonce, ALL);
+        sweep();
+        EdgeFrame.WatchCreated created = out.ofType(EdgeFrame.WatchCreated.class).get(0);
+        int at = out.frames.indexOf(created);
+        EdgeFrame next = out.frames.get(at + 1);
+        EdgeFrame.WatchSnapshotChunk c = assertInstanceOf(EdgeFrame.WatchSnapshotChunk.class, next,
+                "the statement is the very next frame after WATCH_CREATED");
+        assertEquals(ChainAttestation.COVERAGE_CHUNK_INDEX, c.index());
+        assertEquals(ChainAttestation.COVERAGE_CHUNK_GID, c.gid());
+        assertEquals(nonce, c.watchId());
+        ChainAttestation.SignedCoverage cov = ChainAttestation.SignedCoverage.decodeValue(c.bytes());
+        assertArrayEquals(new int[]{0, 1, 2}, cov.gids(), "a full_chain_verify watch covers every shard");
+        assertEquals(List.of(0, 1, 2), created.shards().stream().map(EdgeFrame.ShardMode::gid).toList(),
+                "WATCH_CREATED lists exactly the signed set");
+        assertTrue(key.verify(ChainAttestation.SignedCoverage.signingPayload(WatchCursor.INITIAL_TOPOLOGY_EPOCH,
+                cov.gids(), nonce), cov.signature()));
+        assertFalse(key.verify(ChainAttestation.SignedCoverage.signingPayload(WatchCursor.INITIAL_TOPOLOGY_EPOCH,
+                cov.gids(), nonce + 1), cov.signature()), "useless to any other watch");
+        assertEquals(1, out.ofType(EdgeFrame.WatchSnapshotChunk.class).stream()
+                .filter(x -> x.index() == ChainAttestation.COVERAGE_CHUNK_INDEX).count(), "exactly one per watch");
+    }
+
+    @Test
+    @Tag("clause:W8-4d")
+    void aTrustedEdgeWatchNeverReceivesACoverageStatement() {
+        setup(2, key);
+        create(7L, 0);
+        sweep();
+        assertEquals(1, out.ofType(EdgeFrame.WatchCreated.class).size());
+        assertTrue(out.ofType(EdgeFrame.WatchSnapshotChunk.class).stream()
+                .noneMatch(x -> x.index() == ChainAttestation.COVERAGE_CHUNK_INDEX), "C3a: only bit5 connections");
+    }
+
     // ---------------------------------------------------------------------------------------------------
 
     private void setup(int shards, ConfigSigner signer) {
@@ -308,7 +350,7 @@ class ClauseFullChainServingTest {
     private void assertAttestedBase(int gid, long seq) throws Exception {
         ByteArrayOutputStream body = new ByteArrayOutputStream();
         for (EdgeFrame.WatchSnapshotChunk c : out.ofType(EdgeFrame.WatchSnapshotChunk.class)) {
-            if (c.gid() == gid && c.index() != ChainAttestation.PROGRESS_CHUNK_INDEX) {
+            if (c.gid() == gid && c.index() < ChainAttestation.COVERAGE_CHUNK_INDEX) { // transfer chunks only
                 body.write(c.bytes());
             }
         }

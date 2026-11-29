@@ -141,9 +141,9 @@ format, which satisfies the contract (door open):
 >    with a structured error (`BAD_SUBSCRIBE`, RFC 02 W5-4a), so a peer that predates the bit fails loudly and never
 >    serves the request without the behaviour the bit asks for;
 > 2. **every field whose meaning the bit scopes appears only on connections that set it** - the reinterpreted bytes
->    (a nonce that carries a shard hint, a `WATCH_SNAPSHOT_CHUNK` index reserved for a signed statement, a
->    snapshot-trailer TLV) are emitted only toward a client that asked for them, so no client that predates the bit
->    ever receives a byte whose meaning changed;
+>    (a nonce that carries a shard hint, the `WATCH_SNAPSHOT_CHUNK` indices reserved for the signed coverage and
+>    progress statements, a snapshot-trailer TLV) are emitted only toward a client that asked for them, so no client
+>    that predates the bit ever receives a byte whose meaning changed;
 > 3. **the driver independently enforces the new mode** - the client checks the new guarantee itself (it verifies
 >    the signatures, requires the reserved shapes, and fails closed without them) rather than trusting that the
 >    server honoured the bit.

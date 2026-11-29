@@ -54,38 +54,39 @@ class ClauseFullChainVerifyTest {
     void everyHostileFrameEndsTheWatchWithZeroEvents() throws Exception {
         Map<String, Script> hostile = new LinkedHashMap<>();
         hostile.put("an unsigned WATCH_EVENT", (c, wid, k) -> {
-            tail(c, wid);
+            tail(k, c, wid);
             w(c, new EdgeFrame.WatchEvent(wid, 0, 1, 1L,
                     List.of(EdgeFrame.WatchChange.put(KEY, "forged".getBytes(StandardCharsets.UTF_8)))));
         });
         hostile.put("a leader-signed delta that names no shard", (c, wid, k) -> {
-            tail(c, wid);
+            tail(k, c, wid);
             w(c, StreamFixtures.notify(1, 100, StreamFixtures.signedPut(k, 0, 1, 1, KEY, "v")));
         });
         hostile.put("an unsolicited, unattested snapshot", (c, wid, k) -> {
-            tail(c, wid);
+            tail(k, c, wid);
             for (EdgeFrame f : StreamFixtures.watchSnapshotFrames(wid, 0, 9, StreamFixtures.entries(KEY, "x"), 64)) {
                 w(c, f);
             }
         });
         hostile.put("a delta signed by a key that is not the cluster's", (c, wid, k) -> {
-            tail(c, wid);
+            tail(k, c, wid);
             w(c, StreamFixtures.notifyOf(StreamFixtures.shardPut(StreamFixtures.ed25519(), 0, 0, 1, 1, KEY, "v")));
         });
         hostile.put("another shard's delta relabelled through the hint", (c, wid, k) -> {
             w(c, new EdgeFrame.WatchCreated(wid, List.of(new EdgeFrame.ShardMode(0, 0, EdgeFrame.Mode.TAIL),
                     new EdgeFrame.ShardMode(1, 0, EdgeFrame.Mode.TAIL))));
+            w(c, FullChainServerFrames.coverage(k, wid, 0, 1));
             ConfigDelta d = StreamFixtures.shardPut(k, 1, 0, 1, 1, KEY, "v").delta();
             w(c, StreamFixtures.notifyOf(new CommitNotification(1, 100L, new ConfigDelta(d.fromVersion(),
                     d.toVersion(), d.mutations(), d.signature(), d.epoch(), ChainAttestation.shardHintNonce(0)))));
         });
         hostile.put("an inflated unsigned seq", (c, wid, k) -> {
-            tail(c, wid);
+            tail(k, c, wid);
             CommitNotification g = StreamFixtures.shardPut(k, 0, 0, 1, 1, KEY, "v");
             w(c, StreamFixtures.notifyOf(new CommitNotification(9, g.commitTimestampMillis(), g.delta())));
         });
         hostile.put("a skipped position after a genuine delta", (c, wid, k) -> {
-            tail(c, wid);
+            tail(k, c, wid);
             w(c, StreamFixtures.notifyOf(StreamFixtures.shardPut(k, 0, 0, 1, 1, "/elsewhere", "v")));
             w(c, StreamFixtures.notifyOf(StreamFixtures.shardPut(k, 0, 2, 3, 3, KEY, "v")));
         });
@@ -103,7 +104,7 @@ class ClauseFullChainVerifyTest {
     @Tag("clause:W6-1")
     void aRedeliveryIsDroppedBeforeVerificationAndNeverEndsTheWatch() throws Exception {
         Result r = run((c, wid, k) -> {
-            tail(c, wid);
+            tail(k, c, wid);
             CommitNotification d1 = StreamFixtures.shardPut(k, 0, 0, 1, 1, KEY, "one");
             CommitNotification d2 = StreamFixtures.shardPut(k, 0, 1, 2, 2, KEY, "two");
             w(c, StreamFixtures.notifyOf(d1, d2));
@@ -122,6 +123,7 @@ class ClauseFullChainVerifyTest {
         Result good = run((c, wid, k) -> {
             w(c, new EdgeFrame.WatchCreated(wid, List.of(new EdgeFrame.ShardMode(0, 4,
                     EdgeFrame.Mode.SNAPSHOT_FIRST))));
+            w(c, FullChainServerFrames.coverage(k, wid, 0));
             for (EdgeFrame f : StreamFixtures.attestedWatchSnapshotFrames(k, wid, 0, 4, 4,
                     StreamFixtures.entries(KEY, "base", "/other", "x"), 32)) {
                 w(c, f);
@@ -134,6 +136,7 @@ class ClauseFullChainVerifyTest {
         Result forged = run((c, wid, k) -> {
             w(c, new EdgeFrame.WatchCreated(wid, List.of(new EdgeFrame.ShardMode(0, 4,
                     EdgeFrame.Mode.SNAPSHOT_FIRST))));
+            w(c, FullChainServerFrames.coverage(k, wid, 0));
             for (EdgeFrame f : StreamFixtures.attestedWatchSnapshotFrames(StreamFixtures.ed25519(), wid, 0, 4, 4,
                     StreamFixtures.entries(KEY, "forged"), 32)) {
                 w(c, f);
@@ -213,8 +216,9 @@ class ClauseFullChainVerifyTest {
         }
     }
 
-    private static void tail(MockEdgeServer.Conn conn, long wid) throws IOException {
+    private static void tail(KeyPair k, MockEdgeServer.Conn conn, long wid) throws Exception {
         w(conn, new EdgeFrame.WatchCreated(wid, List.of(new EdgeFrame.ShardMode(0, 0, EdgeFrame.Mode.TAIL))));
+        w(conn, FullChainServerFrames.coverage(k, wid, 0));
     }
 
     private static void w(MockEdgeServer.Conn conn, EdgeFrame frame) throws IOException {

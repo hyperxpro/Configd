@@ -73,7 +73,7 @@ class FullChainVerifyRelayPocTest {
 
         // Control arm: the floor DOES stop a captured old delta from anchoring a from-now watch.
         Outcome control = run(key, fileStores(dir), false, (conn, wid) -> {
-            created(conn, wid, EdgeFrame.Mode.TAIL, 0);
+            created(key, conn, wid, EdgeFrame.Mode.TAIL, 0);
             w(conn, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 0, 3, 4, 4, KEY, "captured-old-delta")));
         }, null);
         assertTrue(control.closedByClient, "control: the floor rejects the anchoring delta");
@@ -85,7 +85,7 @@ class FullChainVerifyRelayPocTest {
         // Vulnerable build (aed32ba): all three values were delivered with no rejection.
         for (long attestedEpoch : new long[]{3L, 0L}) { // a genuine floor, and the "not retained" 0
             Outcome o = run(key, fileStores(dir), false, (conn, wid) -> {
-                created(conn, wid, EdgeFrame.Mode.TAIL, 0);
+                created(key, conn, wid, EdgeFrame.Mode.TAIL, 0);
                 for (EdgeFrame f : StreamFixtures.attestedWatchSnapshotFrames(key, wid, 0, 3, attestedEpoch,
                         StreamFixtures.entries(KEY, "captured-old-base"), 64)) {
                     w(conn, f);
@@ -101,7 +101,7 @@ class FullChainVerifyRelayPocTest {
 
         // Positive arm: a base at the floor (the shard's current state) still starts a fresh watch.
         Outcome current = run(key, fileStores(dir), false, (conn, wid) -> {
-            created(conn, wid, EdgeFrame.Mode.TAIL, 0);
+            created(key, conn, wid, EdgeFrame.Mode.TAIL, 0);
             for (EdgeFrame f : StreamFixtures.attestedWatchSnapshotFrames(key, wid, 0, 10, 10,
                     StreamFixtures.entries(KEY, "current-base"), 64)) {
                 w(conn, f);
@@ -127,7 +127,7 @@ class FullChainVerifyRelayPocTest {
             List<EdgeFrame.WatchCreate> creates = new CopyOnWriteArrayList<>();
             Outcome o = runMulti(key, inMemoryStores(), false, (conn, wid, index) -> {
                 if (index == 1) {
-                    created(conn, wid, EdgeFrame.Mode.TAIL, 0);
+                    created(key, conn, wid, EdgeFrame.Mode.TAIL, 0);
                     // a genuine, current chain: anchor at 9->10 (epoch 10)
                     w(conn, StreamFixtures.notifyOf(
                             StreamFixtures.shardPut(key, 0, 9, 10, 10, KEY, "v10-current")));
@@ -135,7 +135,7 @@ class FullChainVerifyRelayPocTest {
                     // unsigned, forged by the relay
                     w(conn, new EdgeFrame.WatchCanceled(wid, ErrorCode.GAP_UNRECOVERABLE, null, "forged gap"));
                 } else {
-                    created(conn, wid, EdgeFrame.Mode.SNAPSHOT_FIRST, 0);
+                    created(key, conn, wid, EdgeFrame.Mode.SNAPSHOT_FIRST, 0);
                     for (EdgeFrame f : StreamFixtures.attestedWatchSnapshotFrames(key, wid, 0, 3, staleEpoch,
                             StreamFixtures.entries(KEY, "v3-captured-old"), 64)) {
                         w(conn, f);
@@ -155,12 +155,12 @@ class FullChainVerifyRelayPocTest {
         // Positive arm: the genuine re-bootstrap (the current base, seq 10 / epoch 10) is still applied.
         Outcome healed = runMulti(key, inMemoryStores(), false, (conn, wid, index) -> {
             if (index == 1) {
-                created(conn, wid, EdgeFrame.Mode.TAIL, 0);
+                created(key, conn, wid, EdgeFrame.Mode.TAIL, 0);
                 w(conn, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 0, 9, 10, 10, KEY, "v10-current")));
                 Thread.sleep(300);
                 w(conn, new EdgeFrame.WatchCanceled(wid, ErrorCode.GAP_UNRECOVERABLE, null, "real gap"));
             } else {
-                created(conn, wid, EdgeFrame.Mode.SNAPSHOT_FIRST, 0);
+                created(key, conn, wid, EdgeFrame.Mode.SNAPSHOT_FIRST, 0);
                 for (EdgeFrame f : StreamFixtures.attestedWatchSnapshotFrames(key, wid, 0, 10, 10,
                         StreamFixtures.entries(KEY, "v10-base"), 64)) {
                     w(conn, f);
@@ -204,7 +204,7 @@ class FullChainVerifyRelayPocTest {
                 // An "old server" reply the client treats as retryable rather than BAD_SUBSCRIBE.
                 w(conn, new EdgeFrame.WatchCanceled(wid, ErrorCode.GAP_UNRECOVERABLE, null, "old server?"));
             } else {
-                created(conn, wid, EdgeFrame.Mode.TAIL, 0);
+                created(key, conn, wid, EdgeFrame.Mode.TAIL, 0);
             }
         }, creates, null);
         assertTrue(creates.size() >= 2);
@@ -223,7 +223,7 @@ class FullChainVerifyRelayPocTest {
 
         // (a) extra unknown TLV appended inside the trailer (payloadLen fixed up): skipped, base still applied.
         byte[] extra = withExtraTlv(genuine, trailerStart, 0x7777, "junk".getBytes(StandardCharsets.UTF_8));
-        Outcome a = run(key, inMemoryStores(), true, base(0, 5, extra), "base");
+        Outcome a = run(key, inMemoryStores(), true, base(key, 0, 5, extra), "base");
         assertFalse(a.closedByClient, "an unknown TLV is skipped");
         assertEquals(List.of("base"), a.values());
 
@@ -247,7 +247,7 @@ class FullChainVerifyRelayPocTest {
         cases.put("TLV length overrun", overrun);
         cases.put("truncated", java.util.Arrays.copyOf(genuine, genuine.length - 1));
         for (Map.Entry<String, byte[]> c : cases.entrySet()) {
-            Outcome o = run(key, inMemoryStores(), true, base(0, 5, c.getValue()), null);
+            Outcome o = run(key, inMemoryStores(), true, base(key, 0, 5, c.getValue()), null);
             assertTrue(o.closedByClient, c.getKey());
             assertInstanceOf(ChainVerificationException.class, o.terminal, c.getKey());
             assertEquals(0, o.events.size(), c.getKey());
@@ -261,7 +261,7 @@ class FullChainVerifyRelayPocTest {
         byte[] forG1 = attested(key, 1, 5, 5, plain);
         // shard 1's genuine attested body presented as shard 0's substream
         Outcome o = run(key, inMemoryStores(), true, (conn, wid) -> {
-            created(conn, wid, EdgeFrame.Mode.SNAPSHOT_FIRST, 0, 1);
+            created(key, conn, wid, EdgeFrame.Mode.SNAPSHOT_FIRST, 0, 1);
             for (EdgeFrame f : StreamFixtures.watchSnapshotFramesOf(wid, 0, 5, forG1, 64)) {
                 w(conn, f);
             }
@@ -276,7 +276,7 @@ class FullChainVerifyRelayPocTest {
         KeyPair key = StreamFixtures.ed25519();
         // epoch 0, but genuinely shard-bound-signed
         Outcome zero = run(key, inMemoryStores(), false, (conn, wid) -> {
-            created(conn, wid, EdgeFrame.Mode.TAIL, 0);
+            created(key, conn, wid, EdgeFrame.Mode.TAIL, 0);
             w(conn, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 0, 0, 1, 0, KEY, "epoch0")));
         }, null);
         assertTrue(zero.closedByClient);
@@ -285,7 +285,7 @@ class FullChainVerifyRelayPocTest {
         // a valid shard-bound delta, then a leader-signed one in the same NOTIFY: the first is delivered, the
         // second ends the watch
         Outcome mixed = run(key, inMemoryStores(), false, (conn, wid) -> {
-            created(conn, wid, EdgeFrame.Mode.TAIL, 0);
+            created(key, conn, wid, EdgeFrame.Mode.TAIL, 0);
             CommitNotification bound = StreamFixtures.shardPut(key, 0, 0, 1, 1, KEY, "bound");
             ConfigDelta leader = StreamFixtures.signedPut(key, 1, 2, 2, KEY, "leader");
             w(conn, StreamFixtures.notifyOf(bound, new CommitNotification(2, 100L, leader)));
@@ -295,7 +295,7 @@ class FullChainVerifyRelayPocTest {
 
         // a leader-signed delta whose nonce the relay overwrote with a shard hint: no shard-bound signature
         Outcome hinted = run(key, inMemoryStores(), false, (conn, wid) -> {
-            created(conn, wid, EdgeFrame.Mode.TAIL, 0);
+            created(key, conn, wid, EdgeFrame.Mode.TAIL, 0);
             ConfigDelta leader = StreamFixtures.signedPut(key, 0, 1, 1, KEY, "leader");
             ConfigDelta rehinted = new ConfigDelta(leader.fromVersion(), leader.toVersion(), leader.mutations(),
                     leader.signature(), leader.epoch(), ChainAttestation.shardHintNonce(0));
@@ -309,7 +309,7 @@ class FullChainVerifyRelayPocTest {
     void held_splitBatchesAndCrossGidReorderStayPerShardOrdered() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         Outcome o = run(key, inMemoryStores(), false, (conn, wid) -> {
-            created(conn, wid, EdgeFrame.Mode.TAIL, 0, 1);
+            created(key, conn, wid, EdgeFrame.Mode.TAIL, 0, 1);
             CommitNotification a1 = StreamFixtures.shardPut(key, 0, 0, 1, 1, KEY, "a1");
             CommitNotification a2 = StreamFixtures.shardPut(key, 0, 1, 2, 2, KEY, "a2");
             CommitNotification b1 = StreamFixtures.shardPut(key, 1, 0, 1, 1, KEY, "b1");
@@ -324,7 +324,7 @@ class FullChainVerifyRelayPocTest {
 
         // within one gid, an out-of-order delta is terminal, never silently applied
         Outcome swapped = run(key, inMemoryStores(), false, (conn, wid) -> {
-            created(conn, wid, EdgeFrame.Mode.TAIL, 0);
+            created(key, conn, wid, EdgeFrame.Mode.TAIL, 0);
             w(conn, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 0, 0, 1, 1, KEY, "a1")));
             w(conn, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 0, 2, 3, 3, KEY, "a3"),
                     StreamFixtures.shardPut(key, 0, 1, 2, 2, KEY, "a2")));
@@ -338,7 +338,7 @@ class FullChainVerifyRelayPocTest {
         KeyPair key = StreamFixtures.ed25519();
         // the relay's WATCH_CREATED drops shard 1; shard 1's genuine delta is then refused, not misattributed
         Outcome o = run(key, inMemoryStores(), false, (conn, wid) -> {
-            created(conn, wid, EdgeFrame.Mode.TAIL, 0);
+            created(key, conn, wid, EdgeFrame.Mode.TAIL, 0);
             w(conn, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 1, 0, 1, 1, KEY, "s1")));
         }, null);
         assertTrue(o.closedByClient);
@@ -387,7 +387,7 @@ class FullChainVerifyRelayPocTest {
         List<EdgeFrame.WatchCreate> creates = new CopyOnWriteArrayList<>();
         Outcome o = runMulti(key, fileStores(dir), WatchOptions.defaults().persistUnder("p"), false,
                 (conn, wid, index) -> {
-                    created(conn, wid, EdgeFrame.Mode.SNAPSHOT_FIRST, 0);
+                    created(key, conn, wid, EdgeFrame.Mode.SNAPSHOT_FIRST, 0);
                     for (EdgeFrame f : StreamFixtures.attestedWatchSnapshotFrames(key, wid, 0, 7, 7,
                             StreamFixtures.entries(KEY, "base"), 64)) {
                         w(conn, f);
@@ -441,9 +441,9 @@ class FullChainVerifyRelayPocTest {
         }
     }
 
-    private static Script base(int gid, long seq, byte[] body) {
+    private static Script base(KeyPair key, int gid, long seq, byte[] body) {
         return (conn, wid) -> {
-            created(conn, wid, EdgeFrame.Mode.SNAPSHOT_FIRST, gid);
+            created(key, conn, wid, EdgeFrame.Mode.SNAPSHOT_FIRST, gid);
             for (EdgeFrame f : StreamFixtures.watchSnapshotFramesOf(wid, gid, seq, body, 64)) {
                 w(conn, f);
             }
@@ -547,13 +547,15 @@ class FullChainVerifyRelayPocTest {
         return ByteBuffer.allocate(bigger.length + trailer.length).put(bigger).put(trailer).array();
     }
 
-    private static void created(MockEdgeServer.Conn conn, long wid, EdgeFrame.Mode mode, int... gids)
-            throws IOException {
+    /** WATCH_CREATED for {@code gids}, then the coverage statement an honest server signs for them (W8-4d). */
+    private static void created(KeyPair key, MockEdgeServer.Conn conn, long wid, EdgeFrame.Mode mode, int... gids)
+            throws Exception {
         List<EdgeFrame.ShardMode> modes = new ArrayList<>();
         for (int g : gids) {
             modes.add(new EdgeFrame.ShardMode(g, 0, mode));
         }
         w(conn, new EdgeFrame.WatchCreated(wid, modes));
+        w(conn, StreamFixtures.coverage(key, wid, gids));
     }
 
     private static void w(MockEdgeServer.Conn conn, EdgeFrame frame) throws IOException {

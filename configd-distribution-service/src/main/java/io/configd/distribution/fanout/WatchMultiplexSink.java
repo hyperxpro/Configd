@@ -69,7 +69,9 @@ import java.util.List;
  * The per-watch terminals that originate in the <b>router</b> - {@code NOT_AUTHORIZED} rejects,
  * the coalesced {@code WATCH_CREATED}, and the coalesced {@code WATCH_PROGRESS} - are NOT produced
  * here; the driver emits them directly via {@link #offerWatchFrame(EdgeFrame)} (which bypasses
- * translation).
+ * translation). So are a full_chain_verify watch's signed statements that span shards or are not
+ * driven by a core's output: the W8-4d coverage statement (right after {@code WATCH_CREATED}) and the
+ * W8-4c signed progress.
  *
  * <h2>Shared-drain boundary</h2>
  * All watches on a connection share the per-shard core drains, <b>one</b> cursor per shard, and

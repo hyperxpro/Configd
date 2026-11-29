@@ -63,14 +63,14 @@ class FullChainPartialRebootstrapPocTest {
         List<EdgeFrame.WatchCreate> creates1 = new CopyOnWriteArrayList<>();
         runBoot(key, dir, creates1, (conn, wid, index) -> {
             if (index == 1) {
-                created(conn, wid, EdgeFrame.Mode.TAIL, 0, 1);
+                created(key, conn, wid, EdgeFrame.Mode.TAIL, 0, 1);
                 progress(conn, key, wid, 0, 5, 5);
                 progress(conn, key, wid, 1, 7, 7);
                 Thread.sleep(150);
                 w(conn, new EdgeFrame.WatchCanceled(wid, ErrorCode.GAP_UNRECOVERABLE, null, "forged gap"));
                 return;
             }
-            created(conn, wid, EdgeFrame.Mode.SNAPSHOT_FIRST, 0, 1);
+            created(key, conn, wid, EdgeFrame.Mode.SNAPSHOT_FIRST, 0, 1);
             for (EdgeFrame f : attestedBase(key, wid, 0, 6, 6, Map.of(KEY, "base-6"))) {
                 w(conn, f);
             }
@@ -83,7 +83,7 @@ class FullChainPartialRebootstrapPocTest {
         // Boot 2 (restart): the relay forwards only a genuine signed progress for shard 1 at latestSeq 20.
         List<EdgeFrame.WatchCreate> creates2 = new CopyOnWriteArrayList<>();
         Boot b2 = runBoot(key, dir, creates2, (conn, wid, index) -> {
-            created(conn, wid, EdgeFrame.Mode.TAIL, 0, 1);
+            created(key, conn, wid, EdgeFrame.Mode.TAIL, 0, 1);
             progress(conn, key, wid, 1, 20, 20);
         }, w -> w.terminalFuture().isDone()
                 || w.cursor().components().stream().anyMatch(c -> c.gid() == 1 && c.s() == 20));
@@ -112,7 +112,7 @@ class FullChainPartialRebootstrapPocTest {
         List<EdgeFrame.WatchCreate> creates = new CopyOnWriteArrayList<>();
         runBoot(key, dir, creates, (conn, wid, index) -> {
             if (index == 1) {
-                created(conn, wid, EdgeFrame.Mode.TAIL, 0, 1);
+                created(key, conn, wid, EdgeFrame.Mode.TAIL, 0, 1);
                 progress(conn, key, wid, 0, 5, 5);
                 progress(conn, key, wid, 1, 7, 7);
                 Thread.sleep(150);
@@ -120,7 +120,7 @@ class FullChainPartialRebootstrapPocTest {
                 return;
             }
             if (index == 2) {
-                created(conn, wid, EdgeFrame.Mode.SNAPSHOT_FIRST, 0, 1);
+                created(key, conn, wid, EdgeFrame.Mode.SNAPSHOT_FIRST, 0, 1);
                 for (EdgeFrame f : attestedBase(key, wid, 0, 6, 6, Map.of(KEY, "base-6"))) {
                     w(conn, f);
                 }
@@ -128,7 +128,7 @@ class FullChainPartialRebootstrapPocTest {
                 conn.close(); // the transport drops before shard 1's base
                 return;
             }
-            created(conn, wid, EdgeFrame.Mode.SNAPSHOT_FIRST, 0, 1);
+            created(key, conn, wid, EdgeFrame.Mode.SNAPSHOT_FIRST, 0, 1);
         }, w -> creates.size() >= 3);
         assertTrue(creates.size() >= 3, "the client reconnected after the drop");
         EdgeFrame.WatchCreate third = creates.get(2);
@@ -227,13 +227,15 @@ class FullChainPartialRebootstrapPocTest {
                 .findFirst().orElse(-1L);
     }
 
-    private static void created(MockEdgeServer.Conn conn, long wid, EdgeFrame.Mode mode, int... gids)
+    /** WATCH_CREATED for {@code gids}, then the coverage statement an honest server signs for them (W8-4d). */
+    private static void created(KeyPair key, MockEdgeServer.Conn conn, long wid, EdgeFrame.Mode mode, int... gids)
             throws Exception {
         List<EdgeFrame.ShardMode> modes = new ArrayList<>();
         for (int g : gids) {
             modes.add(new EdgeFrame.ShardMode(g, 0, mode));
         }
         w(conn, new EdgeFrame.WatchCreated(wid, modes));
+        w(conn, StreamFixtures.coverage(key, wid, gids));
     }
 
     private static void w(MockEdgeServer.Conn conn, EdgeFrame frame) throws Exception {

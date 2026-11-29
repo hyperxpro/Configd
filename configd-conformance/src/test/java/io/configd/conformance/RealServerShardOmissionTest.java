@@ -1,6 +1,7 @@
 package io.configd.conformance;
 
 import io.configd.client.ConfigdClientConfig;
+import io.configd.client.ConfigdException;
 import io.configd.client.CredentialSource;
 import io.configd.client.HostileServerLimits;
 import io.configd.client.RetryPolicy;
@@ -36,6 +37,7 @@ import io.configd.store.ConfigSnapshot;
 import io.configd.store.HamtMap;
 import io.configd.store.VersionedValue;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -64,18 +66,19 @@ import java.util.stream.Collectors;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Red-team round 4 PoC: the covered shard set of a {@code full_chain_verify} watch is taken from the UNSIGNED
- * {@code WATCH_CREATED} shard vector, and the client has no independent knowledge of the cluster's shard count. A
- * keyless relay therefore removes one shard from {@code WATCH_CREATED} and drops every frame of that shard. Every
- * remaining shard keeps verifying and keeps getting fresh signed progress, so W8-4c never fires: a key in the
- * omitted shard is withheld forever, and the watch reports healthy. RFC 02 W8-4 promises the opposite ("no skip,
- * splice, reorder, or cross-shard substitution goes undetected"; a withheld stream is "detected within that bound").
+ * RFC 02 W8-4d against the real {@link FanOutServer}: a keyless relay removes one shard from the unsigned
+ * {@code WATCH_CREATED} shard vector and drops every frame of that shard (the red-team round-4 attack). Before the
+ * signed coverage statement the client took its covered set from that vector, so the remaining shard kept verifying
+ * and kept getting fresh signed progress, W8-4c never fired, and a key in the omitted shard was withheld forever
+ * while the watch reported healthy. The covered set now comes only from the serving node's signed statement, so the
+ * watch must deliver the omitted shard's write or end visibly.
  *
  * <p>Real {@link FanOutServer} with two shards (the server covers every shard for a full_chain_verify watch, as
  * {@code ShardMapResolver} does); the client watches a KEY in shard 0 with {@code fullChainMaxStaleness = 2 s}.
  */
 @Timeout(90)
-class RedteamR4ShardOmissionPocTest {
+@Tag("clause:W8-4d")
+class RealServerShardOmissionTest {
 
     private static final long T0 = 1_700_000_000_000L;
     private static final String TOKEN = "s3cr3t-fcv-token";
@@ -109,10 +112,10 @@ class RedteamR4ShardOmissionPocTest {
 
     /**
      * Treatment: the relay omits shard 0. Required: the shard-0 write is delivered, or the watch ends with a terminal
-     * error within maxStaleness. Observed on 75e1441: neither - the watch is healthy and silent for 3x maxStaleness.
+     * error within maxStaleness. Before W8-4d: neither - the watch stayed healthy and silent for 3x maxStaleness.
      */
     @Test
-    void aRelayThatOmitsAShardFromWatchCreatedWithholdsItForeverUndetected() throws Exception {
+    void aRelayThatOmitsAShardFromWatchCreatedCannotWithholdItUndetected() throws Exception {
         assertTrue(run(true), "the watched key in the omitted shard was neither delivered nor did the watch end:"
                 + " a keyless relay suppressed it undetected past maxStaleness (W8-4 / W8-4c)");
     }
@@ -134,7 +137,11 @@ class RedteamR4ShardOmissionPocTest {
             Watch watch = client.watch(WatchTarget.key(WATCHED).with(WatchTarget.Flag.FULL_CHAIN_VERIFY),
                     WatchOptions.defaults());
             List<WatchEvent> events = subscribe(watch);
-            watch.awaitCreated(Duration.ofSeconds(20));
+            try {
+                watch.awaitCreated(Duration.ofSeconds(20));
+            } catch (ConfigdException ended) {
+                // The watch ended before it was created (the coverage did not verify): checked below as "ended".
+            }
             Thread.sleep(500);
             publish(signer, 0, WATCHED, "SECRET-ROTATED");
             for (int i = 2; i < 8; i++) {

@@ -207,6 +207,7 @@ class ClauseWatchBehaviorTest {
         try (MockEdgeServer server = MockEdgeServer.startPlaintext(conn -> {
             long wid = ((EdgeFrame.WatchCreate) conn.readFrame()).watchId();
             w(conn, new EdgeFrame.WatchCreated(wid, List.of(new EdgeFrame.ShardMode(0, 0, EdgeFrame.Mode.TAIL))));
+            w(conn, FullChainServerFrames.coverage(leader, wid, 0));
             w(conn, StreamFixtures.notifyOf(matching));
             w(conn, StreamFixtures.notifyOf(other)); // filtered out LOCALLY (not under /watched)
             conn.parkUntilClosed();

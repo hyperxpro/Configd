@@ -690,7 +690,20 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
         // (4) register with the target-driven covered set, then seed all cores or ack a subsequent
         // watch. Coverage is shardIds()-driven (never cursor-inferred): a KEY covers one shard, a
         // PREFIX/FULL scatters to all. A full_chain_verify watch is match-all, so it covers every shard.
-        int[] coveredGids = target.fullChainVerify() ? allGids.clone() : coveredGidsFor(target);
+        int[] coveredGids = target.fullChainVerify() ? canonicalGids(allGids) : coveredGidsFor(target);
+        // W8-4d: the covered set reaches a full_chain_verify driver only as this node's signed statement; it is
+        // signed before the watch is registered, so a signing failure refuses the watch instead of leaving it
+        // created without the statement the driver requires.
+        EdgeFrame.WatchSnapshotChunk coverage = null;
+        if (target.fullChainVerify()) {
+            try {
+                coverage = signedCoverage(watchId, coveredGids);
+            } catch (java.security.GeneralSecurityException | RuntimeException e) {
+                rejectWatch(watchId, ErrorCode.BAD_SUBSCRIBE,
+                        "this serving node cannot sign the watch's coverage (W8-4d): " + e.getMessage());
+                return;
+            }
+        }
         watchRegistry.register(new WatchRegistry.WatchEntry(
                 watchId, edgeIdentity, edgeRoles, target, coveredGids,
                 startCursorS(create.cursor(), primaryGid), create.flags()));
@@ -704,6 +717,9 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
             }
             seedAllCores(create, target, coveredGids);
             emitCoalescedWatchCreated(watchId, coveredGids);
+            if (coverage != null) {
+                transportSink.offer(coverage); // directly after WATCH_CREATED, ahead of every frame of the watch
+            }
         } else {
             // A subsequent watch rides the shared per-shard drains: acknowledge immediately,
             // TAIL from the current per-shard frontier over its covered shards. Independent resume
@@ -733,6 +749,25 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
             return "this serving node has no signing key: full_chain_verify is unavailable (W8-4a)";
         }
         return null;
+    }
+
+    /**
+     * The W8-4d coverage statement for {@code watchId}: this node's signature over {@code (topologyEpoch, the
+     * covered gids, watchId)}, carried in a {@code WATCH_SNAPSHOT_CHUNK} at the reserved coverage index.
+     */
+    private EdgeFrame.WatchSnapshotChunk signedCoverage(long watchId, int[] coveredGids)
+            throws java.security.GeneralSecurityException {
+        byte[] sig = chainSigner.sign(ChainAttestation.SignedCoverage.signingPayload(topologyEpoch, coveredGids,
+                watchId));
+        byte[] body = new ChainAttestation.SignedCoverage(coveredGids, sig).encodeValue();
+        return new EdgeFrame.WatchSnapshotChunk(watchId, ChainAttestation.COVERAGE_CHUNK_GID,
+                ChainAttestation.COVERAGE_CHUNK_INDEX, body);
+    }
+
+    /** {@code gids} deduplicated and ascending as unsigned values: the one encoding a coverage statement allows. */
+    private static int[] canonicalGids(int[] gids) {
+        return java.util.Arrays.stream(gids).distinct().boxed()
+                .sorted(Integer::compareUnsigned).mapToInt(Integer::intValue).toArray();
     }
 
     /** Wires every shard leg of a full_chain_verify watch to this node's key (W8-4a) and base attestor (W8-4b). */

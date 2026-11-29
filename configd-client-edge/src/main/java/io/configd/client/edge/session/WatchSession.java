@@ -115,7 +115,10 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
         return fullChain != null ? fullChain.cursorVector() : buildCursor();
     }
 
-    /** Completes when the watch is authorized and live (WATCH_CREATED), or exceptionally on a terminal. */
+    /**
+     * Completes when the watch is authorized and live (WATCH_CREATED; on a full_chain_verify watch, the verified
+     * signed coverage statement that follows it, RFC 02 W8-4d), or exceptionally on a terminal.
+     */
     public java.util.concurrent.CompletableFuture<Void> created() {
         return fullChain != null ? fullChain.created() : created;
     }

@@ -248,6 +248,19 @@ public final class SignedChainVerifier {
         }
     }
 
+    /**
+     * Verifies a W8-4d signed coverage statement, bound to {@code topologyEpoch} and to the watch's
+     * {@code clientNonce}, so a statement recorded on any other watch or connection never verifies here.
+     */
+    public void verifyCoverage(long topologyEpoch, ChainAttestation.SignedCoverage coverage, long clientNonce) {
+        requireVerifying();
+        byte[] payload = ChainAttestation.SignedCoverage.signingPayload(topologyEpoch, coverage.gids(), clientNonce);
+        if (!ed25519Verify(payload, coverage.signature())) {
+            throw new ChainVerificationException("signed coverage verification failed (wrong key, wrong watch, or "
+                    + "tampered)");
+        }
+    }
+
     /** Raises shard {@code gid}'s watch and client-wide high-water; durable only after {@link #persistEpochs}. */
     public void advance(int gid, long epoch) {
         requireVerifying();

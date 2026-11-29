@@ -479,7 +479,8 @@ class MultiShardCoordinatorTest {
             int gid = g;
             List<EdgeFrame.WatchSnapshotChunk> chunks = out.sentOfType(EdgeFrame.WatchSnapshotChunk.class).stream()
                     .filter(c -> c.gid() == gid
-                            && c.index() != io.configd.distribution.wire.ChainAttestation.PROGRESS_CHUNK_INDEX)
+                            && c.index() != io.configd.distribution.wire.ChainAttestation.PROGRESS_CHUNK_INDEX
+                            && c.index() != io.configd.distribution.wire.ChainAttestation.COVERAGE_CHUNK_INDEX)
                     .toList();
             assertFalse(chunks.isEmpty(), "shard " + g + " sent a catch-up snapshot");
             java.io.ByteArrayOutputStream body = new java.io.ByteArrayOutputStream();

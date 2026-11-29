@@ -68,7 +68,7 @@ class ClauseFullChainDriverTest {
     void anUnsignedWatchEventIsTerminal() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         Outcome o = run(key, inMemory(), (conn, wid) -> {
-            created(conn, wid, 0);
+            created(key, conn, wid, 0);
             w(conn, new EdgeFrame.WatchEvent(wid, 0, 1, 100L,
                     List.of(EdgeFrame.WatchChange.put(KEY, "forged".getBytes(StandardCharsets.UTF_8)))));
         });
@@ -81,7 +81,7 @@ class ClauseFullChainDriverTest {
         KeyPair key = StreamFixtures.ed25519();
         ConfigDelta leaderSigned = StreamFixtures.signedPut(key, 0, 1, 1, KEY, "v"); // genuinely signed, no gid
         Outcome o = run(key, inMemory(), (conn, wid) -> {
-            created(conn, wid, 0);
+            created(key, conn, wid, 0);
             w(conn, StreamFixtures.notify(1, 100, leaderSigned));
         });
         o.assertTerminalWithNoEvents();
@@ -96,7 +96,7 @@ class ClauseFullChainDriverTest {
         ConfigDelta relabelled = new ConfigDelta(d.fromVersion(), d.toVersion(), d.mutations(), d.signature(),
                 d.epoch(), ChainAttestation.shardHintNonce(0));
         Outcome o = run(key, inMemory(), (conn, wid) -> {
-            created(conn, wid, 0, 1);
+            created(key, conn, wid, 0, 1);
             w(conn, StreamFixtures.notifyOf(new CommitNotification(1, shard1.commitTimestampMillis(), relabelled)));
         });
         o.assertTerminalWithNoEvents();
@@ -107,7 +107,7 @@ class ClauseFullChainDriverTest {
     void aDeltaForAShardTheWatchDoesNotCoverIsTerminal() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         Outcome o = run(key, inMemory(), (conn, wid) -> {
-            created(conn, wid, 0);
+            created(key, conn, wid, 0);
             w(conn, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 7, 0, 1, 1, KEY, "v")));
         });
         o.assertTerminalWithNoEvents();
@@ -119,7 +119,7 @@ class ClauseFullChainDriverTest {
         KeyPair key = StreamFixtures.ed25519();
         KeyPair attacker = StreamFixtures.ed25519();
         Outcome o = run(key, inMemory(), (conn, wid) -> {
-            created(conn, wid, 0);
+            created(key, conn, wid, 0);
             w(conn, StreamFixtures.notifyOf(StreamFixtures.shardPut(attacker, 0, 0, 1, 1, KEY, "v")));
         });
         o.assertTerminalWithNoEvents();
@@ -130,7 +130,7 @@ class ClauseFullChainDriverTest {
     void aSkippedPositionIsTerminal() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         Outcome o = run(key, inMemory(), (conn, wid) -> {
-            created(conn, wid, 0);
+            created(key, conn, wid, 0);
             w(conn, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 0, 0, 1, 1, KEY, "one")));
             w(conn, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 0, 2, 3, 3, KEY, "three"))); // skips 1->2
         });
@@ -145,7 +145,7 @@ class ClauseFullChainDriverTest {
         KeyPair key = StreamFixtures.ed25519();
         CommitNotification genuine = StreamFixtures.shardPut(key, 0, 0, 1, 1, KEY, "v");
         Outcome o = run(key, inMemory(), (conn, wid) -> {
-            created(conn, wid, 0);
+            created(key, conn, wid, 0);
             // seq is outside the signature: inflating it must not advance the cursor past toVersion
             w(conn, StreamFixtures.notifyOf(new CommitNotification(50, genuine.commitTimestampMillis(),
                     genuine.delta())));
@@ -159,7 +159,7 @@ class ClauseFullChainDriverTest {
         KeyPair key = StreamFixtures.ed25519();
         CommitNotification genuine = StreamFixtures.shardPut(key, 0, 0, 1, 1, KEY, "v");
         Outcome o = run(key, inMemory(), (conn, wid) -> {
-            created(conn, wid, 0);
+            created(key, conn, wid, 0);
             w(conn, StreamFixtures.notifyOf(new CommitNotification(1, 999_999L, genuine.delta())));
         });
         o.assertTerminalWithNoEvents();
@@ -180,7 +180,7 @@ class ClauseFullChainDriverTest {
     void anUnattestedSnapshotIsTerminalEvenWhenTheClientAskedForOne() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         Outcome o = run(key, inMemory(), withInitialSnapshot(), (conn, wid) -> {
-            created(conn, wid, EdgeFrame.Mode.SNAPSHOT_FIRST, 0);
+            created(key, conn, wid, EdgeFrame.Mode.SNAPSHOT_FIRST, 0);
             for (EdgeFrame f : StreamFixtures.watchSnapshotFrames(wid, 0, 5, StreamFixtures.entries(KEY, "forged"),
                     64)) {
                 w(conn, f);
@@ -202,7 +202,7 @@ class ClauseFullChainDriverTest {
         ConfigDelta garbled = new ConfigDelta(1, 2, d2.delta().mutations(), new byte[64], 2,
                 ChainAttestation.shardHintNonce(0));
         Outcome o = run(key, inMemory(), (conn, wid) -> {
-            created(conn, wid, 0);
+            created(key, conn, wid, 0);
             w(conn, StreamFixtures.notifyOf(d1, d2));
             // An at-least-once redelivery of S=2 with a signature that would NOT verify: it must be dropped on
             // (gid, S) before any check, or a resume would fail closed on its own redelivery.
@@ -218,7 +218,7 @@ class ClauseFullChainDriverTest {
     void watchProgressNeverAdvancesTheCursor() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         Outcome o = run(key, inMemory(), (conn, wid) -> {
-            created(conn, wid, 0);
+            created(key, conn, wid, 0);
             w(conn, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 0, 0, 1, 1, KEY, "one")));
             // An unsigned bookmark far ahead: honouring it would make the next genuine delta look redelivered.
             w(conn, new EdgeFrame.WatchProgress(wid, WatchCursor.of(0, 50L), 1_000L));
@@ -233,7 +233,7 @@ class ClauseFullChainDriverTest {
     void twoShardsAreVerifiedAndTaggedPerGidWithIndependentEpochs() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         Outcome o = run(key, inMemory(), (conn, wid) -> {
-            created(conn, wid, 0, 1);
+            created(key, conn, wid, 0, 1);
             w(conn, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 0, 40, 41, 100, KEY, "s0")));
             // shard 1's counter is far behind shard 0's: a single client-wide high-water would reject this
             w(conn, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 1, 4, 5, 5, KEY, "s1")));
@@ -251,13 +251,44 @@ class ClauseFullChainDriverTest {
     @Tag("clause:W5-4a")
     void theClientAlwaysNegotiatesSignedBaseAndShardBound() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
-        Outcome o = run(key, inMemory(), (conn, wid) -> created(conn, wid, 0), null);
+        Outcome o = run(key, inMemory(), (conn, wid) -> created(key, conn, wid, 0), null);
         assertTrue(o.create.fullChainVerify() && o.create.signedBase() && o.create.shardBound()
                 && o.create.signedProgress(), "bit0 + bit3 + bit4 + bit5, always");
         assertFalse(o.create.withInitialSnapshot());
-        Outcome again = run(key, inMemory(), (conn, wid) -> created(conn, wid, 0), null);
+        Outcome again = run(key, inMemory(), (conn, wid) -> created(key, conn, wid, 0), null);
         assertTrue(o.create.watchId() != again.create.watchId() && o.create.watchId() != 1L,
                 "the watch_id is a random client nonce (W8-4c), not a counter");
+    }
+
+    // ---- W8-4d: the signed coverage ---------------------------------------------------------------------------
+
+    @Test
+    @Tag("clause:W8-4d")
+    void aWatchCreatedThatOmitsASignedShardIsTerminal() throws Exception {
+        KeyPair key = StreamFixtures.ed25519();
+        Outcome o = run(key, inMemory(), (conn, wid) -> {
+            w(conn, new EdgeFrame.WatchCreated(wid, List.of(new EdgeFrame.ShardMode(1, 0, EdgeFrame.Mode.TAIL))));
+            w(conn, FullChainServerFrames.coverage(key, wid, 0, 1));
+            w(conn, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 1, 0, 1, 1, KEY, "v")));
+        });
+        o.assertTerminalWithNoEvents();
+    }
+
+    @Test
+    @Tag("clause:W8-4d")
+    @Tag("clause:W5-5")
+    void dataBeforeTheCoverageStatementOrASecondWatchCreatedIsTerminal() throws Exception {
+        KeyPair key = StreamFixtures.ed25519();
+        run(key, inMemory(), (conn, wid) -> {
+            w(conn, new EdgeFrame.WatchCreated(wid, List.of(new EdgeFrame.ShardMode(0, 0, EdgeFrame.Mode.TAIL))));
+            w(conn, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 0, 0, 1, 1, KEY, "early")));
+            w(conn, FullChainServerFrames.coverage(key, wid, 0));
+        }).assertTerminalWithNoEvents();
+        run(key, inMemory(), (conn, wid) -> {
+            created(key, conn, wid, 0);
+            w(conn, new EdgeFrame.WatchCreated(wid, List.of(new EdgeFrame.ShardMode(0, 0, EdgeFrame.Mode.TAIL))));
+            w(conn, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 0, 0, 1, 1, KEY, "after")));
+        }).assertTerminalWithNoEvents();
     }
 
     // ---- W8-4b: the signed base ------------------------------------------------------------------------------
@@ -267,7 +298,7 @@ class ClauseFullChainDriverTest {
     void anAttestedBaseIsVerifiedFilteredLocallyAndRaisesTheEpochFloor() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         Outcome o = run(key, inMemory(), withInitialSnapshot(), (conn, wid) -> {
-            created(conn, wid, EdgeFrame.Mode.SNAPSHOT_FIRST, 0);
+            created(key, conn, wid, EdgeFrame.Mode.SNAPSHOT_FIRST, 0);
             for (EdgeFrame f : StreamFixtures.attestedWatchSnapshotFrames(key, wid, 0, 5, 5,
                     StreamFixtures.entries(KEY, "base", "/other", "not-mine"), 16)) {
                 w(conn, f);
@@ -280,7 +311,7 @@ class ClauseFullChainDriverTest {
         assertEquals(6L, o.cursorS(0));
 
         Outcome stale = run(key, inMemory(), withInitialSnapshot(), (conn, wid) -> {
-            created(conn, wid, EdgeFrame.Mode.SNAPSHOT_FIRST, 0);
+            created(key, conn, wid, EdgeFrame.Mode.SNAPSHOT_FIRST, 0);
             for (EdgeFrame f : StreamFixtures.attestedWatchSnapshotFrames(key, wid, 0, 5, 5,
                     StreamFixtures.entries(KEY, "base"), 16)) {
                 w(conn, f);
@@ -306,7 +337,7 @@ class ClauseFullChainDriverTest {
                 new Case("attests another seq", key, 0, 1, 6))) {
             byte[] body = attestedBody(c.signer, c.attGid, c.attTopo, c.attSeq, 5, entries);
             Outcome o = run(key, inMemory(), withInitialSnapshot(), (conn, wid) -> {
-                created(conn, wid, EdgeFrame.Mode.SNAPSHOT_FIRST, 0, 1);
+                created(key, conn, wid, EdgeFrame.Mode.SNAPSHOT_FIRST, 0, 1);
                 for (EdgeFrame f : StreamFixtures.watchSnapshotFramesOf(wid, 0, 5, body, 32)) {
                     w(conn, f);
                 }
@@ -320,7 +351,7 @@ class ClauseFullChainDriverTest {
         byte[] tampered = genuine.clone();
         tampered[28] ^= 1; // the first value byte ([8 seq][4 n][4 kLen]["/watched"][4 vLen][v..]): digest mismatch
         Outcome o = run(key, inMemory(), withInitialSnapshot(), (conn, wid) -> {
-            created(conn, wid, EdgeFrame.Mode.SNAPSHOT_FIRST, 0);
+            created(key, conn, wid, EdgeFrame.Mode.SNAPSHOT_FIRST, 0);
             for (EdgeFrame f : StreamFixtures.watchSnapshotFramesOf(wid, 0, 5, tampered, 32)) {
                 w(conn, f);
             }
@@ -333,13 +364,13 @@ class ClauseFullChainDriverTest {
     void aDeltaCannotStandInForARequestedBaseButAnEmptyShardStartsAtZero() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         Outcome substituted = run(key, inMemory(), withInitialSnapshot(), (conn, wid) -> {
-            created(conn, wid, 0); // TAIL, no base, then a mid-history delta
+            created(key, conn, wid, 0); // TAIL, no base, then a mid-history delta
             w(conn, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 0, 4, 5, 5, KEY, "mid-history")));
         });
         substituted.assertTerminalWithNoEvents();
 
         Outcome empty = run(key, inMemory(), withInitialSnapshot(), (conn, wid) -> {
-            created(conn, wid, 0); // an empty shard is TAIL: its first genuine delta starts at version 0
+            created(key, conn, wid, 0); // an empty shard is TAIL: its first genuine delta starts at version 0
             w(conn, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 0, 0, 1, 1, KEY, "first")));
         }, "first");
         assertFalse(empty.closedByClient);
@@ -402,7 +433,7 @@ class ClauseFullChainDriverTest {
         };
         Stores stores = new Stores(recordingCursors, recordingEpochs, null);
         run(key, stores, WatchOptions.defaults().persistUnder("p"), false, (conn, wid) -> {
-            created(conn, wid, 0);
+            created(key, conn, wid, 0);
             w(conn, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 0, 0, 1, 1, KEY, "one")));
         }, "one");
         await("persisted", () -> order.size() >= 3);
@@ -423,7 +454,7 @@ class ClauseFullChainDriverTest {
         new FileCursorStore(dir).save("lagging", WatchCursor.of(0, 5L));
         Stores stores = new Stores(new FileCursorStore(dir), new FileEpochStore(dir), dir);
         Outcome o = run(key, stores, WatchOptions.defaults().persistUnder("lagging"), false, (conn, wid) -> {
-            created(conn, wid, 0);
+            created(key, conn, wid, 0);
             w(conn, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 0, 5, 6, 6, KEY, "six")));
         }, "six");
         assertEquals(5L, o.create.cursor().components().get(0).s(), "resumed from its own cursor");
@@ -440,7 +471,7 @@ class ClauseFullChainDriverTest {
         new FileEpochStore(dir).save(0, 10L);
         Stores stores = new Stores(new FileCursorStore(dir), new FileEpochStore(dir), dir);
         Outcome o = run(key, stores, WatchOptions.defaults(), false, (conn, wid) -> {
-            created(conn, wid, 0);
+            created(key, conn, wid, 0);
             w(conn, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 0, 3, 4, 4, KEY, "captured-old")));
         }, null);
         o.assertTerminalWithNoEvents();
@@ -611,17 +642,19 @@ class ClauseFullChainDriverTest {
         return WatchTarget.key(KEY).with(WatchTarget.Flag.FULL_CHAIN_VERIFY);
     }
 
-    private static void created(MockEdgeServer.Conn conn, long wid, int... gids) throws IOException {
-        created(conn, wid, EdgeFrame.Mode.TAIL, gids);
+    private static void created(KeyPair key, MockEdgeServer.Conn conn, long wid, int... gids) throws Exception {
+        created(key, conn, wid, EdgeFrame.Mode.TAIL, gids);
     }
 
-    private static void created(MockEdgeServer.Conn conn, long wid, EdgeFrame.Mode mode, int... gids)
-            throws IOException {
+    /** WATCH_CREATED for {@code gids}, then the coverage statement an honest server signs for them (W8-4d). */
+    private static void created(KeyPair key, MockEdgeServer.Conn conn, long wid, EdgeFrame.Mode mode, int... gids)
+            throws Exception {
         List<EdgeFrame.ShardMode> modes = new ArrayList<>();
         for (int g : gids) {
             modes.add(new EdgeFrame.ShardMode(g, 0, mode));
         }
         w(conn, new EdgeFrame.WatchCreated(wid, modes));
+        w(conn, FullChainServerFrames.coverage(key, wid, gids));
     }
 
     private static void w(MockEdgeServer.Conn conn, EdgeFrame frame) throws IOException {

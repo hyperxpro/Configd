@@ -76,6 +76,7 @@ class ClientPersistenceCrashPocTest {
         try (MockEdgeServer server = MockEdgeServer.startPlaintext(conn -> {
             long wid = ((EdgeFrame.WatchCreate) conn.readFrame()).watchId();
             w(conn, new EdgeFrame.WatchCreated(wid, List.of(new EdgeFrame.ShardMode(0, 0, EdgeFrame.Mode.TAIL))));
+            w(conn, StreamFixtures.coverage(leader, wid, 0));
             w(conn, StreamFixtures.notifyOf(d1));
             w(conn, StreamFixtures.notifyOf(d2));
             w(conn, StreamFixtures.notifyOf(d3));
@@ -183,6 +184,7 @@ class ClientPersistenceCrashPocTest {
             }
             long wid = create.watchId();
             w(conn, new EdgeFrame.WatchCreated(wid, List.of(new EdgeFrame.ShardMode(0, 0, EdgeFrame.Mode.TAIL))));
+            w(conn, StreamFixtures.coverage(leader, wid, 0));
             for (EdgeFrame f : StreamFixtures.watchSnapshotFrames(wid, 0, 99, StreamFixtures.entries(KEY, "forged"),
                     64)) {
                 w(conn, f);
@@ -220,6 +222,7 @@ class ClientPersistenceCrashPocTest {
             created.set(create);
             w(conn, new EdgeFrame.WatchCreated(create.watchId(),
                     List.of(new EdgeFrame.ShardMode(0, 0, EdgeFrame.Mode.TAIL))));
+            w(conn, StreamFixtures.coverage(leader, create.watchId(), 0));
             for (CommitNotification n : frames) {
                 w(conn, StreamFixtures.notifyOf(n));
             }

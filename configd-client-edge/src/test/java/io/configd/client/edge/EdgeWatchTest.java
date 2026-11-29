@@ -249,6 +249,7 @@ class EdgeWatchTest {
         try (MockEdgeServer server = MockEdgeServer.startPlaintext(conn -> {
             long wid = ((EdgeFrame.WatchCreate) conn.readFrame()).watchId();
             w(conn, new EdgeFrame.WatchCreated(wid, List.of(new EdgeFrame.ShardMode(0, 0, EdgeFrame.Mode.TAIL))));
+            w(conn, StreamFixtures.coverage(leader, wid, 0));
             w(conn, StreamFixtures.notifyOf(matching)); // shard-bound signed chain (W8-4a)
             w(conn, StreamFixtures.notifyOf(other));    // filtered out locally (not under /watched)
             conn.parkUntilClosed();

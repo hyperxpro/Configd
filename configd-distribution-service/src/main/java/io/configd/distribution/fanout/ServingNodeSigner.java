@@ -11,7 +11,7 @@ import java.util.Objects;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 
 /**
- * The serving node's signing role for full_chain_verify watches (RFC 02 W8-4a / W8-4b / W8-4c), shared by every
+ * The serving node's signing role for full_chain_verify watches (RFC 02 W8-4a to W8-4d), shared by every
  * connection of one fan-out server.
  *
  * <p>{@link #shardBound} refuses to re-sign what it cannot first verify: the delta must carry the leader's
@@ -39,7 +39,7 @@ public final class ServingNodeSigner {
         this.signer = Objects.requireNonNull(signer, "signer");
     }
 
-    /** Signs an arbitrary statement (a base attestation or a signed progress statement). */
+    /** Signs an arbitrary statement (a base attestation, a signed progress or a signed coverage statement). */
     public byte[] sign(byte[] message) throws GeneralSecurityException {
         return signer.sign(message);
     }

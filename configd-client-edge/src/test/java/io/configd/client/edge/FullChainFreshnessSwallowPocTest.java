@@ -58,6 +58,7 @@ class FullChainFreshnessSwallowPocTest {
                     if (index == 1) {
                         // A live, authorized from-now watch, then an unsigned forged GAP forces a re-bootstrap.
                         w(conn, created(wid, EdgeFrame.Mode.TAIL));
+                        w(conn, StreamFixtures.coverage(key, wid, 0));
                         Thread.sleep(40);
                         w(conn, new EdgeFrame.WatchCanceled(wid, ErrorCode.GAP_UNRECOVERABLE, null, "forged gap"));
                         conn.parkUntilClosed();
@@ -65,6 +66,7 @@ class FullChainFreshnessSwallowPocTest {
                         // The relay accepts the reconnect and keeps it alive (heartbeats) but delivers nothing:
                         // the stream is frozen. A conforming full_chain_verify watch MUST still fail closed.
                         w(conn, created(wid, EdgeFrame.Mode.SNAPSHOT_FIRST));
+                        w(conn, StreamFixtures.coverage(key, wid, 0));
                         for (int k = 0; k < 400; k++) {
                             w(conn, new EdgeFrame.Heartbeat(0, System.currentTimeMillis()));
                             Thread.sleep(80);
@@ -87,6 +89,7 @@ class FullChainFreshnessSwallowPocTest {
                 (conn, wid, index) -> {
                     // No forced re-bootstrap: just an authorized watch that then goes silent.
                     w(conn, created(wid, EdgeFrame.Mode.TAIL));
+                    w(conn, StreamFixtures.coverage(key, wid, 0));
                     conn.parkUntilClosed();
                 }, creates);
         assertInstanceOf(StaleStreamException.class, o.terminal,

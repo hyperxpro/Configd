@@ -37,32 +37,39 @@ import static org.junit.jupiter.api.Assertions.fail;
  * <i>terminal</i> the error the application is told. A cell reads {@code PHASE} or {@code PHASE:Cause}.
  *
  * <p>Columns: {@code RS} reader starting (a new connection), {@code UP} connection authenticated (the pending one
- * in S0b, else a new one), {@code CRT} WATCH_CREATED, {@code EVT} an unsigned WATCH_EVENT, {@code NTF} the next
+ * in S0b, else one whose reader this watch never saw start), {@code RUP} a whole reconnect (a new reader, then its
+ * authentication), {@code CRT} WATCH_CREATED, {@code EVT} an unsigned WATCH_EVENT, {@code NTF} the next
  * signed delta, {@code PRG} a verifying signed progress, {@code WPR} an unsigned WATCH_PROGRESS, {@code STL} a
  * WATCH_EVENT from a connection the watch is not on, {@code GAP} / {@code FRB} a per-watch WATCH_CANCELED
  * (gap / forbidden), {@code ACK} an unsolicited WATCH_CANCELED(SERVER_SHUTDOWN), {@code DWN} the connection's
  * terminal, {@code BST} / {@code BEX} backoff started / expired, {@code GVU} the session gave up, {@code TKF} /
  * {@code TKS} a timer tick while fresh / past maxStaleness, {@code CLS} the application's close, {@code PSF} a
  * failed cursor write, {@code UNT} an untagged WATCH_EVENT, {@code BAS} a verifying base at or above every floor,
- * {@code BLF} a verifying base below the pending floor. Frames are sent on the row's current connection (the
+ * {@code BLF} a verifying base below the pending floor, {@code COV} the watch's verifying coverage statement for the
+ * shard WATCH_CREATED listed, {@code CVM} a verifying coverage statement for a different set (a relay stripped a
+ * shard from WATCH_CREATED), {@code CVF} a coverage statement signed by another key. Frames are sent on the row's current connection (the
  * pending one in S0b, the live one in S1-S3, the dying one in S4, the one left behind in S5, an unknown one in S0).
  */
 class FullChainWatchStateTableTest {
 
-    enum Ev { RS, UP, CRT, EVT, NTF, PRG, WPR, STL, GAP, FRB, ACK, DWN, BST, BEX, GVU, TKF, TKS, CLS, PSF, UNT, BAS, BLF }
+    enum Ev {
+        RS, UP, RUP, CRT, EVT, NTF, PRG, WPR, STL, GAP, FRB, ACK, DWN, BST, BEX, GVU, TKF, TKS, CLS, PSF, UNT, BAS, BLF,
+        COV, CVM, CVF
+    }
 
     private static final String TABLE = """
-            #     RS   UP   CRT     EVT     NTF     PRG     WPR  STL  GAP     FRB      ACK     DWN  BST  BEX  GVU     TKF  TKS      CLS  PSF     UNT     BAS     BLF
-            S0    S0b  S1   S0      S0      S0      S0      S0   S0   S0      S0       S0      S0   S5   S0   T2:Unav S0   T1:Stale C    S0      T2:CVE  S0      S0
-            S0b   S0b  S1   T2:CVE  T2:CVE  T2:CVE  T2:CVE  S0b  S0b  S0b     S0b      S0b     S5   S5   S0b  T2:Unav S0b  T1:Stale C    S0b     T2:CVE  T2:CVE  T2:CVE
-            S1    S0b  S1   S3      T2:CVE  T2:CVE  T2:CVE  S1   S1   S4:Gap  S5:Forb  S5:Unav S5   S1   S1   T2:Unav S1   T1:Stale C    S5:Unav T2:CVE  T2:CVE  T2:CVE
-            S2    S0b  S1   S2      T2:CVE  T2:CVE  S2      S2   S2   S4:Gap  S5:Forb  S5:Unav S5   S2   S2   T2:Unav S2   T1:Stale C    S5:Unav T2:CVE  S3      S4:Unav
-            S3    S0b  S1   S3      T2:CVE  S3      S3      S3   S3   S4:Gap  S5:Forb  S5:Unav S5   S3   S3   T2:Unav S3   T1:Stale C    S5:Unav T2:CVE  S3      S3
-            S4    S0b  S1   S4      S4      S4      S4      S4   S4   S4      S4       S4      S5   S4   S4   T2:Unav S4   T1:Stale C    S4      T2:CVE  S4      S4
-            S5    S0b  S1   S5      S5      S5      S5      S5   S5   S5      S5       S5      S5   S5   S0   T2:Unav S5   T1:Stale C    S5      T2:CVE  S5      S5
-            T1    T1   T1   T1      T1      T1      T1      T1   T1   T1      T1       T1      T1   T1   T1   T1      T1   T1       T1   T1      T1      T1      T1
-            T2    T2   T2   T2      T2      T2      T2      T2   T2   T2      T2       T2      T2   T2   T2   T2      T2   T2       T2   T2      T2      T2      T2
-            C     C    C    C       C       C       C       C    C    C       C        C       C    C    C    C       C    C        C    C       C       C       C
+            #     RS   UP   RUP  CRT     EVT     NTF     PRG     WPR  STL  GAP     FRB      ACK     DWN  BST  BEX  GVU     TKF  TKS      CLS  PSF     UNT     BAS     BLF     COV     CVM     CVF
+            S0    S0b  S0   S1   S0      S0      S0      S0      S0   S0   S0      S0       S0      S0   S5   S0   T2:Unav S0   T1:Stale C    S0      T2:CVE  S0      S0      S0      S0      S0
+            S0b   S0b  S1   S1   T2:CVE  T2:CVE  T2:CVE  T2:CVE  S0b  S0b  S0b     S0b      S0b     S5   S5   S0b  T2:Unav S0b  T1:Stale C    S0b     T2:CVE  T2:CVE  T2:CVE  T2:CVE  T2:CVE  T2:CVE
+            S1    S0b  S1   S1   S1b     T2:CVE  T2:CVE  T2:CVE  S1   S1   S4:Gap  S5:Forb  S5:Unav S5   S1   S1   T2:Unav S1   T1:Stale C    S5:Unav T2:CVE  T2:CVE  T2:CVE  T2:CVE  T2:CVE  T2:CVE
+            S1b   S0b  S1b  S1   T2:CVE  T2:CVE  T2:CVE  T2:CVE  S1b  S1b  S4:Gap  S5:Forb  S5:Unav S5   S1b  S1b  T2:Unav S1b  T1:Stale C    S5:Unav T2:CVE  T2:CVE  T2:CVE  S3      T2:CVE  T2:CVE
+            S2    S0b  S2   S1   T2:CVE  T2:CVE  T2:CVE  S2      S2   S2   S4:Gap  S5:Forb  S5:Unav S5   S2   S2   T2:Unav S2   T1:Stale C    S5:Unav T2:CVE  S3      S4:Unav T2:CVE  T2:CVE  T2:CVE
+            S3    S0b  S3   S1   T2:CVE  T2:CVE  S3      S3      S3   S3   S4:Gap  S5:Forb  S5:Unav S5   S3   S3   T2:Unav S3   T1:Stale C    S5:Unav T2:CVE  S3      S3      T2:CVE  T2:CVE  T2:CVE
+            S4    S0b  S4   S1   S4      S4      S4      S4      S4   S4   S4      S4       S4      S5   S4   S4   T2:Unav S4   T1:Stale C    S4      T2:CVE  S4      S4      S4      S4      S4
+            S5    S0b  S5   S1   S5      S5      S5      S5      S5   S5   S5      S5       S5      S5   S5   S0   T2:Unav S5   T1:Stale C    S5      T2:CVE  S5      S5      S5      S5      S5
+            T1    T1   T1   T1   T1      T1      T1      T1      T1   T1   T1      T1       T1      T1   T1   T1   T1      T1   T1       T1   T1      T1      T1      T1      T1      T1      T1
+            T2    T2   T2   T2   T2      T2      T2      T2      T2   T2   T2      T2       T2      T2   T2   T2   T2      T2   T2       T2   T2      T2      T2      T2      T2      T2      T2
+            C     C    C    C    C       C       C       C       C    C    C       C        C       C    C    C    C       C    C        C    C       C       C       C       C       C       C
             """;
 
     private static final Map<String, Class<? extends ConfigdException>> CAUSES = Map.of(
@@ -107,7 +114,7 @@ class FullChainWatchStateTableTest {
         if (terminalBefore) {
             assertEquals(eventsBefore, cell.h.events.size(), "nothing is emitted after the terminal");
             assertEquals(errorsBefore, cell.h.errors.size(), "exactly one terminal");
-            if (ev == Ev.UP || ev == Ev.RS) {
+            if (ev == Ev.UP || ev == Ev.RS || ev == Ev.RUP) {
                 assertNull(cell.fresh.lastCreate(), "a terminal watch is never re-created");
             }
             return;
@@ -131,8 +138,8 @@ class FullChainWatchStateTableTest {
             case C_CLOSED -> {
                 assertNull(cell.h.watch.watchTerminal().get(), "a close is a normal end");
                 assertTrue(cell.h.errors.isEmpty());
-                boolean live = state == Phase.S1_AWAIT_CREATED || state == Phase.S2_AWAIT_BASE
-                        || state == Phase.S3_STREAMING;
+                boolean live = state == Phase.S1_AWAIT_CREATED || state == Phase.S1B_AWAIT_COVERAGE
+                        || state == Phase.S2_AWAIT_BASE || state == Phase.S3_STREAMING;
                 assertEquals(live, cell.current != null && cell.current.sent.stream()
                         .anyMatch(f -> f instanceof EdgeFrame.WatchCancel), "WATCH_CANCEL only on a live watch");
             }
@@ -145,13 +152,16 @@ class FullChainWatchStateTableTest {
                 }
             }
         }
-        if (ev == Ev.UP && outcome == Phase.S1_AWAIT_CREATED) {
-            FakeLink on = state == Phase.S0B_READER_LIVE ? cell.current : cell.fresh;
+        if (ev == Ev.UP && state != Phase.S0B_READER_LIVE) {
+            assertNull(cell.fresh.lastCreate(), "nothing is created on a connection whose reader this watch never saw");
+        }
+        if ((ev == Ev.UP || ev == Ev.RUP) && outcome == Phase.S1_AWAIT_CREATED) {
+            FakeLink on = ev == Ev.UP ? cell.current : cell.fresh;
             EdgeFrame.WatchCreate create = on.lastCreate();
             assertNotNull(create, "WATCH_CREATE on the authenticated connection");
             assertTrue(create.signedBase() && create.shardBound() && create.signedProgress());
-            boolean floorPending = state == Phase.S2_AWAIT_BASE || state == Phase.S4_REBOOTSTRAP_PENDING;
-            assertEquals(floorPending, create.withInitialSnapshot(),
+            boolean basePending = state == Phase.S2_AWAIT_BASE || state == Phase.S4_REBOOTSTRAP_PENDING;
+            assertEquals(basePending, create.withInitialSnapshot(),
                     "a reconnect asks for the base iff a re-bootstrap or a floor is pending");
         }
     }
@@ -170,6 +180,7 @@ class FullChainWatchStateTableTest {
                 case S0_CONNECTING -> framesOn = unknown;
                 case S0B_READER_LIVE -> readerLive();
                 case S1_AWAIT_CREATED -> awaitCreated();
+                case S1B_AWAIT_COVERAGE -> awaitCoverage();
                 case S2_AWAIT_BASE -> awaitBase();
                 case S3_STREAMING -> streaming();
                 case S4_REBOOTSTRAP_PENDING -> {
@@ -211,9 +222,14 @@ class FullChainWatchStateTableTest {
             h.post(new FullChainWatch.ConnectionUp(first));
         }
 
-        private void streaming() {
+        private void awaitCoverage() {
             awaitCreated();
             h.post(new FullChainWatch.Frame(first, FcvHarness.created(first.watchId(), EdgeFrame.Mode.TAIL, 0)));
+        }
+
+        private void streaming() throws Exception {
+            awaitCoverage();
+            h.post(new FullChainWatch.Frame(first, h.coverage(first.watchId(), 0)));
         }
 
         /** Anchored at 5, a forged GAP, and a reconnect: shard 0 now waits for a base at or above 5. */
@@ -228,8 +244,7 @@ class FullChainWatchStateTableTest {
             h.post(new FullChainWatch.ReaderStarting(second));
             h.post(new FullChainWatch.ConnectionUp(second));
             assertTrue(second.lastCreate().withInitialSnapshot());
-            h.post(new FullChainWatch.Frame(second,
-                    FcvHarness.created(second.watchId(), EdgeFrame.Mode.SNAPSHOT_FIRST, 0)));
+            h.open(second, EdgeFrame.Mode.SNAPSHOT_FIRST, 0);
             current = second;
             framesOn = second;
         }
@@ -240,6 +255,10 @@ class FullChainWatchStateTableTest {
                 case RS -> h.post(new FullChainWatch.ReaderStarting(fresh));
                 case UP -> h.post(new FullChainWatch.ConnectionUp(
                         h.phase() == Phase.S0B_READER_LIVE ? current : fresh));
+                case RUP -> {
+                    h.post(new FullChainWatch.ReaderStarting(fresh));
+                    h.post(new FullChainWatch.ConnectionUp(fresh));
+                }
                 case CRT -> frame(FcvHarness.created(wid, EdgeFrame.Mode.TAIL, 0));
                 case EVT -> frame(FcvHarness.unsignedEvent(wid));
                 case NTF -> {
@@ -268,6 +287,9 @@ class FullChainWatchStateTableTest {
                 case UNT -> h.post(new FullChainWatch.Frame(null, FcvHarness.unsignedEvent(wid)));
                 case BAS -> frames(h.base(wid, 0, 6, 6, "base-6", true));
                 case BLF -> frames(h.base(wid, 0, 3, 3, "base-3", true));
+                case COV -> frame(h.coverage(wid, 0));
+                case CVM -> frame(h.coverage(wid, 0, 1));
+                case CVF -> frame(h.forgedCoverage(wid, 0));
             }
         }
 
@@ -291,6 +313,7 @@ class FullChainWatchStateTableTest {
             case "S0" -> Phase.S0_CONNECTING;
             case "S0b" -> Phase.S0B_READER_LIVE;
             case "S1" -> Phase.S1_AWAIT_CREATED;
+            case "S1b" -> Phase.S1B_AWAIT_COVERAGE;
             case "S2" -> Phase.S2_AWAIT_BASE;
             case "S3" -> Phase.S3_STREAMING;
             case "S4" -> Phase.S4_REBOOTSTRAP_PENDING;

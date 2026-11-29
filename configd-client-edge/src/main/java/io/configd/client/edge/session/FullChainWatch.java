@@ -25,11 +25,14 @@ import io.configd.store.ConfigMutation;
 import java.io.IOException;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
@@ -47,12 +50,13 @@ import java.util.function.LongSupplier;
  *
  * <p><b>States.</b> {@code S0} connecting; {@code S0b} a connection's reader is live but it is not authenticated
  * (no {@code WATCH_CREATE} sent on it); {@code S1} {@code WATCH_CREATE} sent, awaiting {@code WATCH_CREATED};
- * {@code S2} created with a re-bootstrap floor still pending; {@code S3} streaming; {@code S4} a re-bootstrap was
+ * {@code S1b} created, awaiting the signed coverage statement (W8-4d) that says which shards the watch covers;
+ * {@code S2} covered with a re-bootstrap floor still pending; {@code S3} streaming; {@code S4} a re-bootstrap was
  * decided and the connection is going down; {@code S5} no connection, awaiting the session's reconnect or give-up;
- * terminal {@code T1} stale (W8-4c), {@code T2} failed, and {@code C} closed by the application. The pending
- * re-bootstrap travels with the state ({@link Connecting}, {@link ReaderLive}, {@link Backoff}); the per-connection
+ * terminal {@code T1} stale (W8-4c), {@code T2} failed, and {@code C} closed by the application. The per-connection
  * negotiation ({@link Link}) lives only in {@code S1}..{@code S3}, so nothing negotiated on one connection is ever
- * consulted on another.
+ * consulted on another. What must survive every connection lives on the watch: the owed re-bootstrap
+ * ({@code rebootstrapOwed}), the per-shard floors, the covered set and the freshness deadlines.
  *
  * <p><b>Events and rules.</b> Every input is an {@link Event} handled by {@link #dispatch} as an explicit switch
  * over (event, state): the reader's frames, cancels and terminals (each tagged with its connection), the session's
@@ -71,9 +75,11 @@ import java.util.function.LongSupplier;
  *
  * <p><b>Invariants.</b> One terminal ({@link #terminate}, entered at most once, after which every event is dropped
  * and nothing is emitted); a terminal within {@code maxStaleness} (plus one timer period) of the last fresh point
- * in every state; the cursor persisted before the epoch high-water; a pending floor persisted as
- * {@code max(cursor, floor)} and any reconnect while one is pending asking for the base; a {@code WATCH_CANCELED}
- * ack honoured only in {@code C}.
+ * in every state; nothing accepted from a connection before its verified coverage statement, and staleness judged
+ * over the signed covered set; the cursor persisted before the epoch high-water; a pending floor persisted as
+ * {@code max(cursor, floor)}, an unknown one (unreadable cursor) never persisted over, and any reconnect while a
+ * re-bootstrap or a floor is pending asking for the base; a {@code WATCH_CANCELED} ack honoured only in
+ * {@code C}.
  */
 final class FullChainWatch {
 
@@ -83,8 +89,8 @@ final class FullChainWatch {
     static final long TERMINAL_HANDOFF_GRACE_MS = 1_000;
 
     enum Phase {
-        S0_CONNECTING, S0B_READER_LIVE, S1_AWAIT_CREATED, S2_AWAIT_BASE, S3_STREAMING, S4_REBOOTSTRAP_PENDING,
-        S5_BACKOFF, T1_STALE, T2_FAILED, C_CLOSED;
+        S0_CONNECTING, S0B_READER_LIVE, S1_AWAIT_CREATED, S1B_AWAIT_COVERAGE, S2_AWAIT_BASE, S3_STREAMING,
+        S4_REBOOTSTRAP_PENDING, S5_BACKOFF, T1_STALE, T2_FAILED, C_CLOSED;
 
         boolean terminal() {
             return this == T1_STALE || this == T2_FAILED || this == C_CLOSED;
@@ -95,13 +101,13 @@ final class FullChainWatch {
         Phase phase();
     }
 
-    record Connecting(boolean rebootstrap) implements State {
+    record Connecting() implements State {
         public Phase phase() {
             return Phase.S0_CONNECTING;
         }
     }
 
-    record ReaderLive(WatchLink conn, boolean rebootstrap) implements State {
+    record ReaderLive(WatchLink conn) implements State {
         public Phase phase() {
             return Phase.S0B_READER_LIVE;
         }
@@ -110,6 +116,12 @@ final class FullChainWatch {
     record AwaitCreated(Link link) implements State {
         public Phase phase() {
             return Phase.S1_AWAIT_CREATED;
+        }
+    }
+
+    record AwaitCoverage(Link link) implements State {
+        public Phase phase() {
+            return Phase.S1B_AWAIT_COVERAGE;
         }
     }
 
@@ -131,7 +143,7 @@ final class FullChainWatch {
         }
     }
 
-    record Backoff(boolean rebootstrap) implements State {
+    record Backoff() implements State {
         public Phase phase() {
             return Phase.S5_BACKOFF;
         }
@@ -215,17 +227,21 @@ final class FullChainWatch {
         final long watchId;
         final int flags;
         final long topologyEpoch;
-        boolean created;
+        /** This WATCH_CREATE asked for a base for every shard because a re-bootstrap was owed. */
+        final boolean rebootstrap;
+        /** The unsigned WATCH_CREATED shard list, held until the signed coverage confirms it. */
+        int[] claimedGids;
         final Map<Integer, Long> progressLatestSeq = new HashMap<>();
         final Map<Integer, Long> progressServerNow = new HashMap<>();
         final Map<Integer, ChainAttestation.SignedProgress> pendingProgress = new HashMap<>();
         final Map<Integer, SnapshotReassembler> catchUp = new HashMap<>();
 
-        Link(WatchLink conn, long watchId, int flags, long topologyEpoch) {
+        Link(WatchLink conn, long watchId, int flags, long topologyEpoch, boolean rebootstrap) {
             this.conn = conn;
             this.watchId = watchId;
             this.flags = flags;
             this.topologyEpoch = topologyEpoch;
+            this.rebootstrap = rebootstrap;
         }
 
         boolean negotiated(int flag) {
@@ -251,8 +267,22 @@ final class FullChainWatch {
     // Loop-confined.
     private State state;
     private final Map<Integer, Long> cursor = new HashMap<>();
+    /**
+     * W8-4a rules 9 and 10: the next WATCH_CREATE must ask for the base of every shard. Set by every forced
+     * re-bootstrap; cleared only once a connection that asked for it has a verified coverage statement, which turns
+     * it into a floor per covered shard. Never derived from the connection state, so no reconnect can lose it.
+     */
+    private boolean rebootstrapOwed;
     /** W8-4a rule 10: per shard, the position held before the last forced re-bootstrap, until its base lands. */
     private final Map<Integer, Long> floors = new HashMap<>();
+    /**
+     * The persisted cursor existed but could not be read, so the true position of every shard is unknown until
+     * each has a verified base. Until then the cursor is not persisted: the unreadable record is what makes a
+     * restart re-bootstrap again, and any value written over it could only be a position the watch never held.
+     */
+    private boolean positionUnknown;
+    /** W8-4d: the shards a key holder signed that this watch covers; null until the first verified statement. */
+    private Set<Integer> coveredSet;
     /** W8-4c: per covered shard, the wall-clock instant it stops being fresh. */
     private final Map<Integer, Long> freshUntil = new HashMap<>();
     /** What this watch last handed to the cursor store (or found there at start): the persisted floor source. */
@@ -303,7 +333,6 @@ final class FullChainWatch {
 
         // Seed: an explicit resume, else the persisted cursor, else from-now. A persisted cursor that exists but
         // cannot be read is a forced re-bootstrap (W8-4a rule 9), never a silent from-now.
-        boolean rebootstrap = false;
         WatchCursor start = WatchCursor.fromNow();
         CursorStore.Loaded persisted = cursorKey == null ? null : cursorStore.loadChecked(cursorKey);
         if (persisted != null && persisted.status() == CursorStore.Status.PRESENT) {
@@ -314,7 +343,10 @@ final class FullChainWatch {
         } else if (persisted != null) {
             switch (persisted.status()) {
                 case PRESENT -> start = persisted.cursor();
-                case UNREADABLE -> rebootstrap = true;
+                case UNREADABLE -> {
+                    rebootstrapOwed = true;
+                    positionUnknown = true;
+                }
                 default -> {
                 }
             }
@@ -322,7 +354,7 @@ final class FullChainWatch {
         for (WatchCursor.Component c : start.components()) {
             cursor.put(c.gid(), c.s());
         }
-        this.state = new Connecting(rebootstrap);
+        this.state = new Connecting();
         publish();
     }
 
@@ -420,6 +452,16 @@ final class FullChainWatch {
         return !floors.isEmpty();
     }
 
+    /** For tests on a manual executor: whether the next WATCH_CREATE must ask for the base. */
+    boolean baseOwed() {
+        return rebootstrapOwed || !floors.isEmpty();
+    }
+
+    /** For tests on a manual executor: whether an unreadable cursor's position is still unknown (never saved over). */
+    boolean positionUnknown() {
+        return positionUnknown;
+    }
+
     private void wakeReader() {
         WatchLink r = readerLink;
         if (r != null) {
@@ -473,7 +515,7 @@ final class FullChainWatch {
     private void dispatchLive(Event event) {
         switch (event) {
             case ReaderStarting r -> {
-                state = new ReaderLive(r.conn(), carriedRebootstrap());
+                state = new ReaderLive(r.conn());
                 readerLink = r.conn();
             }
             case ConnectionUp u -> connectionUp(u.conn());
@@ -494,12 +536,12 @@ final class FullChainWatch {
             case ConnectionDown d -> connectionDown(d.source(), d.error());
             case BackoffStarted b -> {
                 if (state instanceof Connecting || state instanceof ReaderLive) {
-                    state = new Backoff(carriedRebootstrap()); // a reconnect attempt failed before it was up
+                    state = new Backoff(); // a reconnect attempt failed before it was up
                 }
             }
             case BackoffExpired b -> {
-                if (state instanceof Backoff bo) {
-                    state = new Connecting(bo.rebootstrap());
+                if (state instanceof Backoff) {
+                    state = new Connecting();
                 }
             }
             case GaveUp g -> terminate(g.error() instanceof StaleStreamException s ? new Stale(s) : new Failed(g.error()));
@@ -520,12 +562,17 @@ final class FullChainWatch {
     // ---- connection lifecycle --------------------------------------------------------------------------------
 
     private void connectionUp(WatchLink conn) {
-        if (conn.closedFuture().isDone()) {
-            return; // it ended before it was up; its ConnectionDown (or the session's backoff) moves the state
+        // Only the connection whose reader this watch saw start, and has not seen end, can carry the watch. A
+        // reader that died before authentication ends the connection (ConnectionDown) before its ConnectionUp
+        // may be handled, while its closed future can still be incomplete: creating there would strand the watch
+        // on a dead connection and ignore the backoff that follows.
+        if (!(state instanceof ReaderLive r) || r.conn() != conn || conn.closedFuture().isDone()) {
+            return;
         }
-        // Any reconnect while a floor is pending asks for the base again: resuming would send the pending shard at
-        // 0 without with_initial_snapshot, where no delta and no anchoring progress may be accepted for it.
-        boolean rebootstrap = carriedRebootstrap() || !floors.isEmpty();
+        // Any reconnect while a re-bootstrap or a floor is pending asks for the base again: resuming would send the
+        // pending shard at 0 without with_initial_snapshot, where no delta and no anchoring progress may be
+        // accepted for it.
+        boolean rebootstrap = rebootstrapOwed || !floors.isEmpty();
         conn.pinVersion(WIRE);
         int flags = target.flagBits() | EdgeFrame.WATCH_FLAG_SIGNED_BASE | EdgeFrame.WATCH_FLAG_SHARD_BOUND
                 | EdgeFrame.WATCH_FLAG_SIGNED_PROGRESS;
@@ -542,7 +589,7 @@ final class FullChainWatch {
             resume = buildCursor();
         }
         long watchId = watchIdMinter.getAsLong();
-        Link link = new Link(conn, watchId, flags, resume.topologyEpoch());
+        Link link = new Link(conn, watchId, flags, resume.topologyEpoch(), rebootstrap);
         state = new AwaitCreated(link);
         readerLink = conn;
         publishedWatchId = watchId;
@@ -563,31 +610,22 @@ final class FullChainWatch {
         if (current == null || (source != null && source != current)) {
             return; // no connection to bring down, or one this watch already left
         }
-        state = new Backoff(carriedRebootstrap() || forcesRebootstrap(error));
+        if (forcesRebootstrap(error)) {
+            rebootstrapOwed = true;
+        }
+        state = new Backoff();
     }
 
     /** Hands the live connection's end to the session, which reconnects (backoff) or gives up. */
     private void retry(ConfigdException error, boolean rebootstrap) {
         WatchLink conn = currentConn();
-        state = rebootstrap && conn != null ? new RebootstrapPending(conn) : new Backoff(rebootstrap);
+        if (rebootstrap) {
+            rebootstrapOwed = true;
+        }
+        state = rebootstrap && conn != null ? new RebootstrapPending(conn) : new Backoff();
         if (conn != null) {
             conn.fail(error);
         }
-    }
-
-    private boolean carriedRebootstrap() {
-        return switch (state) {
-            case Connecting c -> c.rebootstrap();
-            case ReaderLive r -> r.rebootstrap();
-            case Backoff b -> b.rebootstrap();
-            case RebootstrapPending p -> true;
-            case AwaitCreated a -> false;
-            case AwaitBase a -> false;
-            case Streaming s -> false;
-            case Stale s -> false;
-            case Failed f -> false;
-            case Closed c -> false;
-        };
     }
 
     private static boolean forcesRebootstrap(ConfigdException error) {
@@ -597,6 +635,7 @@ final class FullChainWatch {
     private Link liveLink() {
         return switch (state) {
             case AwaitCreated a -> a.link();
+            case AwaitCoverage a -> a.link();
             case AwaitBase a -> a.link();
             case Streaming s -> s.link();
             default -> null;
@@ -663,6 +702,8 @@ final class FullChainWatch {
             case EdgeFrame.WatchSnapshotBegin ignored -> "WATCH_SNAPSHOT_BEGIN";
             case EdgeFrame.WatchSnapshotChunk c when c.index() == ChainAttestation.PROGRESS_CHUNK_INDEX ->
                     "signed progress";
+            case EdgeFrame.WatchSnapshotChunk c when c.index() == ChainAttestation.COVERAGE_CHUNK_INDEX ->
+                    "signed coverage";
             case EdgeFrame.WatchSnapshotChunk ignored -> "WATCH_SNAPSHOT_CHUNK";
             case EdgeFrame.WatchSnapshotEnd ignored -> "WATCH_SNAPSHOT_END";
             case EdgeFrame.Notify ignored -> "NOTIFY";
@@ -691,6 +732,8 @@ final class FullChainWatch {
                 }
                 case EdgeFrame.WatchSnapshotChunk c when c.index() == ChainAttestation.PROGRESS_CHUNK_INDEX ->
                         signedProgress(link, c);
+                case EdgeFrame.WatchSnapshotChunk c when c.index() == ChainAttestation.COVERAGE_CHUNK_INDEX ->
+                        signedCoverage(link, c);
                 case EdgeFrame.WatchSnapshotChunk c -> {
                     requireSignedBaseFor(link, c.gid(), "WATCH_SNAPSHOT_CHUNK");
                     reassemblerFor(link, c.gid()).chunk(new EdgeFrame.SnapshotChunk(c.index(), c.bytes()));
@@ -718,26 +761,94 @@ final class FullChainWatch {
                 + "): an unsigned, edge-filtered event is not accepted in this mode");
     }
 
+    /**
+     * W5-5: the one WATCH_CREATED of this connection. Its shard list is unsigned, so it only records the claim the
+     * signed coverage statement must then confirm (W8-4d); nothing is created, covered or made fresh by it.
+     */
     private void watchCreated(Link link, EdgeFrame.WatchCreated wc) {
+        if (!(state instanceof AwaitCreated)) {
+            throw new ChainVerificationException("a second WATCH_CREATED for this watch on one connection: an honest"
+                    + " server sends exactly one (W5-5)");
+        }
         for (EdgeFrame.ShardMode sm : wc.shards()) {
             if (sm.mode() == EdgeFrame.Mode.SNAPSHOT_FIRST && !link.negotiated(EdgeFrame.WATCH_FLAG_SIGNED_BASE)) {
                 throw new ChainVerificationException("SNAPSHOT_FIRST for shard "
                         + Integer.toUnsignedString(sm.gid()) + " without a negotiated signed base");
             }
         }
-        link.created = true;
-        for (EdgeFrame.ShardMode sm : wc.shards()) {
-            cursor.putIfAbsent(sm.gid(), 0L); // the covered shard set (from-now components at 0)
+        link.claimedGids = wc.shards().stream().mapToInt(EdgeFrame.ShardMode::gid).toArray();
+        state = new AwaitCoverage(link);
+    }
+
+    /**
+     * W8-4d: the serving node's signed statement of exactly which shards it streams to this watch. It must verify
+     * with this connection's nonce and topology epoch, equal the WATCH_CREATED list, and equal what earlier
+     * connections of the watch were signed to cover. Only then is the watch created: the covered set, the shards'
+     * freshness deadlines and a pending re-bootstrap's floors all come from the signed set.
+     */
+    private void signedCoverage(Link link, EdgeFrame.WatchSnapshotChunk c) {
+        switch (state) {
+            case AwaitCoverage ignored -> {
+            }
+            case AwaitCreated ignored -> throw new ChainVerificationException("signed coverage before WATCH_CREATED");
+            default -> throw new ChainVerificationException("a second signed coverage statement on one connection");
+        }
+        if (c.watchId() != link.watchId || c.gid() != ChainAttestation.COVERAGE_CHUNK_GID) {
+            throw new ChainVerificationException("signed coverage for another watch_id or with a shard in its header");
+        }
+        ChainAttestation.SignedCoverage coverage;
+        try {
+            coverage = ChainAttestation.SignedCoverage.decodeValue(c.bytes());
+        } catch (IllegalArgumentException malformed) {
+            throw new ChainVerificationException("malformed signed coverage: " + malformed.getMessage(), malformed);
+        }
+        verifier.verifyCoverage(link.topologyEpoch, coverage, link.watchId);
+        int[] signed = coverage.gids();
+        int[] claimed = link.claimedGids.clone();
+        sortUnsigned(claimed);
+        if (!Arrays.equals(signed, claimed)) {
+            throw new ChainVerificationException("WATCH_CREATED lists shards " + gidList(claimed)
+                    + " but the serving node signed coverage of " + gidList(signed) + " (W8-4d)");
+        }
+        Set<Integer> covered = new HashSet<>();
+        for (int g : signed) {
+            covered.add(g);
+        }
+        if (coveredSet != null && !coveredSet.equals(covered)) {
+            throw new ChainVerificationException("the signed coverage changed between connections of one watch in "
+                    + "topology epoch " + link.topologyEpoch + ": " + coveredSet + " then " + covered);
+        }
+        for (Integer g : cursor.keySet()) {
+            requireInSigned(covered, g, "the watch cursor");
+        }
+        for (Integer g : floors.keySet()) {
+            requireInSigned(covered, g, "a re-bootstrap floor");
+        }
+        coveredSet = Set.copyOf(covered);
+        long deadline = clock.getAsLong() + maxStalenessMs;
+        for (int g : signed) {
+            cursor.putIfAbsent(g, 0L); // from-now components at 0
+            freshUntil.putIfAbsent(g, deadline);
+            if (link.rebootstrap) {
+                floors.putIfAbsent(g, 0L); // a shard with no known position still owes its base
+            }
+        }
+        if (link.rebootstrap) {
+            rebootstrapOwed = false; // carried on by the per-shard floors from here
         }
         if (!createdSignalled) {
             createdSignalled = true;
             delivery.runInOrder(() -> created.complete(null));
         }
-        long deadline = clock.getAsLong() + maxStalenessMs;
-        for (EdgeFrame.ShardMode sm : wc.shards()) {
-            freshUntil.putIfAbsent(sm.gid(), deadline);
-        }
         state = floors.isEmpty() ? new Streaming(link) : new AwaitBase(link);
+        settleKnownPosition();
+    }
+
+    private static void requireInSigned(Set<Integer> covered, int gid, String holder) {
+        if (!covered.contains(gid)) {
+            throw new ChainVerificationException(holder + " names shard " + Integer.toUnsignedString(gid)
+                    + ", which the signed coverage does not include");
+        }
     }
 
     private void requireSignedBaseFor(Link link, int gid, String frameName) {
@@ -748,11 +859,16 @@ final class FullChainWatch {
         requireCovered(link, gid, frameName);
     }
 
+    /** Data is accepted only once this connection's coverage is verified, and only for a shard it covers. */
     private void requireCovered(Link link, int gid, String what) {
-        if (!link.created) {
-            throw new ChainVerificationException(what + " before WATCH_CREATED");
+        switch (state) {
+            case AwaitCreated ignored -> throw new ChainVerificationException(what + " before WATCH_CREATED");
+            case AwaitCoverage ignored -> throw new ChainVerificationException(what
+                    + " before the signed coverage statement (W8-4d)");
+            default -> {
+            }
         }
-        if (!cursor.containsKey(gid)) {
+        if (!coveredSet.contains(gid)) {
             throw new ChainVerificationException(what + " for shard " + Integer.toUnsignedString(gid)
                     + ", which this watch does not cover");
         }
@@ -859,6 +975,12 @@ final class FullChainWatch {
                             + "] does not link to cursor " + known + " of shard " + Integer.toUnsignedString(gid));
                 }
                 verifier.advance(gid, delta.epoch());
+                if (known == 0L && floors.containsKey(gid)) {
+                    // Owed a base, and the signed fromVersion 0 proves the shard's state there was empty: that is
+                    // its base.
+                    floors.remove(gid);
+                    baseLanded();
+                }
                 cursor.put(gid, delta.toVersion());
                 advanced = true;
                 List<ConfigChange> matching = new ArrayList<>();
@@ -953,10 +1075,22 @@ final class FullChainWatch {
         if (!changes.isEmpty()) {
             delivery.offer(new WatchEvent(e.gid(), seq, a.commitTimestampMillis(), changes));
         }
+        baseLanded();
         checkpoint(link);
         settleProgress(link, e.gid());
+    }
+
+    /** A shard's owed base landed: once none is owed, the watch streams and its position is known again. */
+    private void baseLanded() {
         if (floors.isEmpty() && state instanceof AwaitBase ab) {
             state = new Streaming(ab.link());
+        }
+        settleKnownPosition();
+    }
+
+    private void settleKnownPosition() {
+        if (positionUnknown && !rebootstrapOwed && floors.isEmpty()) {
+            positionUnknown = false;
         }
     }
 
@@ -1067,11 +1201,17 @@ final class FullChainWatch {
                 // reconnect re-creates and re-acks
             }
         });
+        SignedChainVerifier.EpochCheckpoint epochs = verifier.takeCheckpoint();
+        if (positionUnknown) {
+            // Neither the cursor (see positionUnknown) nor, so it is never durable ahead of one, the epochs: they
+            // are folded into the first write once every shard's position is known.
+            persistence.execute(() -> unwritten = unwritten.merge(epochs));
+            return;
+        }
         WatchCursor toSave = cursorKey == null ? null : persistableCursor();
         if (toSave != null) {
             persistedShadow = toMap(toSave);
         }
-        SignedChainVerifier.EpochCheckpoint epochs = verifier.takeCheckpoint();
         persistence.execute(() -> write(toSave, epochs));
     }
 
@@ -1126,6 +1266,24 @@ final class FullChainWatch {
         components.forEach((gid, s) -> list.add(new WatchCursor.Component(gid, s)));
         list.sort(Comparator.comparingLong(c -> Integer.toUnsignedLong(c.gid())));
         return new WatchCursor(list);
+    }
+
+    private static void sortUnsigned(int[] gids) {
+        for (int i = 0; i < gids.length; i++) {
+            gids[i] ^= Integer.MIN_VALUE;
+        }
+        Arrays.sort(gids);
+        for (int i = 0; i < gids.length; i++) {
+            gids[i] ^= Integer.MIN_VALUE;
+        }
+    }
+
+    private static String gidList(int[] gids) {
+        StringBuilder sb = new StringBuilder("{");
+        for (int i = 0; i < gids.length; i++) {
+            sb.append(i == 0 ? "" : ",").append(Integer.toUnsignedString(gids[i]));
+        }
+        return sb.append('}').toString();
     }
 
     private static Map<Integer, Long> toMap(WatchCursor c) {

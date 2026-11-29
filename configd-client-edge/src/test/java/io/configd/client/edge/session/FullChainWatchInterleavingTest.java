@@ -46,15 +46,21 @@ import static org.junit.jupiter.api.Assertions.fail;
  *   <li>the persisted epoch high-water is never ahead of the persisted cursor (cursor before epoch);</li>
  *   <li>a persisted component never moves back, and never back to 0 (a pending floor is persisted as
  *       max(cursor, floor));</li>
- *   <li>every WATCH_CREATE sent while a floor is pending asks for the base;</li>
- *   <li>a normal end only after the application's own close (a cancel-ack never ends the watch).</li>
+ *   <li>every WATCH_CREATE sent while a re-bootstrap or a floor is pending asks for the base;</li>
+ *   <li>a normal end only after the application's own close (a cancel-ack never ends the watch);</li>
+ *   <li>no WATCH_CREATE on a connection after the watch saw it go down;</li>
+ *   <li>after an unreadable persisted cursor, nothing is persisted until every shard's position is known.</li>
  * </ol>
+ * The genuine coverage statement always covers shards 0 and 1 (the server covers every shard); a hostile relay also
+ * strips a shard from WATCH_CREATED, forges, replays and withholds coverage. One run in five starts from an
+ * unreadable persisted cursor.
  * A failure names the seed and the step, so it replays exactly.
  */
 class FullChainWatchInterleavingTest {
 
     private static final int RUNS = 200;
     private static final int STEPS = 150;
+    private static final int[] COVERED = {0, 1};
 
     @Test
     void theInvariantsHoldOnEverySeededInterleaving() throws Exception {
@@ -81,7 +87,8 @@ class FullChainWatchInterleavingTest {
         final List<FakeLink> links = new ArrayList<>();
         final Map<FakeLink, Long> serverNow = new HashMap<>();
         final Map<Integer, Long> highestSigned = new HashMap<>();
-        final Set<Integer> everCreated = new HashSet<>();
+        final Set<Integer> everCovered = new HashSet<>();
+        final Map<FakeLink, Integer> createsWhenDown = new HashMap<>();
         FakeLink cur;
         long maxFreshPoint;
         int eventsAtTerminal = -1;
@@ -93,6 +100,7 @@ class FullChainWatchInterleavingTest {
             this.seed = seed;
             this.rnd = new Random(seed);
             this.hostile = seed % 3 == 0;
+            store.unreadable = seed % 5 == 1;
             this.h = new FcvHarness(key, "w", store, store);
             this.maxFreshPoint = h.now.get();
         }
@@ -133,18 +141,12 @@ class FullChainWatchInterleavingTest {
                 if (cur != null) {
                     post("up " + cur, new FullChainWatch.ConnectionUp(cur));
                 }
-            } else if (roll < 17) {
+            } else if (roll < 14) {
                 EdgeFrame.Mode mode = rnd.nextBoolean() ? EdgeFrame.Mode.TAIL : EdgeFrame.Mode.SNAPSHOT_FIRST;
-                int[] gids = rnd.nextInt(10) < 3 ? new int[]{0} : new int[]{0, 1};
-                if (live()) {
-                    // Accepted on the live connection: a shard's first WATCH_CREATED starts its deadline (only once).
-                    for (int g : gids) {
-                        if (everCreated.add(g)) {
-                            maxFreshPoint = Math.max(maxFreshPoint, h.now.get());
-                        }
-                    }
-                }
-                frame("created", FcvHarness.created(wid, mode, gids));
+                int[] gids = hostileTurn() && rnd.nextInt(3) == 0 ? new int[]{1} : COVERED;
+                frame("created " + gids.length, FcvHarness.created(wid, mode, gids));
+            } else if (roll < 17) {
+                coverageFrame(wid);
             } else if (roll < 35) {
                 if (!hostileTurn() && h.watch.floorPending() && c == 0) {
                     if (rnd.nextBoolean()) {
@@ -179,7 +181,7 @@ class FullChainWatchInterleavingTest {
             } else if (roll < 53) {
                 long latest = c == 0 ? rnd.nextInt(4) : c;
                 long sn = nextServerNow(cur);
-                if (live() && h.phase() != Phase.S1_AWAIT_CREATED) {
+                if (live() && h.phase() != Phase.S1_AWAIT_CREATED && h.phase() != Phase.S1B_AWAIT_COVERAGE) {
                     maxFreshPoint = Math.max(maxFreshPoint, sn); // may mark the shard fresh, now or once caught up
                 }
                 frame("progress " + gid + "@" + latest, h.progress(wid, gid, latest, latest, sn));
@@ -228,6 +230,9 @@ class FullChainWatchInterleavingTest {
                 post("down " + which, new FullChainWatch.ConnectionDown(which,
                         rnd.nextInt(4) == 0 ? new GapUnrecoverableException("gap", ErrorCode.GAP_UNRECOVERABLE, "")
                                 : new UnavailableException("dropped")));
+                if (which != null) {
+                    createsWhenDown.putIfAbsent(which, creates(which));
+                }
             } else if (roll < 81) {
                 post("backoff started", new FullChainWatch.BackoffStarted());
             } else if (roll < 84) {
@@ -253,7 +258,7 @@ class FullChainWatchInterleavingTest {
         }
 
         /** What an honest session and server do next in this state, so mostly-honest runs cycle through all. */
-        private boolean lifecycleStep() {
+        private boolean lifecycleStep() throws Exception {
             switch (h.phase()) {
                 case S0_CONNECTING -> {
                     cur = new FakeLink("L" + links.size());
@@ -261,14 +266,13 @@ class FullChainWatchInterleavingTest {
                     post("reader starting " + cur, new FullChainWatch.ReaderStarting(cur));
                 }
                 case S0B_READER_LIVE -> post("up " + cur, new FullChainWatch.ConnectionUp(cur));
-                case S1_AWAIT_CREATED -> {
-                    int[] gids = rnd.nextInt(10) < 3 ? new int[]{0} : new int[]{0, 1};
-                    for (int g : gids) {
-                        if (everCreated.add(g)) {
-                            maxFreshPoint = Math.max(maxFreshPoint, h.now.get());
-                        }
+                case S1_AWAIT_CREATED -> frame("created", FcvHarness.created(cur.watchId(), EdgeFrame.Mode.TAIL,
+                        COVERED));
+                case S1B_AWAIT_COVERAGE -> {
+                    if (rnd.nextInt(4) == 0) {
+                        return false; // ... an honest server is sometimes slow to
                     }
-                    frame("created", FcvHarness.created(cur.watchId(), EdgeFrame.Mode.TAIL, gids));
+                    frame("coverage", h.coverage(cur.watchId(), COVERED));
                 }
                 case S4_REBOOTSTRAP_PENDING -> post("down " + cur, new FullChainWatch.ConnectionDown(cur,
                         new UnavailableException("re-bootstrap")));
@@ -283,7 +287,28 @@ class FullChainWatchInterleavingTest {
         /** In S1..S3 the env's current connection is the live one: only frames there can make a shard fresh. */
         private boolean live() {
             Phase p = h.phase();
-            return p == Phase.S1_AWAIT_CREATED || p == Phase.S2_AWAIT_BASE || p == Phase.S3_STREAMING;
+            return p == Phase.S1_AWAIT_CREATED || p == Phase.S1B_AWAIT_COVERAGE || p == Phase.S2_AWAIT_BASE
+                    || p == Phase.S3_STREAMING;
+        }
+
+        /** A coverage statement: the genuine one, or (hostile) forged, for a stripped set, or replayed. */
+        private void coverageFrame(long wid) throws Exception {
+            if (!hostileTurn()) {
+                frame("coverage", h.coverage(wid, COVERED));
+                return;
+            }
+            switch (rnd.nextInt(3)) {
+                case 0 -> frame("forged coverage", h.forgedCoverage(wid, COVERED));
+                case 1 -> frame("stripped coverage", h.coverage(wid, 1));
+                default -> {
+                    FakeLink old = links.isEmpty() ? cur : links.get(rnd.nextInt(links.size()));
+                    long oldId = old == null ? wid : old.watchId();
+                    // a statement recorded for another watch_id, relabelled with this connection's watch_id
+                    EdgeFrame.WatchSnapshotChunk rec = h.coverage(oldId, COVERED);
+                    frame("replayed coverage", new EdgeFrame.WatchSnapshotChunk(wid, rec.gid(), rec.index(),
+                            rec.bytes()));
+                }
+            }
         }
 
         private boolean hostileTurn() {
@@ -304,6 +329,13 @@ class FullChainWatchInterleavingTest {
 
         private void check() {
             Phase p = h.phase();
+            if (lastAction.equals("coverage") && (p == Phase.S3_STREAMING || p == Phase.S2_AWAIT_BASE)) {
+                for (int g : COVERED) {
+                    if (everCovered.add(g)) {
+                        maxFreshPoint = Math.max(maxFreshPoint, h.now.get()); // a shard's first deadline starts
+                    }
+                }
+            }
             CompletableFuture<Void> t = h.watch.watchTerminal();
             // 1. exactly one terminal
             assertTrue(h.errors.size() <= 1, where("one terminal: " + h.errors));
@@ -344,10 +376,31 @@ class FullChainWatchInterleavingTest {
             }
             // 4 + 5. persistence order and floors
             assertTrue(store.violations.isEmpty(), where(store.violations.toString()));
-            // 6. a reconnect while a floor is pending asks for the base
-            if (p == Phase.S1_AWAIT_CREATED && h.watch.floorPending() && lastAction.startsWith("up ")) {
-                assertTrue(cur.lastCreate().withInitialSnapshot(), where("floor pending, base not requested"));
+            // 6. a reconnect while a re-bootstrap or a floor is pending asks for the base; independently of the
+            // machine's own bookkeeping, after an unreadable cursor until both shards' bases visibly landed
+            if (p == Phase.S1_AWAIT_CREATED && lastAction.startsWith("up ")) {
+                boolean landed = baseLanded(0) && baseLanded(1);
+                if (h.watch.baseOwed() || (store.unreadable && !landed)) {
+                    assertTrue(cur.lastCreate().withInitialSnapshot(), where("base owed, base not requested"));
+                }
             }
+            // 8. never created on a connection the watch saw go down
+            createsWhenDown.forEach((link, n) ->
+                    assertEquals(n, creates(link), where("WATCH_CREATE on " + link + " after it went down")));
+            // 9. an unreadable cursor is never persisted over while the position is unknown
+            if (h.watch.positionUnknown()) {
+                assertEquals(0, store.saves, where("persisted while the position is unknown"));
+            }
+        }
+
+        /** A base reached the application for {@code gid}: a base's value, or the first delta from version 0. */
+        private boolean baseLanded(int gid) {
+            return h.events.stream().anyMatch(e -> e.gid() == gid && (e.s() == 1L || e.changes().stream()
+                    .anyMatch(ch -> new String(ch.value(), StandardCharsets.UTF_8).startsWith("b"))));
+        }
+
+        private static int creates(FakeLink link) {
+            return (int) link.sent.stream().filter(f -> f instanceof EdgeFrame.WatchCreate).count();
         }
 
         private void post(String action, FullChainWatch.Event e) {
@@ -360,10 +413,15 @@ class FullChainWatchInterleavingTest {
                 return; // nothing is connected yet; untagged frames have their own action
             }
             Phase p = h.phase();
-            boolean beforeCreated = p == Phase.S0B_READER_LIVE
-                    || (p == Phase.S1_AWAIT_CREATED && !(f instanceof EdgeFrame.WatchCreated));
-            if (beforeCreated && !hostileTurn()) {
-                return; // an honest server answers WATCH_CREATE with WATCH_CREATED before anything else
+            boolean coverage = f instanceof EdgeFrame.WatchSnapshotChunk c
+                    && c.index() == io.configd.distribution.wire.ChainAttestation.COVERAGE_CHUNK_INDEX;
+            boolean beforeCovered = p == Phase.S0B_READER_LIVE
+                    || (p == Phase.S1_AWAIT_CREATED && !(f instanceof EdgeFrame.WatchCreated))
+                    || (p == Phase.S1B_AWAIT_COVERAGE && !coverage);
+            boolean repeated = (f instanceof EdgeFrame.WatchCreated && p != Phase.S1_AWAIT_CREATED)
+                    || (coverage && p != Phase.S1B_AWAIT_COVERAGE);
+            if ((beforeCovered || repeated) && !hostileTurn()) {
+                return; // an honest server sends WATCH_CREATED, then the coverage, each once, before anything else
             }
             lastAction = action;
             h.post(new FullChainWatch.Frame(cur, f));
@@ -412,10 +470,18 @@ class FullChainWatchInterleavingTest {
         final List<String> violations = new ArrayList<>();
         final Set<String> keys = new HashSet<>();
         boolean failNext;
+        boolean unreadable;
+        int saves;
+
+        @Override
+        public CursorStore.Loaded loadChecked(String key) {
+            return unreadable ? CursorStore.Loaded.unreadable("torn record (simulated)") : CursorStore.Loaded.absent();
+        }
 
         @Override
         public void save(String key, WatchCursor c) {
             fail();
+            saves++;
             keys.add(key);
             for (WatchCursor.Component x : c.components()) {
                 long before = cursor.getOrDefault(x.gid(), 0L);

@@ -125,6 +125,30 @@ final class FcvHarness {
         return new EdgeFrame.WatchCreated(watchId, modes);
     }
 
+    /** The serving node's W8-4d coverage statement for {@code watchId}: it covers exactly {@code gids}. */
+    EdgeFrame.WatchSnapshotChunk coverage(long watchId, int... gids) throws Exception {
+        return coverageSignedBy(key, watchId, gids);
+    }
+
+    /** The same statement signed by another key: it never verifies. */
+    EdgeFrame.WatchSnapshotChunk forgedCoverage(long watchId, int... gids) throws Exception {
+        return coverageSignedBy(forger(), watchId, gids);
+    }
+
+    static EdgeFrame.WatchSnapshotChunk coverageSignedBy(KeyPair signer, long watchId, int... gids)
+            throws Exception {
+        byte[] sig = sign(signer, ChainAttestation.SignedCoverage.signingPayload(WatchCursor.INITIAL_TOPOLOGY_EPOCH,
+                gids, watchId));
+        return new EdgeFrame.WatchSnapshotChunk(watchId, ChainAttestation.COVERAGE_CHUNK_GID,
+                ChainAttestation.COVERAGE_CHUNK_INDEX, new ChainAttestation.SignedCoverage(gids, sig).encodeValue());
+    }
+
+    /** What an honest server sends first on {@code link}: WATCH_CREATED for {@code gids}, then their coverage. */
+    void open(FakeLink link, EdgeFrame.Mode mode, int... gids) throws Exception {
+        post(new FullChainWatch.Frame(link, created(link.watchId(), mode, gids)));
+        post(new FullChainWatch.Frame(link, coverage(link.watchId(), gids)));
+    }
+
     /** A serving-node re-signed delta {@code from -> to} for {@code gid} at signing epoch {@code epoch}. */
     CommitNotification delta(int gid, long from, long to, long epoch, String value) throws Exception {
         ConfigDelta unbound = new ConfigDelta(from, to,

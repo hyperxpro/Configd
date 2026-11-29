@@ -57,7 +57,7 @@ class FullChainWatchTerminalTest {
         FakeLink link = new FakeLink("L1");
         h.post(new FullChainWatch.ReaderStarting(link));
         h.post(new FullChainWatch.ConnectionUp(link));
-        h.post(new FullChainWatch.Frame(link, FcvHarness.created(link.watchId(), EdgeFrame.Mode.TAIL, 0)));
+        h.open(link, EdgeFrame.Mode.TAIL, 0);
 
         // A verified anchoring delta, then one that does not link to it, in one NOTIFY.
         h.post(new FullChainWatch.Frame(link, FcvHarness.notifyOf(h.delta(0, 0, 1, 1, "v1"),
@@ -88,7 +88,7 @@ class FullChainWatchTerminalTest {
             await(closed);
         }));
         watch.post(new FullChainWatch.Arm(FcvHarness.MAX_STALE_MS, now::get));
-        FakeLink link = streaming(watch);
+        FakeLink link = streaming(watch, key);
         FcvHarness signer = new FcvHarness(key);
         watch.post(new FullChainWatch.Frame(link, FcvHarness.notifyOf(signer.delta(0, 0, 1, 1, "v1"))));
         assertTrue(inOnNext.await(10, TimeUnit.SECONDS), "the subscriber is inside onNext");
@@ -119,7 +119,7 @@ class FullChainWatchTerminalTest {
             await(never);
         }));
         watch.post(new FullChainWatch.Arm(FcvHarness.MAX_STALE_MS, now::get));
-        FakeLink link = streaming(watch);
+        FakeLink link = streaming(watch, key);
         FcvHarness signer = new FcvHarness(key);
         watch.post(new FullChainWatch.Frame(link, FcvHarness.notifyOf(signer.delta(0, 0, 1, 1, "v1"))));
         assertTrue(inOnNext.await(10, TimeUnit.SECONDS));
@@ -146,7 +146,7 @@ class FullChainWatchTerminalTest {
                 new InMemoryCursorStore(), null, Optional.empty(), SerialLane.VIRTUAL_THREADS);
     }
 
-    private static FakeLink streaming(FullChainWatch watch) throws Exception {
+    private static FakeLink streaming(FullChainWatch watch, KeyPair key) throws Exception {
         FakeLink link = new FakeLink("L1");
         watch.post(new FullChainWatch.ReaderStarting(link));
         watch.post(new FullChainWatch.ConnectionUp(link));
@@ -155,6 +155,7 @@ class FullChainWatchTerminalTest {
             Thread.sleep(2);
         }
         watch.post(new FullChainWatch.Frame(link, FcvHarness.created(link.watchId(), EdgeFrame.Mode.TAIL, 0)));
+        watch.post(new FullChainWatch.Frame(link, FcvHarness.coverageSignedBy(key, link.watchId(), 0)));
         watch.created().get(10, TimeUnit.SECONDS);
         return link;
     }

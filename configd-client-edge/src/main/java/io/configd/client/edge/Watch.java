@@ -56,6 +56,11 @@ public final class Watch implements Flow.Publisher<WatchEvent>, AutoCloseable {
         session.subscribe(subscriber);
     }
 
+    /**
+     * Waits until the server has authorized and created the watch. On a full_chain_verify watch that is the serving
+     * node's verified coverage statement, not the unsigned WATCH_CREATED (RFC 02 W8-4d), so a watch that ends before
+     * it (a relay edited or withheld it) throws the terminal error here.
+     */
     public void awaitCreated(Duration timeout) throws InterruptedException, TimeoutException {
         try {
             session.created().get(timeout.toMillis(), TimeUnit.MILLISECONDS);

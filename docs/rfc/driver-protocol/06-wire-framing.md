@@ -841,8 +841,9 @@ The one alternative to a version bump is a **request flag bit** assigned under u
 (`docs/architecture/upgrade-capability.md`): every shipped server rejects it, the bytes whose meaning it scopes
 reach only connections that set it, and the driver enforces the new mode itself. The `full_chain_verify`
 sub-modes are its only users: bit3 (snapshot-trailer TLV `0x0002`, F7-2), bit4 (the `NOTIFY` nonce/signature of a
-shard-bound delta, F6-3), and bit5 (a `WATCH_SNAPSHOT_CHUNK` with the reserved index `0x7FFFFFFF` carrying a signed
-progress statement, §02 W8-4c). None adds a frame type or a field; every frame stays fixed-positional.
+shard-bound delta, F6-3), and bit5 (`WATCH_SNAPSHOT_CHUNK`s at two reserved indices: `0x7FFFFFFE` carrying the
+signed coverage statement, §02 W8-4d, and `0x7FFFFFFF` carrying a signed progress statement, §02 W8-4c). None adds a
+frame type or a field; every frame stays fixed-positional.
 
 **F11-2 (the exception is the nested snapshot trailer).** The **only** TLV-extensible region is the ADR-0028
 snapshot body's trailer (F7-2): a reader **MUST** skip unknown TLV tags there. A driver **MUST** keep these

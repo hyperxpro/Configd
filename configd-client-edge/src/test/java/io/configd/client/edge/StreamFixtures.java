@@ -113,6 +113,13 @@ final class StreamFixtures {
         return shardBound(signer, gid, 1L, to, 100L, delta);
     }
 
+    /** The serving node's W8-4d coverage statement for {@code watchId} (topology epoch 1): it covers {@code gids}. */
+    static EdgeFrame.WatchSnapshotChunk coverage(KeyPair signer, long watchId, int... gids) throws Exception {
+        byte[] sig = sign(signer.getPrivate(), ChainAttestation.SignedCoverage.signingPayload(1L, gids, watchId));
+        return new EdgeFrame.WatchSnapshotChunk(watchId, ChainAttestation.COVERAGE_CHUNK_GID,
+                ChainAttestation.COVERAGE_CHUNK_INDEX, new ChainAttestation.SignedCoverage(gids, sig).encodeValue());
+    }
+
     static EdgeFrame.Notify notifyOf(CommitNotification... notifications) {
         return new EdgeFrame.Notify(List.of(notifications));
     }

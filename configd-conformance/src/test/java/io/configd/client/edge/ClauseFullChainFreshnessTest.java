@@ -71,7 +71,7 @@ class ClauseFullChainFreshnessTest {
         KeyPair key = StreamFixtures.ed25519();
         AtomicReference<Long> stopAt = new AtomicReference<>(System.currentTimeMillis() + 1_500);
         Outcome o = run(key, Duration.ofMillis(400), false, (c, create, i) -> {
-            tail(c, create.watchId());
+            tail(key, c, create.watchId());
             long seqNow = System.currentTimeMillis();
             while (System.currentTimeMillis() < stopAt.get()) {
                 w(c, progress(key, create.watchId(), 0, 0, 0, seqNow = Math.max(seqNow + 1,
@@ -90,7 +90,7 @@ class ClauseFullChainFreshnessTest {
     void aWatchThatNeverReceivesProgressFailsClosedWithZeroEvents() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         Outcome o = run(key, Duration.ofMillis(300), false, (c, create, i) -> {
-            tail(c, create.watchId());
+            tail(key, c, create.watchId());
             w(c, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 0, 0, 1, 1, KEY, "v1")));
         }, 5_000);
         assertInstanceOf(StaleStreamException.class, o.terminal);
@@ -102,7 +102,7 @@ class ClauseFullChainFreshnessTest {
     void withheldDeltasBehindProgressNeverCountAsFresh() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         Outcome o = run(key, Duration.ofMillis(400), false, (c, create, i) -> {
-            tail(c, create.watchId());
+            tail(key, c, create.watchId());
             w(c, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 0, 0, 1, 1, KEY, "v1")));
             long t = System.currentTimeMillis();
             for (int n = 0; n < 30; n++) {
@@ -119,13 +119,13 @@ class ClauseFullChainFreshnessTest {
     void progressRecordedForAnotherWatchRegressedOrReplayedIsTerminal() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         Outcome foreign = run(key, null, false, (c, create, i) -> {
-            tail(c, create.watchId());
+            tail(key, c, create.watchId());
             w(c, progress(key, create.watchId() + 1, 0, 0, 0, System.currentTimeMillis())); // another nonce
         }, 5_000);
         assertInstanceOf(ChainVerificationException.class, foreign.terminal, "recorded for another watch");
 
         Outcome regressed = run(key, null, false, (c, create, i) -> {
-            tail(c, create.watchId());
+            tail(key, c, create.watchId());
             long t = System.currentTimeMillis();
             w(c, progress(key, create.watchId(), 0, 5, 5, t));
             w(c, progress(key, create.watchId(), 0, 4, 4, t + 1));
@@ -133,7 +133,7 @@ class ClauseFullChainFreshnessTest {
         assertInstanceOf(ChainVerificationException.class, regressed.terminal, "latestSeq went backwards");
 
         Outcome replayed = run(key, null, false, (c, create, i) -> {
-            tail(c, create.watchId());
+            tail(key, c, create.watchId());
             long t = System.currentTimeMillis();
             EdgeFrame.WatchSnapshotChunk same = progress(key, create.watchId(), 0, 2, 2, t);
             w(c, same);
@@ -151,6 +151,7 @@ class ClauseFullChainFreshnessTest {
             // an unsigned latest_seq of 50: honouring it would make every delta below 50 look redelivered
             w(c, new EdgeFrame.WatchCreated(create.watchId(),
                     List.of(new EdgeFrame.ShardMode(0, 50, EdgeFrame.Mode.TAIL))));
+            w(c, FullChainServerFrames.coverage(key, create.watchId(), 0));
             w(c, progress(key, create.watchId(), 0, 7, 7, System.currentTimeMillis()));
             w(c, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 0, 7, 8, 8, KEY, "eight")));
         }, "eight");
@@ -158,7 +159,7 @@ class ClauseFullChainFreshnessTest {
         assertEquals(8L, o.cursorS, "anchored at the signed latestSeq 7, advanced by the signed toVersion");
 
         Outcome before = run(key, null, false, (c, create, i) -> {
-            tail(c, create.watchId());
+            tail(key, c, create.watchId());
             w(c, progress(key, create.watchId(), 0, 7, 7, System.currentTimeMillis()));
             w(c, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 0, 3, 4, 4, KEY, "older")));
         }, 5_000);
@@ -175,7 +176,7 @@ class ClauseFullChainFreshnessTest {
         KeyPair key = StreamFixtures.ed25519();
         Outcome o = run(key, null, false, (c, create, i) -> {
             if (i == 0) {
-                tail(c, create.watchId());
+                tail(key, c, create.watchId());
                 for (int s = 1; s <= 5; s++) {
                     w(c, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 0, s - 1, s, s, KEY, "v" + s)));
                 }
@@ -188,6 +189,7 @@ class ClauseFullChainFreshnessTest {
             }
             w(c, new EdgeFrame.WatchCreated(create.watchId(),
                     List.of(new EdgeFrame.ShardMode(0, 3, EdgeFrame.Mode.SNAPSHOT_FIRST))));
+            w(c, FullChainServerFrames.coverage(key, create.watchId(), 0));
             for (EdgeFrame f : StreamFixtures.attestedWatchSnapshotFrames(key, create.watchId(), 0, 3, 3,
                     StreamFixtures.entries(KEY, "v3-captured-old"), 32)) {
                 w(c, f);
@@ -206,13 +208,14 @@ class ClauseFullChainFreshnessTest {
         for (long attestedEpoch : new long[]{0L, 4L}) {
             Outcome o = run(key, null, false, (c, create, i) -> {
                 if (i == 0) {
-                    tail(c, create.watchId());
+                    tail(key, c, create.watchId());
                     w(c, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 0, 0, 5, 5, KEY, "v5")));
                     w(c, new EdgeFrame.WatchCanceled(create.watchId(), ErrorCode.STALE_TOPOLOGY, null, "forged"));
                     return;
                 }
                 w(c, new EdgeFrame.WatchCreated(create.watchId(),
                         List.of(new EdgeFrame.ShardMode(0, 9, EdgeFrame.Mode.SNAPSHOT_FIRST))));
+                w(c, FullChainServerFrames.coverage(key, create.watchId(), 0));
                 // a later position, but an epoch below what the client already holds: not current
                 for (EdgeFrame f : StreamFixtures.attestedWatchSnapshotFrames(key, create.watchId(), 0, 9,
                         attestedEpoch, StreamFixtures.entries(KEY, "suspect"), 32)) {
@@ -230,12 +233,12 @@ class ClauseFullChainFreshnessTest {
         KeyPair key = StreamFixtures.ed25519();
         Outcome o = run(key, null, false, (c, create, i) -> {
             if (i == 0) {
-                tail(c, create.watchId());
+                tail(key, c, create.watchId());
                 w(c, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 0, 0, 1, 1, KEY, "v1")));
                 w(c, new EdgeFrame.WatchCanceled(create.watchId(), ErrorCode.GAP_UNRECOVERABLE, null, "forged"));
                 return;
             }
-            tail(c, create.watchId());
+            tail(key, c, create.watchId());
             w(c, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 0, 0, 1, 1, KEY, "replayed-v1")));
         }, 15_000);
         assertEquals(List.of("v1"), o.values());
@@ -249,6 +252,7 @@ class ClauseFullChainFreshnessTest {
         Outcome o = run(key, null, true, (c, create, i) -> {
             w(c, new EdgeFrame.WatchCreated(create.watchId(),
                     List.of(new EdgeFrame.ShardMode(0, 6, EdgeFrame.Mode.SNAPSHOT_FIRST))));
+            w(c, FullChainServerFrames.coverage(key, create.watchId(), 0));
             for (EdgeFrame f : StreamFixtures.attestedWatchSnapshotFrames(key, create.watchId(), 0, 6, 6,
                     StreamFixtures.entries(KEY, "base6"), 32)) {
                 w(c, f);
@@ -279,6 +283,7 @@ class ClauseFullChainFreshnessTest {
             Outcome o = run(key, null, true, (c, create, i) -> {
                 w(c, new EdgeFrame.WatchCreated(create.watchId(),
                         List.of(new EdgeFrame.ShardMode(0, 5, EdgeFrame.Mode.SNAPSHOT_FIRST))));
+                w(c, FullChainServerFrames.coverage(key, create.watchId(), 0));
                 for (EdgeFrame f : StreamFixtures.watchSnapshotFramesOf(create.watchId(), 0, 5, shaped, 64)) {
                     w(c, f);
                 }
@@ -295,7 +300,7 @@ class ClauseFullChainFreshnessTest {
     void aShardBoundDeltaWithEpochZeroIsTerminal() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         Outcome o = run(key, null, false, (c, create, i) -> {
-            tail(c, create.watchId());
+            tail(key, c, create.watchId());
             w(c, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 0, 0, 1, 0, KEY, "epoch-zero")));
         }, 5_000);
         assertInstanceOf(ChainVerificationException.class, o.terminal);
@@ -311,7 +316,7 @@ class ClauseFullChainFreshnessTest {
         Files.write(dir.resolve(FileEpochStore.fileNameFor("p", 0)), new byte[]{1, 2, 3}); // torn
         Outcome o = run(key, null, false, new FileCursorStore(dir), new FileEpochStore(dir), "p",
                 (c, create, i) -> {
-                    tail(c, create.watchId());
+                    tail(key, c, create.watchId());
                     w(c, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 0, 3, 4, 1, KEY, "replay-epoch-1")));
                 }, 5_000);
         assertInstanceOf(ChainVerificationException.class, o.terminal, "never judged against a high-water of 0");
@@ -341,7 +346,7 @@ class ClauseFullChainFreshnessTest {
         Outcome o = run(key, null, false, new FileCursorStore(dir), new FileEpochStore(dir), "p",
                 (c, create, i) -> {
                     seen.set(create);
-                    tail(c, create.watchId());
+                    tail(key, c, create.watchId());
                 }, 1_000);
         assertTrue(seen.get().withInitialSnapshot() && seen.get().signedBase(), "re-bootstrap with a signed base");
         assertTrue(seen.get().cursor().components().isEmpty());
@@ -446,8 +451,9 @@ class ClauseFullChainFreshnessTest {
         return new ChainAttestation.BaseAttestation(0, 1L, seq, seq, 100L, sig.sign()).encodeValue();
     }
 
-    private static void tail(MockEdgeServer.Conn conn, long wid) throws IOException {
+    private static void tail(KeyPair key, MockEdgeServer.Conn conn, long wid) throws Exception {
         w(conn, new EdgeFrame.WatchCreated(wid, List.of(new EdgeFrame.ShardMode(0, 0, EdgeFrame.Mode.TAIL))));
+        w(conn, FullChainServerFrames.coverage(key, wid, 0));
     }
 
     private static void w(MockEdgeServer.Conn conn, EdgeFrame frame) throws IOException {
