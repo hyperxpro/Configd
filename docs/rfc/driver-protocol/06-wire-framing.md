@@ -453,8 +453,23 @@ view **SHOULD** also deliver a deletion for each key its view held that the snap
 application that only applies changes, or that acts on a deletion, sees it. The scope is the whole subscription:
 this plane has a single position and is never split by shard, unlike a watch base, which is per shard (§02 W5-10a).
 The reference driver delivers a snapshot at `s` as a `DELETE` for each key its view held that the snapshot lacks, a
-`PUT` for every key of the snapshot, and a closing `BASE` change, all at version `s`. At `BASE` an application whose
-state outlives the driver drops every key whose latest change has a version below `s`.
+`PUT` for every key of the snapshot, and a closing `BASE` change, all at version `s`.
+
+A driver **MUST** hand every change, the closing signal included, to the application with its position
+`(topologyEpoch, version)`, compared lexicographically, epoch first: a topology change restarts versions (F5-3), so
+a position of a newer epoch is later whatever its version, and a version rule alone keeps a key the new epoch
+deleted whenever the application held it at a higher version of the old one. An application whose state outlives
+the driver:
+
+- persists each key with the position of its latest change, and the position of the last change it applied;
+- at a base at `(e, s)`, drops every key it holds from an older epoch, or from epoch `e` at a version below `s`;
+- ignores a change, the base's own changes and closing signal included, whose position is below the last one it
+  applied.
+
+The last rule matters after a restart: the driver's persisted cursor, its only floor then, is not saved together with
+the application's state, so a serving node that lags behind the application can serve an older snapshot, or one of
+an older epoch during a rolling topology change, and applying it would move the application back. Within one
+process the reference driver never streams a snapshot below what its view holds within one epoch.
 
 **F6-7 `CURSOR_ACK` (`0x07`)** — *client→server*; golden `cursor_ack.bin`: `[8 u64] seq` (`[0,2^63)` — F5-1;
 **client-emitted**). This is **mandatory flow-control**, not optional progress: see F10-3.
