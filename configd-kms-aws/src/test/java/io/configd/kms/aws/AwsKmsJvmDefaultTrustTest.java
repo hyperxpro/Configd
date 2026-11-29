@@ -17,13 +17,13 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
- * The per-connection TLS pin (AwsKmsClient.openConnection) sets the socket factory to
- * {@code SSLContext.getDefault().getSocketFactory()}. {@code SSLContext.setDefault} is the same JVM-wide weakening as
- * {@code HttpsURLConnection.setDefaultSSLSocketFactory}, which the pin exists to defeat, but the pin reads exactly
- * the value setDefault replaces. A co-resident library that installs a trust-all default context therefore makes the
- * provider send its SigV4-signed request (and, on Encrypt, the custody secret) to a server no trust anchor vouches for.
+ * {@code SSLContext.setDefault} is the same JVM-wide weakening as {@code HttpsURLConnection.setDefaultSSLSocketFactory}:
+ * a co-resident library that installs a trust-all default context must not make the provider send its SigV4-signed
+ * request (and, on Encrypt, the custody secret) to a server no trust anchor vouches for. The provider builds its own
+ * context from the JDK's default anchors (AwsKmsClient.socketFactory), so the installed default is never used. Kept
+ * from the independent review as a regression.
  */
-class AwsKmsRedTeamTest {
+class AwsKmsJvmDefaultTrustTest {
 
     @Test
     void aJvmWideTrustAllDefaultSslContextIsNotUsedForKms(@TempDir Path dir) throws Exception {
