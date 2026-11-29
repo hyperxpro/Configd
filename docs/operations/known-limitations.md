@@ -225,7 +225,9 @@ system-boundary and deployment conditions):
 
 **Per-connection fairness.** All watches on one connection share a single cursor, ack, and backpressure
 fate - a slow watch can demote its siblings; per-watch fairness is not built. A connection-level catch-up
-snapshot maps to the first (drain-owning) watch on that connection.
+snapshot maps to the first (drain-owning) watch on that connection, and every other watch on the shard then gets a
+base of its own. So does a watch that joins the connection asking for the existing state, including one the client
+re-creates there after a gap. While such a base is sent, the shard's other watches on that connection wait for it.
 
 **Not built:** the disjoint sharded-edge topology (edges serving shard subsets, with the driver merging
 client-side over the same wire, more connections); per-watch flow control; the `prev_value` /
