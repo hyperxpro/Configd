@@ -21,9 +21,20 @@ import javax.crypto.AEADBadTagException;
  * Key Vault's RSA {@code wrapKey} takes no associated data, so on its own it could not bind a carrier to the node
  * the way the Vault and AWS providers do. Each seal therefore draws a fresh 256-bit K, has Key Vault wrap K with
  * RSA-OAEP-256, and seals the custody secret locally with AES-256-GCM under K, with {@code aad.context} (and the
- * rest of the carrier) as associated data ({@link SealedCarrier}). Unseal is the reverse. K exists in this process
- * only for the duration of one seal or unseal and is wiped afterwards. The custody secret itself never leaves the
- * process.
+ * rest of the carrier) as associated data ({@link SealedCarrier}). Unseal is the reverse. The custody secret itself
+ * never leaves the process. This provider's own arrays holding K are wiped after each seal or unseal, but copies it
+ * cannot reach outlive them until garbage collection: the Azure SDK's JSON request and response bodies (K in base64url)
+ * and the JCA's {@code SecretKeySpec}.
+ *
+ * <h2>Why the carrier is signed</h2>
+ * RSA-OAEP wrap is a public-key operation, so a carrier wrapped and sealed by anyone holding the public key would
+ * otherwise unseal to a custody secret of their choosing. Each seal therefore has Key Vault sign the carrier (PS256,
+ * the same key version's private half), and each unseal verifies that signature against the version's public key
+ * before anything is unwrapped. Signing with the custody key itself, not a second key, keeps "can forge a carrier"
+ * equal to "holds keys/sign on the custody key": one Key Vault object gates sealing, signing and unwrapping, and one
+ * version rotation moves all three. RSA-OAEP decryption and RSA-PSS signing with Key Vault applying the padding are
+ * not oracles for each other, so sharing the key costs no known security, at the price of the single-purpose-key
+ * guidance in NIST SP 800-57.
  *
  * <h2>Carrier</h2>
  * {@link KeyId#reference()} is the versioned key identifier ({@code kid}) Key Vault reports for the wrap, also
@@ -100,7 +111,9 @@ public final class AzureKeyVaultProvider implements KmsProvider {
         rng.nextBytes(nonce);
         try (AzureKeyVaultClient client = new AzureKeyVaultClient(cfg, credentials)) {
             AzureKeyVaultClient.Wrapped w = client.wrap(k);
-            SealedCarrier carrier = SealedCarrier.seal(w.kid(), w.wrappedKey(), k, nonce, secret, cfg.aadContext());
+            SealedCarrier unsigned = SealedCarrier.seal(w.kid(), w.wrappedKey(), k, nonce, secret, cfg.aadContext());
+            SealedCarrier carrier = unsigned.withSignature(
+                    client.sign(w.kid(), unsigned.signingDigest(cfg.aadContext())));
             KeyId keyId = new KeyId(TYPE, w.kid().toString(), CUSTODY_TERM);
             return new WrappedKey(keyId, carrier.encode(), sealContext(w.kid()));
         } catch (AzureKeyVaultException e) {
@@ -143,6 +156,14 @@ public final class AzureKeyVaultProvider implements KmsProvider {
         byte[] k = null;
         byte[] secret = null;
         try (AzureKeyVaultClient client = new AzureKeyVaultClient(cfg, credentials)) {
+            // Before anything is unwrapped: RSA-OAEP wrap is a public-key operation, so without this check anyone
+            // who can read the public key could mint a carrier holding a custody secret of their own choosing.
+            if (!carrier.signatureVerifies(client.publicKey(carrier.kid()), cfg.aadContext())) {
+                throw new KmsUnavailableException("the sealed carrier's signature does not verify under "
+                        + carrier.kid() + " for this node's " + AzureKeyVaultConfig.PREFIX + AzureKeyVaultConfig.AAD_CONTEXT
+                        + ": it was not sealed by a holder of that key version's private half (forged), it was altered,"
+                        + " or it was sealed for another context (copied from another node). Nothing was unwrapped");
+            }
             k = client.unwrap(carrier.kid(), carrier.wrappedKey());
             secret = carrier.open(k, cfg.aadContext());
             if (secret.length != SealedCarrier.SECRET_BYTES) {
@@ -171,7 +192,8 @@ public final class AzureKeyVaultProvider implements KmsProvider {
         // Non-secret, self-describing metadata persisted beside the carrier. The context actually enforced at unseal
         // is the CONFIGURED aad.context, so a relocated node with another identity fails.
         return Map.of("azureKeyId", kid.toString(), "keyWrapAlgorithm", AzureKeyVaultClient.ALGORITHM.toString(),
-                "sealAlgorithm", "A256GCM", "aadContext", cfg.aadContext());
+                "sealAlgorithm", "A256GCM", "signatureAlgorithm", "PS256",
+                "carrierFormat", Byte.toString(SealedCarrier.FORMAT), "aadContext", cfg.aadContext());
     }
 
     @Override
