@@ -5,7 +5,6 @@ import io.configd.client.HostileServerLimits;
 import io.configd.client.RetryPolicy;
 import io.configd.distribution.wire.EdgeFrame;
 import io.configd.distribution.wire.ErrorCode;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -13,21 +12,17 @@ import java.time.Duration;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/**
- * Verification round 6, property 4: the end of the slow-consumer ladder. Fails on purpose against b3cb9f1.
- */
-@Tag("verify6-finding")
+/** The end of the slow-consumer ladder: a quarantined client recovers once its cooldown ends. */
 @Timeout(60)
-class Verify6QuarantineFindingsTest {
+class QuarantineCooldownRecoveryTest {
 
     /**
      * RFC 07 E3-1 code 8 ("session ended; recoverable after cooldown ... back off with your own bounded backoff ... then
      * reconnect + re-bootstrap"), E7-1 (QUARANTINED is "Retry (transient / backoff)"), RFC 06 F10-4: a consumer that was
      * slow long enough to be quarantined is refused QUARANTINED on every reconnect until the identity's cooldown ends
-     * (default 60 s; UNHEALTHY 1 h). EdgeSession counts each refusal as a rapid failure and gives up for good after
-     * retryPolicy.maxAttempts of them, whatever the cooldown: with the default policy (10 attempts, 200 ms doubling to
-     * 30 s, full jitter, mean total wait about 55 s) a default 60 s quarantine usually outlasts the client, and an
-     * UNHEALTHY one always does. Here the server's cooldown outlasts six refusals and the client's budget is five.
+     * (default 60 s; UNHEALTHY 1 h), which can outlast any reconnect budget. The refusals never spend that budget: here
+     * the server's cooldown outlasts six refusals, the client's budget is five, and the client hydrates once the
+     * cooldown ends.
      */
     @Test
     void aSubscriptionRecoversOnceAQuarantineCooldownEnds() throws Exception {
