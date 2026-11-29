@@ -54,7 +54,7 @@ class AssertionTwinFiringTest {
             "durable_prefix_no_gap", "inflight_window_progress",
             "read_freshness", "no_stale_leader_serve", "read_index_bounded",
             "snapshot_bounded", "snapshot_matching",
-            "snapshot_no_commit_revert", "snapshot_term_consistent");
+            "snapshot_no_commit_revert", "snapshot_term_consistent", "snapshot_below_applied");
 
     private static StateMachine seqSm() {
         return new StateMachine() {
@@ -136,6 +136,18 @@ class AssertionTwinFiringTest {
             log.compact(7, 4);
             checker.expectFires("snapshot_term_consistent",
                     () -> node.checkSnapshotSendTwin(7, 9));
+        }
+
+        {
+            // snapshot_below_applied, on the real receive path: a follower applied index 2 at term 1,
+            // and a snapshot claims that index committed at term 2.
+            NodeId leader = NodeId.of(2);
+            RaftNode follower = new RaftNode(RaftConfig.of(NodeId.of(1), Set.of(leader)), new RaftLog(),
+                    (t, m) -> { }, seqSm(), new java.util.Random(11), io.configd.common.Storage.inMemory(), checker);
+            follower.handleMessage(new AppendEntriesRequest(1, leader, 0, 0,
+                    List.of(new LogEntry(1, 1, new byte[]{1}), new LogEntry(2, 1, new byte[]{2})), 2));
+            checker.expectFires("snapshot_below_applied", () -> follower.handleMessage(
+                    new InstallSnapshotRequest(2, leader, 2, 2, 0, new byte[]{7}, true)));
         }
 
         // Structurally-guarded in-node twins via the identical production check shape.

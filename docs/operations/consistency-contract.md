@@ -249,11 +249,12 @@ Every formal invariant has a runtime assertion:
 | INV-RI-4 (ReadIndexSpec) | `no_stale_leader_serve` | ReadIndex serve (`RaftNode.assertReadServeInvariants`) | node still LEADER and the read's recorded term `<= currentTerm` (no stepped-down/stale serve) | Metric `invariant.violation.no_stale_leader_serve` + SEVERE log; throw in test/sim |
 | INV-RI-2 (ReadIndexSpec) | `read_index_bounded` | ReadIndex serve (`RaftNode.assertReadServeInvariants`) | served `readIndex <= commitIndex` (never beyond committed) | Metric `invariant.violation.read_index_bounded` + SEVERE log; throw in test/sim |
 | INV-SI-1 (SnapshotInstallSpec) | `snapshot_bounded` | Local snapshot (`RaftNode.triggerSnapshot`) | snapshot `index <= commitIndex` - never snapshot ahead of committed state | Metric `invariant.violation.snapshot_bounded` + SEVERE log; throw in test/sim |
-| INV-SI-2 (SnapshotInstallSpec) | `snapshot_matching` | InstallSnapshot receive (`RaftNode.checkSnapshotInstallTwins`) | incoming `lastIncludedTerm` agrees with the term locally recorded at that index | Metric `invariant.violation.snapshot_matching` + SEVERE log; throw in test/sim |
+| INV-SI-2 (SnapshotInstallSpec) | `snapshot_matching` | InstallSnapshot receive (`RaftNode.checkSnapshotInstallTwins`) | incoming `lastIncludedTerm` agrees with the term locally recorded as committed at that index (an uncommitted entry there may carry an older term; the install discards it) | Metric `invariant.violation.snapshot_matching` + SEVERE log; throw in test/sim |
 | INV-SI-3 (SnapshotInstallSpec) | `snapshot_no_commit_revert` | InstallSnapshot receive (`RaftNode.checkSnapshotInstallTwins`) | a higher-index install does not carry a lower term than the current snapshot (no commit revert) | Metric `invariant.violation.snapshot_no_commit_revert` + SEVERE log; throw in test/sim |
 | INV-SI-4 (SnapshotInstallSpec) | `snapshot_term_consistent` | InstallSnapshot send (`RaftNode.checkSnapshotSendTwin`) | outbound `(lastIncludedIndex, lastIncludedTerm)` matches the term this node records at that index (ships only a snapshot it holds) | Metric `invariant.violation.snapshot_term_consistent` + SEVERE log; throw in test/sim |
+| InstallSnapshot no-rewind | `snapshot_below_applied` | InstallSnapshot receive (`RaftNode.handleInstallSnapshot`) | a snapshot at or below `lastApplied` is refused unless the log holds its last included entry at the same term (then nothing is restored); firing means an applied entry differs from a committed snapshot's | Metric `invariant.violation.snapshot_below_applied` + SEVERE log; throw in test/sim |
 
-All seven ReadIndexSpec/SnapshotInstallSpec twins above are
+All seven ReadIndexSpec/SnapshotInstallSpec twins above, and `snapshot_below_applied`, are
 observed firing by `AssertionTwinFiringTest` (consensus-core), satisfying the principle that an assertion never
 observed firing is unverified.
 

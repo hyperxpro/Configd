@@ -2740,6 +2740,39 @@ public final class RaftNode {
             return;
         }
 
+        // Raft paper section 7 rule 6 (dissertation section 5.3): when this log already holds the
+        // snapshot's last included entry, at the same index and term, the snapshot carries nothing
+        // this node lacks. Log Matching makes the log up to that entry identical to the leader's, and
+        // a snapshot covers only committed entries, so the entry is committed: apply from the log and
+        // keep the entries after it. Restoring would rewind a state machine that has applied past the
+        // snapshot, and lastApplied, which only moves forward, would then skip the lost entries.
+        long lastIncluded = req.lastIncludedIndex();
+        if (lastIncluded <= log.lastIndex() && log.termAt(lastIncluded) == req.lastIncludedTerm()) {
+            snapshotReassembly = null;
+            log.setCommitIndex(lastIncluded);
+            applyCommitted();
+            transport.send(req.leaderId(),
+                    new InstallSnapshotResponse(currentTerm, true,
+                            config.nodeId(),
+                            Math.max(log.snapshotIndex(), log.lastApplied())));
+            return;
+        }
+        if (lastIncluded <= log.lastApplied()) {
+            // An applied entry whose term differs from a committed snapshot's: Log Matching is
+            // broken. Never rewind the state machine over it; refuse, and leave the leader retrying.
+            snapshotReassembly = null;
+            invariantChecker.check("snapshot_below_applied", false,
+                    "InstallSnapshot at index " + lastIncluded + " term " + req.lastIncludedTerm()
+                            + " is at or below lastApplied " + log.lastApplied()
+                            + " but this node applied term " + log.termAt(lastIncluded)
+                            + " there; refusing to rewind the state machine");
+            transport.send(req.leaderId(),
+                    new InstallSnapshotResponse(currentTerm, false,
+                            config.nodeId(),
+                            Math.max(log.snapshotIndex(), log.lastApplied())));
+            return;
+        }
+
         // --- Chunked reassembly (req.lastIncludedIndex() > our snapshotIndex) ---
         // A chunk for a different snapshot than the one we are assembling discards the partial:
         // chunks from two different (lastIncludedIndex, lastIncludedTerm) snapshots must never be
@@ -2830,6 +2863,15 @@ public final class RaftNode {
         // older/equal case), i.e. this is the spec's installing branch.
         checkSnapshotInstallTwins(req.lastIncludedIndex(), req.lastIncludedTerm());
 
+        // Raft paper section 7 rule 7: an entry this log holds at the snapshot's last included index
+        // has a different term (the matching case never reaches here), so it and everything after it
+        // came from a term that did not commit there. Discard the whole log, not just the prefix that
+        // compact() drops: a kept suffix would follow a boundary of a later term. Truncating first is a
+        // legal conflict truncation on its own, so a crash before the install completes is safe.
+        if (req.lastIncludedIndex() <= log.lastIndex()) {
+            log.truncateFrom(req.lastIncludedIndex());
+        }
+
         stateMachine.restoreSnapshot(full);
 
         // A follower installing a snapshot has the same restart-loss exposure as a leader taking
@@ -2902,11 +2944,14 @@ public final class RaftNode {
                         + " term " + curSnapTerm + ") — commit revert (INV-SI-3)");
 
         // INV-SI-2 (SnapshotMatching): if the incoming snapshot's index coincides with
-        // a term we already record locally (in-log entry or our own snapshot boundary),
-        // the terms must agree - the snapshot equivalent of Log Matching.
+        // a term we already record locally as committed (an in-log entry at or below
+        // commitIndex, or our own snapshot boundary), the terms must agree - the snapshot
+        // equivalent of Log Matching. An uncommitted entry there may legitimately carry an
+        // older term; the install discards it (Raft paper section 7 rule 7).
         long localTermAtIn = log.termAt(inIdx);
+        boolean localCommitted = inIdx <= Math.max(log.commitIndex(), log.snapshotIndex());
         invariantChecker.check("snapshot_matching",
-                localTermAtIn < 0 || localTermAtIn == inTerm,
+                localTermAtIn < 0 || localTermAtIn == inTerm || !localCommitted,
                 "InstallSnapshot at index " + inIdx + " carries term " + inTerm
                         + " but this node records term " + localTermAtIn
                         + " at that index — snapshot/log term mismatch (INV-SI-2)");
