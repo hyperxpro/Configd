@@ -233,6 +233,36 @@ class ClauseWatchBehaviorTest {
     }
 
     @Test
+    @Tag("clause:W5-10a")
+    @Tag("clause:W6-4")
+    void aReBootstrapSnapshotReachesTheApplicationAsABaseThatReplacesTheShard() throws Exception {
+        try (MockEdgeServer server = MockEdgeServer.startPlaintext(conn -> {
+            long wid = ((EdgeFrame.WatchCreate) conn.readFrame()).watchId();
+            if (conn.index == 1) {
+                w(conn, new EdgeFrame.WatchCreated(wid, List.of(new EdgeFrame.ShardMode(0, 0, EdgeFrame.Mode.TAIL))));
+                w(conn, event(wid, 0, 1, "/k", "v1"));
+                w(conn, new EdgeFrame.WatchCanceled(wid, ErrorCode.GAP_UNRECOVERABLE, null, "too old"));
+                return;
+            }
+            // /k was deleted while the watch was behind: the snapshot no longer holds it
+            w(conn, new EdgeFrame.WatchCreated(wid, List.of(new EdgeFrame.ShardMode(0, 4,
+                    EdgeFrame.Mode.SNAPSHOT_FIRST))));
+            for (EdgeFrame f : StreamFixtures.watchSnapshotFrames(wid, 0, 4, StreamFixtures.entries(), 16)) {
+                w(conn, f);
+            }
+            conn.parkUntilClosed();
+        })) {
+            try (ConfigdEdgeClient client = ConfigdEdgeClient.open(trustedConfig(server.port()))) {
+                Watch watch = client.watch(WatchTarget.key("/k"), WatchOptions.defaults());
+                List<WatchEvent> got = collect(watch);
+                await("the re-bootstrap base is delivered", () -> got.size() >= 2);
+                assertTrue(got.get(1).isBase() && got.get(1).changes().isEmpty() && got.get(1).s() == 4L,
+                        "the empty base tells the application /k is gone: " + got);
+            }
+        }
+    }
+
+    @Test
     @Tag("clause:W5-9")
     @Tag("clause:W7-6")
     void notAuthorizedIsAPerWatchTerminalTheClientDoesNotRetry() throws Exception {

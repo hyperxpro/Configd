@@ -553,13 +553,13 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
         if (seq < known) {
             return; // backward snapshot — never regress
         }
-        // Deliver the snapshot's (prefix-filtered) entries as PUT events for this shard, then resume tailing.
-        List<ConfigChange> changes = new ArrayList<>();
-        snapshot.data().forEach((key, vv) -> changes.add(ConfigChange.put(key, vv.valueUnsafe(), seq)));
+        // The snapshot is prefix-filtered to the target, so it is the target's whole state within the shard: hand it
+        // over as a base that replaces what the application held there, even when empty, so a key deleted while the
+        // watch was behind (or across a restart) does not live on (W5-10a). Then resume tailing.
+        List<ConfigChange> puts = new ArrayList<>();
+        snapshot.data().forEach((key, vv) -> puts.add(ConfigChange.put(key, vv.valueUnsafe(), seq)));
         cursor.put(e.gid(), seq);
-        if (!changes.isEmpty()) {
-            emit(new WatchEvent(e.gid(), seq, 0L, changes));
-        }
+        emit(WatchEvent.base(e.gid(), seq, 0L, puts));
         ackAndPersist();
     }
 

@@ -83,6 +83,7 @@ W5-8|edge|both|LIVE
 W5-9|edge|both|CODEC
 W5-9a|edge|S/C|LIVE
 W5-10|edge|both|LIVE
+W5-10a|edge|both|LIVE
 W5-11|edge|both|LIVE
 W5-12|edge|C|CODEC
 W6-1|edge|C|LIVE

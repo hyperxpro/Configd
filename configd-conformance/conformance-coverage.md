@@ -1,11 +1,11 @@
 # Configd Driver-Protocol Conformance Coverage
 
-**Generated + asserted by `CoverageAuditTest`** against `catalog-clauses.txt` (the 248 normative clauses transcribed from the requirements catalog). Do not hand-edit — a change here must come from adding a covering case or an honest SKIP, then regenerating.
+**Generated + asserted by `CoverageAuditTest`** against `catalog-clauses.txt` (the 249 normative clauses transcribed from the requirements catalog). Do not hand-edit — a change here must come from adding a covering case or an honest SKIP, then regenerating.
 
 ## Tally
 
-- Total clauses: 248
-- **Covered** (a `@Tag("clause:…")` conformance case asserts it): 200
+- Total clauses: 249
+- **Covered** (a `@Tag("clause:…")` conformance case asserts it): 201
 - **Skipped** (explicit, reasoned): 48
   - SKIP:guidance: 2
   - SKIP:model: 33
@@ -97,12 +97,13 @@
 | W5-9 | edge | both | CODEC | COVERED — notAuthorizedIsAPerWatchTerminalTheClientDoesNotRetry() |
 | W5-9a | edge | S/C | LIVE | COVERED — gapUnrecoverableHasNoOldestVectorAndDriverReBootstrapsWithAFreshWatchId() |
 | W5-10 | edge | both | LIVE | COVERED — perShardInlineCatchUpTaggedByWatchIdGidWhileOtherShardKeepsStreaming() |
+| W5-10a | edge | both | LIVE | COVERED — aReBootstrapSnapshotReachesTheApplicationAsABaseThatReplacesTheShard(), aVerifiedBaseIsDeliveredAsAReplacementEvenWhenTheTargetHasNoKeyInIt() |
 | W5-11 | edge | both | LIVE | COVERED — watchConnectionNegotiates0x02PerConnectionEndToEnd() |
 | W5-12 | edge | C | CODEC | COVERED — aWatchUsesWatchCreateWithAVectorCursorNotAScalarSubscribe() |
 | W6-1 | edge | C | LIVE | COVERED — aRedeliveryIsDroppedBeforeVerificationAndNeverEndsTheWatch(), aRedeliveryIsDroppedWithoutBeingVerified(), multiShardUnionMergeDedupsByGidAndSAndPresentsPerShardOrderOnly() |
 | W6-2_W6-2a | edge | C | NO | SKIP:model (no (client presentation)) |
 | W6-3 | edge | both | LIVE | COVERED — perShardInlineCatchUpTaggedByWatchIdGidWhileOtherShardKeepsStreaming() |
-| W6-4 | edge | both | LIVE | COVERED — RealServerWatchTest, clientWatchTailsRealFanOutServerAndAdvancesCursor(), cursoredShareIsRefusedW8_6a(), twoFromNowWatchesShareOneRealConnection() |
+| W6-4 | edge | both | LIVE | COVERED — RealServerWatchTest, aReBootstrapSnapshotReachesTheApplicationAsABaseThatReplacesTheShard(), clientWatchTailsRealFanOutServerAndAdvancesCursor(), cursoredShareIsRefusedW8_6a(), twoFromNowWatchesShareOneRealConnection() |
 | W6-5 | edge | C | LIVE | COVERED — watchProgressBookmarkAdvancesIdleCursorWithoutRegressing() |
 | W6-6 | edge | C | NO | SKIP:model (no (client model)) |
 | W7-1..W7-4 | edge | S | LIVE | COVERED — authorizedNarrowWatchIsAdmittedThenStreams(), fullChainVerifyWithoutRootScopeIsRejectedWithNoChainLeaked(), overBroadTargetIsRejectedNotSilentlyNarrowedWithZeroDataFrames() |
@@ -114,7 +115,7 @@
 | W8-3 | edge | C | CODEC | COVERED — commitTimestampIsFreshnessNeverTheCursor() |
 | W8-4 | edge | both | LIVE | COVERED — fullChainVerifyVerifiesSignaturesAndFiltersLocally() |
 | W8-4a | edge | both | LIVE | COVERED — aDamagedEpochFileFailsClosedInsteadOfReadingAsZero(Path), aDeltaCannotStandInForARequestedBaseButAnEmptyShardStartsAtZero(), aDeltaForAShardTheWatchDoesNotCoverIsTerminal(), aDeltaForAnotherShardRelabelledViaTheHintFailsVerification(), aDeltaSignedByAnotherKeyIsTerminal(), aForgedGapFollowedByAnOlderGenuineBaseIsNeverApplied(), aFromNowWatchCannotBeAnchoredOnADeltaBelowTheClientWideHighWater(Path), aFullChainVerifyWatchNeverSharesItsConnection(), aFullChainWatchRequiresAVerifierAndItsOwnConnection(), aLaggingWatchIsNotHeldToAnotherWatchsHighWaterAfterARestart(Path), aLeaderSignedDeltaWithoutTheShardBindingIsTerminal(), aNotifyBeforeWatchCreatedIsTerminal(), aRedeliveryIsDroppedBeforeVerificationAndNeverEndsTheWatch(), aRedeliveryIsDroppedWithoutBeingVerified(), aRewrittenCommitTimestampFailsVerification(), aShardBoundDeltaWithEpochZeroIsTerminal(), aSkippedPositionIsTerminal(), afterAForcedRebootstrapNoDeltaIsAcceptedBeforeTheBase(), anUnattestedSnapshotIsTerminalEvenWhenTheClientAskedForOne(), anUnreadablePersistedCursorForcesASignedRebootstrapNeverASilentFromNow(Path), anUnsignedSeqThatDisagreesWithTheSignedToVersionIsTerminal(), anUnsignedWatchEventIsTerminal(), everyForwardedDeltaIsVerifiedThenBoundToItsShardAndAForgedOneIsNeverForwarded(), everyHostileFrameEndsTheWatchWithZeroEvents(), signedProgressAnchorsAFromNowShardAndWatchCreatedLatestSeqNeverMovesTheCursor(), theClientAlwaysNegotiatesSignedBaseAndShardBound(), theCursorIsPersistedBeforeTheEpochHighWater(), theRealServerSendsOnlyVerifyingSignedFramesToAFullChainVerifyWatch(), twoShardsAreVerifiedAndTaggedPerGidWithIndependentEpochs(), watchProgressNeverAdvancesTheCursor() |
-| W8-4b | edge | both | LIVE | COVERED — aBaseAttestingAnEpochBelowTheHighWaterIsNeverApplied(), aDuplicatedAttestationTagOrTheLegacyEpochTrailerIsTerminal(), aForgedGapFollowedByAnOlderGenuineBaseIsNeverApplied(), aPreW84bServerRejectsTheNewBitsThroughItsRealMask(), aServerThatPredatesSignedBaseRejectsItAndTheWatchFailsLoudly(), aServerThatPredatesSignedBaseRejectsTheBitAndTheWatchFailsLoudly(), aServerWithoutTheSigningKeyRefusesSignedBaseAndTheWatchFailsLoudly(), anAttestedBaseIsAppliedAndAForgedOneEndsTheWatch(), anAttestedBaseIsVerifiedFilteredLocallyAndRaisesTheEpochFloor(), anOlderBaseOnALivePositionIsDiscardedAndAGoodOneRaisesTheEpochFloor(), anUnattestedSnapshotIsTerminalEvenWhenTheClientAskedForOne(), everyDefectiveAttestationIsTerminal(), theInitialTheGapAndTheDemotionSnapshotAreEachAttested(), theRealServerSendsOnlyVerifyingSignedFramesToAFullChainVerifyWatch() |
+| W8-4b | edge | both | LIVE | COVERED — aBaseAttestingAnEpochBelowTheHighWaterIsNeverApplied(), aDuplicatedAttestationTagOrTheLegacyEpochTrailerIsTerminal(), aForgedGapFollowedByAnOlderGenuineBaseIsNeverApplied(), aPreW84bServerRejectsTheNewBitsThroughItsRealMask(), aServerThatPredatesSignedBaseRejectsItAndTheWatchFailsLoudly(), aServerThatPredatesSignedBaseRejectsTheBitAndTheWatchFailsLoudly(), aServerWithoutTheSigningKeyRefusesSignedBaseAndTheWatchFailsLoudly(), aVerifiedBaseIsDeliveredAsAReplacementEvenWhenTheTargetHasNoKeyInIt(), anAttestedBaseIsAppliedAndAForgedOneEndsTheWatch(), anAttestedBaseIsVerifiedFilteredLocallyAndRaisesTheEpochFloor(), anOlderBaseOnALivePositionIsDiscardedAndAGoodOneRaisesTheEpochFloor(), anUnattestedSnapshotIsTerminalEvenWhenTheClientAskedForOne(), everyDefectiveAttestationIsTerminal(), theInitialTheGapAndTheDemotionSnapshotAreEachAttested(), theRealServerSendsOnlyVerifyingSignedFramesToAFullChainVerifyWatch() |
 | W8-4c | edge | both | LIVE | COVERED — aReSigningRefusalByTheRealServerEndsTheWatchVisibly(), aWatchThatNeverReceivesProgressFailsClosedWithZeroEvents(), progressRecordedForAnotherWatchRegressedOrReplayedIsTerminal(), signedProgressAnchorsAFromNowShardAndWatchCreatedLatestSeqNeverMovesTheCursor(), signedProgressCoversEveryShardIdleOrNotIsBoundToTheWatchIdAndNeverClaimsUnsentCommits(), verifiedProgressKeepsAnIdleWatchFreshAndItsAbsenceEndsTheWatchStale(), withheldDeltasBehindProgressNeverCountAsFresh() |
 | W8-4d | edge | both | LIVE | COVERED — RealServerShardOmissionTest, aRelayThatOmitsAShardFromWatchCreatedCannotWithholdItUndetected(), aTrustedEdgeWatchNeverReceivesACoverageStatement(), aWatchCreatedThatOmitsASignedShardIsTerminal(), controlAnHonestRelayDeliversTheWatchedKey(), dataBeforeTheCoverageStatementOrASecondWatchCreatedIsTerminal(), theCoverageStatementFollowsWatchCreatedNamesEveryShardAndIsBoundToTheWatchId() |
 | W8-5 | edge | — | NO | SKIP:model (no) |

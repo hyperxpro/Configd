@@ -78,8 +78,8 @@ import java.util.function.LongSupplier;
  * in every state; nothing accepted from a connection before its verified coverage statement, and staleness judged
  * over the signed covered set; the cursor persisted before the epoch high-water; a pending floor persisted as
  * {@code max(cursor, floor)}, an unknown one (unreadable cursor) never persisted over, and any reconnect while a
- * re-bootstrap or a floor is pending asking for the base; a {@code WATCH_CANCELED} ack honoured only in
- * {@code C}.
+ * re-bootstrap or a floor is pending asking for the base; every base handed to the application as a
+ * {@link WatchEvent.Kind#BASE} replacement; a {@code WATCH_CANCELED} ack honoured only in {@code C}.
  */
 final class FullChainWatch {
 
@@ -977,8 +977,9 @@ final class FullChainWatch {
                 verifier.advance(gid, delta.epoch());
                 if (known == 0L && floors.containsKey(gid)) {
                     // Owed a base, and the signed fromVersion 0 proves the shard's state there was empty: that is
-                    // its base.
+                    // its base, so the application replaces what it held for the shard before applying the delta.
                     floors.remove(gid);
+                    delivery.offer(WatchEvent.base(gid, 0L, notification.commitTimestampMillis(), List.of()));
                     baseLanded();
                 }
                 cursor.put(gid, delta.toVersion());
@@ -1066,15 +1067,15 @@ final class FullChainWatch {
         floors.remove(e.gid());
         cursor.put(e.gid(), seq);
         verifier.advance(e.gid(), a.signingEpoch());
-        List<ConfigChange> changes = new ArrayList<>();
+        List<ConfigChange> puts = new ArrayList<>();
         parsed.snapshot().data().forEach((key, vv) -> {
             if (target.matches(key)) {
-                changes.add(ConfigChange.put(key, vv.valueUnsafe(), seq));
+                puts.add(ConfigChange.put(key, vv.valueUnsafe(), seq));
             }
         });
-        if (!changes.isEmpty()) {
-            delivery.offer(new WatchEvent(e.gid(), seq, a.commitTimestampMillis(), changes));
-        }
+        // Emitted even when empty: a base replaces the target's state within the shard, so an empty one is how
+        // the application learns that every key it held there is gone (W5-10a).
+        delivery.offer(WatchEvent.base(e.gid(), seq, a.commitTimestampMillis(), puts));
         baseLanded();
         checkpoint(link);
         settleProgress(link, e.gid());

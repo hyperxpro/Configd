@@ -586,6 +586,20 @@ driver **MUST** first verify its base attestation — a missing or invalid attes
 `WATCH_SNAPSHOT_*` on a watch that did not negotiate `signed_base`, is a terminal verification failure with
 nothing applied.
 
+**W5-10a (a base replaces the shard's state — both modes, normative).** A completed catch-up snapshot is the
+**complete** state of the watch's target within that shard as of `snapshot_seq`; it is not a list of upserts. A
+driver **MUST** hand it to the application as exactly that: a signal that carries every key of the target present in
+that shard and that says every other key of the target in that shard is gone. It **MUST** deliver the signal even
+when the snapshot holds no key of the target (that is how the application learns the keys it held there were
+deleted), and **MUST NOT** depend on remembering which keys it delivered before, because the application's state
+can outlive the driver (a process restart resumes from a persisted cursor, then re-bootstraps). This covers every
+snapshot: an initial-state request, a W6-3 catch-up, and every re-bootstrap after `GAP_UNRECOVERABLE`,
+`STALE_TOPOLOGY`, a broken snapshot or an unreadable cursor. Without it a deletion that falls in a gap is lost: the
+newer snapshot simply omits the key and an upsert-only delivery leaves the deleted value in place. A key maps to one
+shard (W2-3), so an application identifies the keys a base replaces by the `gid` of the events that delivered
+them. The reference driver emits a `WatchEvent` of kind `BASE`. On a `full_chain_verify` watch whose shard owes a
+base (W8-4a rule 10) but has no data (an empty shard is served `TAIL`, with no snapshot), the first verified delta
+from version `0` proves that the state at `0` was empty, so the driver delivers an empty base at `0` before it.
 
 ### 5.9 Wire version and negotiation
 
@@ -680,8 +694,9 @@ watch with `WATCH_CANCELED(watch_id, GAP_UNRECOVERABLE, oldest=<per-shard oldest
 equivalent means:
 
 - **(a) the watch-plane-native path** — re-`CREATE` the watch with `with_initial_snapshot` set (a fresh
-  per-shard catch-up snapshot, §5.8) and tail forward from it. A **watch-only** driver (no HTTP plane) **MUST**
-  use this path; it stays entirely on the edge plane and needs no `list` op.
+  per-shard catch-up snapshot, §5.8) and tail forward from it, presenting each snapshot to the application as a base
+  that replaces the shard's state (W5-10a). A **watch-only** driver (no HTTP plane) **MUST** use this path; it stays
+  entirely on the edge plane and needs no `list` op.
 - **(b) the HTTP-plane path** — re-`list` current state (per §1's paginated `list`, §1
   [§4.2](01-paths-and-access.md#42-the-list-operation), using the **same** cursor-vector type) and re-`CREATE`
   the watch from the listed frontier. **Not for `full_chain_verify`:** a listed baseline is not signed, so a
@@ -892,8 +907,9 @@ key**: including an "edge" that is itself the client's mTLS endpoint, which mTLS
 not as the leader. Against that adversary the driver obligations of W8-4a/W8-4b guarantee: no value reaches the
 application unless a key holder signed it for that shard and position; no skip, splice, reorder, or cross-shard
 substitution goes undetected; no covered shard can be hidden, because the covered set itself is signed (W8-4d); a
-redelivery never wedges the watch; and no shard is presented as current for longer than the configured maximum
-staleness after the last signed progress statement it caught up with (W8-4c). A relay
+redelivery never wedges the watch; every base replaces the application's state of its shard, so a deletion cannot be
+hidden behind a forced re-bootstrap (W5-10a); and no shard is presented as current for longer than the configured
+maximum staleness after the last signed progress statement it caught up with (W8-4c). A relay
 can still **withhold** or **delay** the stream — that is **detected** within that bound (the watch ends,
 `StaleStreamException`), not prevented — and it cannot replay recorded history to a new watch as current,
 because every progress statement is bound to that watch's random nonce.
@@ -963,7 +979,7 @@ watch **MUST**:
    one whose reader ends before authentication, on which the driver **MUST NOT** create the watch at all) and is
    discharged only by verified bases — once a connection that asked for them has a verified coverage statement,
    every covered shard without a known position owes its base with floor `0`. An owed shard whose first verified
-   delta starts at version `0` has its base in that proof: the state at `0` is empty.
+   delta starts at version `0` has its base in that proof (W5-10a).
 
 **The shard-bound delta (bit4).** The leader's delta signature (§06 F6-3) does not cover the shard, and one key
 signs every shard, so a verbatim leader-signed delta proves nothing about **which** shard it belongs to — and
@@ -1326,5 +1342,6 @@ fields the driver does not recognize **MUST** be ignored, not rejected (forward-
       attestation and the trailer rules (W8-4b); verify signed progress and fail closed past the maximum staleness
       (W8-4c); take the covered set only from the verified coverage statement, accept nothing before it, and refuse
       a second `WATCH_CREATED` (W8-4d, W5-5).
+- [ ] **Deliver every base as a replacement** of the target's state in its shard, even an empty one (W5-10a).
 - [ ] **Fail closed** on the `0x02` wire version you have not negotiated and on any unknown frame/extension
       (W1-3, W5-11, W10-2..W10-8).

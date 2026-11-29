@@ -291,6 +291,27 @@ class ClauseFullChainDriverTest {
         }).assertTerminalWithNoEvents();
     }
 
+    // ---- W5-10a: a base replaces the shard's state -----------------------------------------------------------
+
+    @Test
+    @Tag("clause:W5-10a")
+    @Tag("clause:W8-4b")
+    void aVerifiedBaseIsDeliveredAsAReplacementEvenWhenTheTargetHasNoKeyInIt() throws Exception {
+        KeyPair key = StreamFixtures.ed25519();
+        Outcome o = run(key, inMemory(), withInitialSnapshot(), (conn, wid) -> {
+            created(key, conn, wid, EdgeFrame.Mode.SNAPSHOT_FIRST, 0);
+            for (EdgeFrame f : StreamFixtures.attestedWatchSnapshotFrames(key, wid, 0, 5, 5,
+                    StreamFixtures.entries("/other", "not-mine"), 16)) {
+                w(conn, f);
+            }
+            w(conn, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 0, 5, 6, 6, KEY, "tail")));
+        }, "tail");
+        assertEquals(2, o.events.size(), o.events.toString());
+        assertTrue(o.events.get(0).isBase() && o.events.get(0).changes().isEmpty() && o.events.get(0).s() == 5L,
+                "the base is delivered even though nothing of the target is in it");
+        assertEquals(WatchEvent.Kind.CHANGES, o.events.get(1).kind());
+    }
+
     // ---- W8-4b: the signed base ------------------------------------------------------------------------------
 
     @Test

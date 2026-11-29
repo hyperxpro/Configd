@@ -186,6 +186,40 @@ class EdgeWatchTest {
         }
     }
 
+    /**
+     * W5-10a on the trusted-edge path: the catch-up snapshot of a re-bootstrap is the target's whole state within
+     * the shard, so it reaches the application as a base that replaces what it held there - even an empty one, which
+     * is how a key deleted while the watch was behind the buffer stops living on in the application.
+     */
+    @Test
+    void aReBootstrapSnapshotIsDeliveredAsABaseEvenWhenEmpty() throws Exception {
+        try (MockEdgeServer server = MockEdgeServer.startPlaintext(conn -> {
+            long wid = ((EdgeFrame.WatchCreate) conn.readFrame()).watchId();
+            if (conn.index == 1) {
+                w(conn, new EdgeFrame.WatchCreated(wid, List.of(new EdgeFrame.ShardMode(0, 0, EdgeFrame.Mode.TAIL))));
+                w(conn, event(wid, 0, 1, "/k", "v1"));
+                w(conn, new EdgeFrame.WatchCanceled(wid, ErrorCode.GAP_UNRECOVERABLE, null, "cursor too old"));
+            } else {
+                w(conn, new EdgeFrame.WatchCreated(wid,
+                        List.of(new EdgeFrame.ShardMode(0, 5, EdgeFrame.Mode.SNAPSHOT_FIRST))));
+                for (EdgeFrame f : StreamFixtures.watchSnapshotFrames(wid, 0, 5, StreamFixtures.entries(), 8)) {
+                    w(conn, f);
+                }
+                conn.parkUntilClosed();
+            }
+        })) {
+            try (ConfigdEdgeClient client = ConfigdEdgeClient.open(trustedConfig(server.port()))) {
+                Watch watch = client.watch(WatchTarget.key("/k"), WatchOptions.defaults());
+                List<WatchEvent> got = collect(watch);
+                await("the base of the re-bootstrap is delivered", () -> got.size() >= 2);
+                assertFalse(got.get(0).isBase(), "the first event is a change");
+                WatchEvent base = got.get(1);
+                assertTrue(base.isBase() && base.s() == 5L && base.changes().isEmpty(),
+                        "an empty base replaces the shard: /k is gone - " + got);
+            }
+        }
+    }
+
     @Test
     void badSubscribeRejectIsPerWatchTerminalNoReconnect() throws Exception {
         try (MockEdgeServer server = MockEdgeServer.startPlaintext(conn -> {

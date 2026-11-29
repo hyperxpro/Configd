@@ -48,6 +48,8 @@ import static org.junit.jupiter.api.Assertions.fail;
  *       max(cursor, floor));</li>
  *   <li>every WATCH_CREATE sent while a re-bootstrap or a floor is pending asks for the base;</li>
  *   <li>a normal end only after the application's own close (a cancel-ack never ends the watch);</li>
+ *   <li>every base reaches the application as a {@link WatchEvent.Kind#BASE} replacement, every delta as
+ *       {@link WatchEvent.Kind#CHANGES};</li>
  *   <li>no WATCH_CREATE on a connection after the watch saw it go down;</li>
  *   <li>after an unreadable persisted cursor, nothing is persisted until every shard's position is known.</li>
  * </ol>
@@ -384,10 +386,17 @@ class FullChainWatchInterleavingTest {
                     assertTrue(cur.lastCreate().withInitialSnapshot(), where("base owed, base not requested"));
                 }
             }
-            // 8. never created on a connection the watch saw go down
+            // 8. bases are replacements, deltas are changes
+            for (WatchEvent e : h.events) {
+                boolean fromBase = e.changes().isEmpty()
+                        || e.changes().stream().anyMatch(ch -> !ch.isDelete()
+                        && new String(ch.value(), StandardCharsets.UTF_8).startsWith("b"));
+                assertEquals(fromBase, e.isBase(), where("event kind " + e));
+            }
+            // 9. never created on a connection the watch saw go down
             createsWhenDown.forEach((link, n) ->
                     assertEquals(n, creates(link), where("WATCH_CREATE on " + link + " after it went down")));
-            // 9. an unreadable cursor is never persisted over while the position is unknown
+            // 10. an unreadable cursor is never persisted over while the position is unknown
             if (h.watch.positionUnknown()) {
                 assertEquals(0, store.saves, where("persisted while the position is unknown"));
             }

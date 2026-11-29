@@ -128,6 +128,15 @@ for a snapshot, the server cancels the watch with no `oldest` vector; a driver r
 current state and re-creating the watch from its own last-held cursor vector. A per-shard `oldest`
 smart-resume payload is not built yet.
 
+**A snapshot reaches the application as a base: apply it as a replacement.** Whenever a watch starts a shard from a
+catch-up snapshot (an initial-state request, a catch-up after falling behind, or a re-bootstrap after a gap or a
+corrupt cursor file, including one that happens after a process restart), the Java client emits a `WatchEvent`
+whose `isBase()` is true. Its changes are the complete state of the watch's target within that shard; every key of
+the target the application holds from that shard and that is not listed has been deleted, including when the list
+is empty. Merging a base as ordinary upserts keeps deleted values alive. The events that delivered a key carry its
+shard (`gid`), and a key never changes shard, so an application that persists its own copy should persist each
+key's `gid` with it.
+
 **Shard reach depends on target kind.** A KEY watch resolves to exactly one shard; a PREFIX, FULL, or
 whole-chain target scatters to all shards and is authorized over the whole target (it requires the
 root-scope grant). `scope` itself carries no authorization isolation today - the gate, store keys, read
