@@ -5,7 +5,6 @@ import io.configd.client.edge.session.SignedChainVerifier;
 import io.configd.client.edge.session.WatchSession;
 import io.configd.distribution.wire.EdgeFrame;
 import io.configd.distribution.wire.WatchCursor;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -45,8 +44,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * and epoch high-water). Fix direction: put the topology epoch on {@link WatchEvent} and document that an application
  * whose state outlives the process ignores a base not newer, as {@code (epoch, s)}, than what it holds for the gid; or
  * let the application hand its own durable position back as the resume floor.
+ *
+ * <p><b>Fixed.</b> Every {@link WatchEvent} carries its topology epoch, and RFC 02 W5-10a / {@link WatchEvent} state
+ * the rule: an application whose state outlives the process persists, per shard, the {@code (topologyEpoch, s)} of
+ * the last event it applied and ignores a base of that shard below it. The modelled application below applies that
+ * documented rule (it persisted epoch 1 with its position); it is otherwise the application the finding described.
  */
-@Tag("verify7-finding")
 @Timeout(60)
 class Verify7CrashWindowRollbackFindingTest {
 
@@ -57,6 +60,7 @@ class Verify7CrashWindowRollbackFindingTest {
         // The application's own durable state: it applied shard 0 through S=5 before the crash.
         Map<String, String> app = new TreeMap<>(Map.of("/w/k", "v5"));
         long[] appPos = {5L};
+        long[] appEpoch = {1L};
         try (Loopback loop = new Loopback()) {
             WatchSession ws = new WatchSession(WatchTarget.prefix("/w/"), SignedChainVerifier.trustUnverified(),
                     Loopback.LIMITS, durable, "w", Optional.empty());
@@ -69,13 +73,15 @@ class Verify7CrashWindowRollbackFindingTest {
                 @Override
                 public void onNext(WatchEvent e) {
                     if (e.isBase()) {
+                        if (e.comparePosition(appEpoch[0], appPos[0]) < 0) {
+                            return; // the documented rule: a base below the position held for the shard is ignored
+                        }
                         app.clear(); // one shard: the base replaces everything held from it (W5-10a)
-                        appPos[0] = e.s();
-                    } else if (e.s() <= appPos[0]) {
-                        return; // the documented (gid, S) dedup of a redelivered change
-                    } else {
-                        appPos[0] = e.s();
+                    } else if (e.comparePosition(appEpoch[0], appPos[0]) <= 0) {
+                        return; // the documented (gid, position) dedup of a redelivered change
                     }
+                    appPos[0] = e.s();
+                    appEpoch[0] = e.topologyEpoch();
                     for (ConfigChange c : e.changes()) {
                         if (c.isDelete()) {
                             app.remove(c.key());

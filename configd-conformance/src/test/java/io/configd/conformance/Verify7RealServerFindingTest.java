@@ -39,7 +39,6 @@ import io.configd.store.ConfigSnapshot;
 import io.configd.store.HamtMap;
 import io.configd.store.VersionedValue;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -90,8 +89,11 @@ import static org.junit.jupiter.api.Assertions.fail;
  *       subscription adopts it, and the stream's {@code BASE @3} cannot remove {@code /k @40}, which epoch 2 does
  *       not hold. See {@code Verify7SubscriptionEpochBaseFindingTest}.</li>
  * </ul>
+ *
+ * <p><b>Fixed.</b> V7-1: a shared watch asks for its bases again on every reconnect (RFC 02 W8-6a). V7-6: every
+ * {@link ConfigChange} carries its topology epoch, and RFC 06 F6-6b states the base rule with it; the modelled
+ * application below applies that documented rule (it records each key's epoch with its version).
  */
-@Tag("verify7-finding")
 @Timeout(120)
 class Verify7RealServerFindingTest {
 
@@ -168,6 +170,7 @@ class Verify7RealServerFindingTest {
         cursors.save("sub:full", WatchCursor.of(1L, 0, 40L)); // persisted from epoch 1 before the restart
         Map<String, String> value = new TreeMap<>(Map.of("/k", "v"));
         Map<String, Long> version = new HashMap<>(Map.of("/k", 40L)); // the application's durable state
+        Map<String, Long> epochOf = new HashMap<>(Map.of("/k", 1L));
         try (ConfigdEdgeClient client = ConfigdEdgeClient.open(config(node.server.localPort(), node.key, cursors))) {
             Subscription sub = client.subscribeFullStore(SubscribeOptions.defaults());
             sub.subscribe(new Flow.Subscriber<>() {
@@ -180,14 +183,20 @@ class Verify7RealServerFindingTest {
                 public void onNext(ConfigChange c) {
                     synchronized (value) {
                         if (c.isBase()) {
-                            value.keySet().removeIf(k -> version.getOrDefault(k, 0L) < c.version());
+                            // The documented rule: a base at (e, s) drops every key from an older epoch, or from e
+                            // below s.
+                            value.keySet().removeIf(k -> c.comparePosition(epochOf.getOrDefault(k, 1L),
+                                    version.getOrDefault(k, 0L)) > 0);
                             version.keySet().retainAll(value.keySet());
+                            epochOf.keySet().retainAll(value.keySet());
                         } else if (c.isDelete()) {
                             value.remove(c.key());
                             version.remove(c.key());
+                            epochOf.remove(c.key());
                         } else {
                             value.put(c.key(), new String(c.value(), StandardCharsets.UTF_8));
                             version.put(c.key(), c.version());
+                            epochOf.put(c.key(), c.topologyEpoch());
                         }
                     }
                 }

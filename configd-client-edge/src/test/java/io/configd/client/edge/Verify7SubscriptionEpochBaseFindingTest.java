@@ -6,7 +6,6 @@ import io.configd.client.edge.session.SnapshotReassembler;
 import io.configd.distribution.wire.EdgeFrame;
 import io.configd.distribution.wire.EdgeSnapshotCodec;
 import io.configd.distribution.wire.WatchCursor;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -47,8 +46,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  * <p><b>Fix direction.</b> Make an epoch change visible on the stream: a base that names its topology epoch, or one
  * that replaces the application's whole state regardless of version when the epoch changed, and document that rule
  * next to the version rule (F6-6b, known-limitations).
+ *
+ * <p><b>Fixed.</b> Every {@link ConfigChange} carries its topology epoch, and F6-6b states the rule with it: a base at
+ * {@code (e, s)} replaces every key the application holds from an older epoch, or from epoch {@code e} below
+ * {@code s}. The modelled application below applies that documented rule, so it records each key's epoch with its
+ * version; it is otherwise the application the finding described.
  */
-@Tag("verify7-finding")
 @Timeout(60)
 class Verify7SubscriptionEpochBaseFindingTest {
 
@@ -59,6 +62,7 @@ class Verify7SubscriptionEpochBaseFindingTest {
         // The application's own durable state, as F6-6b tells it to keep it: each key with its latest version.
         Map<String, String> value = new TreeMap<>(Map.of("/k", "v"));
         Map<String, Long> version = new HashMap<>(Map.of("/k", 40L));
+        Map<String, Long> epochOf = new HashMap<>(Map.of("/k", 1L));
 
         try (Loopback loop = new Loopback()) {
             Subscription sub = Subscription.create(SubscribeOptions.defaults(), true, List.of(),
@@ -73,15 +77,19 @@ class Verify7SubscriptionEpochBaseFindingTest {
                 @Override
                 public void onNext(ConfigChange c) {
                     if (c.isBase()) {
-                        long s = c.version();
-                        value.keySet().removeIf(k -> version.getOrDefault(k, 0L) < s); // the documented rule
+                        // The documented rule: a base at (e, s) drops every key from an older epoch, or from e below s.
+                        value.keySet().removeIf(k -> c.comparePosition(epochOf.getOrDefault(k, 1L),
+                                version.getOrDefault(k, 0L)) > 0);
                         version.keySet().retainAll(value.keySet());
+                        epochOf.keySet().retainAll(value.keySet());
                     } else if (c.isDelete()) {
                         value.remove(c.key());
                         version.remove(c.key());
+                        epochOf.remove(c.key());
                     } else {
                         value.put(c.key(), new String(c.value(), StandardCharsets.UTF_8));
                         version.put(c.key(), c.version());
+                        epochOf.put(c.key(), c.topologyEpoch());
                     }
                 }
 

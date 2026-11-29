@@ -31,6 +31,20 @@ import java.util.concurrent.atomic.AtomicReference;
  * <p>A <b>full_chain_verify</b> watch (RFC 02 W8-4a / W8-4b / W8-4c) is delegated wholesale to
  * {@link FullChainWatch}: an explicit, fail-closed state machine on its own serial event loop, to which every
  * callback here only enqueues. The rest of this class is the trusted-edge watch, driven on the reader thread.
+ *
+ * <p>What the trusted-edge watch holds for an application that has not taken it yet is bounded in events (4096) and
+ * in bytes: the smaller of {@link io.configd.client.HostileServerLimits#maxSnapshotTotalBytes()} and 64 MiB
+ * ({@code FullChainWatch.BACKLOG_BYTES_CEILING}), the bound a full_chain_verify watch applies to its own delivery
+ * backlog. Past either bound {@link #wantsMoreFrames()} parks the reader, so the server's slow-consumer ladder demotes
+ * the watch instead of the client buffering without limit (RFC 02 W5-10). Nothing is dropped: the reader resumes once
+ * the application takes events again. A single event larger than the byte bound (a large base) is still delivered;
+ * the reader parks after it.
+ *
+ * <p>A watch that shares its connection has no resume of its own (RFC 02 W8-6a), so on every reconnect after it was
+ * created it asks for its bases again ({@code with_initial_snapshot}), keeping each shard's position as a floor and
+ * keeping its cursor until the bases land, exactly as a dedicated watch's re-bootstrap does (W3-4a). A commit made
+ * while the connection was down, a delete included, therefore reaches the application through the base that
+ * replaces its shard.
  */
 public final class WatchSession implements SessionAwareHandler, Flow.Publisher<WatchEvent> {
 
@@ -39,6 +53,8 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
 
     private final WatchTarget target;
     private final io.configd.client.HostileServerLimits limits;
+    /** The most bytes of events held for the application before the reader parks (see the class comment). */
+    private final long deliveryBytesCap;
     private final CursorStore cursorStore;
     private final String cursorKey;
     /** Non-null iff this is a full_chain_verify watch; then none of the fields below is used. */
@@ -94,14 +110,18 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
             new java.util.concurrent.LinkedBlockingQueue<>();
     /** The last emitted event the application has not taken yet; the cursor to persist rides on it. */
     private Pending undeliveredTail; // guarded by deliverLock
+    /** The bytes of the events in {@link #buffer} and {@link #blockingQueue} together. Guarded by deliverLock. */
+    private long bufferedBytes;
 
     /** An emitted event, and the position to persist once the application has it (null: none of its own). */
     private static final class Pending {
         final WatchEvent event;
+        final long bytes;
         WatchCursor after;
 
-        Pending(WatchEvent event) {
+        Pending(WatchEvent event, long bytes) {
             this.event = event;
+            this.bytes = bytes;
         }
     }
 
@@ -113,6 +133,7 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
         this.cursorStore = cursorStore;
         this.cursorKey = cursorKey;
         this.demand = Long.MAX_VALUE; // unbounded until a reactive subscriber takes control
+        this.deliveryBytesCap = Math.min(limits.maxSnapshotTotalBytes(), FullChainWatch.BACKLOG_BYTES_CEILING);
         if (target.fullChainVerify()) {
             this.fullChain = new FullChainWatch(target, verifier, limits, cursorStore, cursorKey, resumeFrom,
                     SerialLane.VIRTUAL_THREADS);
@@ -179,6 +200,7 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
         Pending p = blockingQueue.poll(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
         if (p != null) {
             synchronized (deliverLock) {
+                bufferedBytes -= p.bytes;
                 handedOver(p);
             }
         }
@@ -244,8 +266,9 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
     }
 
     /**
-     * Switches this watch to shared-connection mode: it (re)starts from-now on every (re)connect (no independent
-     * resume on a shared drain) and routes its own terminals to {@code perWatchTerminator} — which
+     * Switches this watch to shared-connection mode: it has no independent resume on a shared drain, so a watch not
+     * created yet starts from-now, and one already created asks for its bases again on every reconnect (see the class
+     * comment), and it routes its own terminals to {@code perWatchTerminator} — which
      * ends only this watch and leaves the connection + sibling watches alive — instead of failing the
      * whole connection.
      */
@@ -411,15 +434,15 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
             // A shard at position 0 is resumed by asking for its base: on the wire a 0 component means from-now
             // (W3-4), which would skip the shard's first commits if one landed while the watch was away. A
             // from-now watch has no component at all until WATCH_CREATED, so it stays from-now only until then.
+            // A shared watch cannot resume any position (the drain's first watch positions it, W8-6a), so once it
+            // holds one, every reconnect asks for its bases.
             rebootstrap = forceRebootstrap || owedFrom != null
-                    || (!resetCursorOnConnect && cursor.containsValue(0L));
+                    || (resetCursorOnConnect ? !cursor.isEmpty() : cursor.containsValue(0L));
             if (rebootstrap) {
                 // Re-bootstrap: drop the cursor, ask for a fresh snapshot + tail (the watch-plane-native recovery).
                 // The position held until now stays published and persisted until the bases land.
                 forceRebootstrap = false;
                 owe();
-            }
-            if (rebootstrap || resetCursorOnConnect) {
                 cursor.forEach((g, s) -> floors.merge(g, s, Math::max));
                 cursor.clear();
             }
@@ -429,8 +452,7 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
             resume = WatchCursor.fromNow(topologyEpoch);
             flags |= EdgeFrame.WATCH_FLAG_WITH_INITIAL_SNAPSHOT;
         } else if (resetCursorOnConnect) {
-            // A shared-connection watch has no independent resume: always (re)start from-now, honoring
-            // the target's own flags (e.g. WITH_INITIAL_SNAPSHOT).
+            // A shared watch not created yet: from-now, honoring the target's own flags (e.g. WITH_INITIAL_SNAPSHOT).
             resume = WatchCursor.fromNow(topologyEpoch);
         } else {
             resume = buildCursor();
@@ -610,9 +632,11 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
             return fullChain.wantsMoreFrames();
         }
         // Park the reader (→ the server's slow-consumer governor demotes us) when the consumer, reactive or
-        // blocking, has fallen a full buffer behind. Only one of the two queues is populated at a time.
+        // blocking, has fallen a full buffer behind, in events or in bytes. Only one of the two queues is populated at
+        // a time.
         synchronized (deliverLock) {
-            return buffer.size() < DELIVERY_BUFFER_CAP && blockingQueue.size() < DELIVERY_BUFFER_CAP;
+            return buffer.size() < DELIVERY_BUFFER_CAP && blockingQueue.size() < DELIVERY_BUFFER_CAP
+                    && bufferedBytes < deliveryBytesCap;
         }
     }
 
@@ -643,7 +667,8 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
                 }
                 // A SNAPSHOT_FIRST shard will be caught up by a WATCH_SNAPSHOT_* substream. Asked for its base, a
                 // shard is served TAIL at 0 only when it holds no data, so that empty state at 0 is its base. A
-                // shard served TAIL at a later position rides a drain another watch positioned and gets no base.
+                // shard served TAIL at a later position (which a server never answers a base request with, W8-6a)
+                // gets no base; its floor still keeps the application from moving back.
                 if (sm.mode() == EdgeFrame.Mode.SNAPSHOT_FIRST) {
                     owedGids.add(sm.gid());
                 } else if (sm.latestSeq() == 0L && held == 0L) {
@@ -664,8 +689,10 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
             failConnection(lagging(behind));
             return;
         }
+        // At the epoch the watch now holds, so an empty base for a shard a reshard dropped is above the old epoch's
+        // position of that shard, which an application that ignores an older base still applies.
         for (int gid : emptyShards) {
-            emit(WatchEvent.base(gid, 0L, 0L, List.of()));
+            emit(WatchEvent.base(gid, 0L, 0L, List.of(), topologyEpoch), FullChainWatch.EVENT_OVERHEAD);
         }
         baseLanded(null); // before awaitCreated returns, so Watch.cursor() already names the covered shards
         if (!created.isDone()) {
@@ -692,19 +719,28 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
             return; // at-least-once dedup by (gid, S)
         }
         cursor.put(we.gid(), we.s());
+        long epoch = topologyEpoch;
         List<ConfigChange> changes = new ArrayList<>(we.changes().size());
+        long bytes = FullChainWatch.EVENT_OVERHEAD;
         for (EdgeFrame.WatchChange ch : we.changes()) {
+            bytes += FullChainWatch.changeBytes(ch.key(), ch.isDelete() ? null : ch.value());
             changes.add(ch.isDelete()
-                    ? ConfigChange.delete(ch.key(), we.s())
-                    : ConfigChange.put(ch.key(), ch.value(), we.s()));
+                    ? ConfigChange.delete(ch.key(), we.s(), epoch)
+                    : ConfigChange.put(ch.key(), ch.value(), we.s(), epoch));
         }
-        emit(new WatchEvent(we.gid(), we.s(), we.commitTs(), changes));
+        emit(new WatchEvent(we.gid(), we.s(), we.commitTs(), changes, WatchEvent.Kind.CHANGES, epoch), bytes);
         ackAndPersist();
     }
 
     private void handleWatchProgress(EdgeFrame.WatchProgress wp) {
-        for (WatchCursor.Component c : wp.cursor().components()) {
-            cursor.merge(c.gid(), c.s(), Math::max); // advance idle components; never regress
+        synchronized (deliverLock) {
+            for (WatchCursor.Component c : wp.cursor().components()) {
+                // A shard whose base is still owed has no position of its own until the base lands (W6-1, W5-10):
+                // a bookmark there would name state the application has not been handed.
+                if (!owedGids.contains(c.gid())) {
+                    cursor.merge(c.gid(), c.s(), Math::max); // advance idle components; never regress
+                }
+            }
         }
         ackAndPersist();
     }
@@ -727,11 +763,16 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
         // The snapshot is prefix-filtered to the target, so it is the target's whole state within the shard: hand it
         // over as a base that replaces what the application held there, even when empty, so a key deleted while the
         // watch was behind (or across a restart) does not live on (W5-10a). Then resume tailing.
+        long epoch = topologyEpoch;
         List<ConfigChange> puts = new ArrayList<>();
-        snapshot.data().forEach((key, vv) -> puts.add(ConfigChange.put(key, vv.valueUnsafe(), seq)));
+        long[] bytes = {FullChainWatch.EVENT_OVERHEAD};
+        snapshot.data().forEach((key, vv) -> {
+            puts.add(ConfigChange.put(key, vv.valueUnsafe(), seq, epoch));
+            bytes[0] += FullChainWatch.changeBytes(key, vv.valueUnsafe());
+        });
         floors.remove(e.gid());
         cursor.put(e.gid(), seq);
-        emit(WatchEvent.base(e.gid(), seq, 0L, puts));
+        emit(WatchEvent.base(e.gid(), seq, 0L, puts, epoch), bytes[0]);
         sendAck();
         baseLanded(e.gid());
     }
@@ -740,12 +781,14 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
         return catchUp.computeIfAbsent(gid, g -> new SnapshotReassembler(limits));
     }
 
-    private void emit(WatchEvent event) {
+    /** Hands {@code event}, holding about {@code bytes} bytes, to the application (or queues it for it). */
+    private void emit(WatchEvent event, long bytes) {
         synchronized (deliverLock) {
             if (closed.get()) {
                 return; // the watch ended (and the end may already be visible): nothing is emitted after it
             }
-            Pending p = new Pending(event);
+            Pending p = new Pending(event, bytes);
+            bufferedBytes += bytes;
             undeliveredTail = p;
             if (subscriber.get() == null) {
                 blockingQueue.offer(p); // blocking-facade mode; bounded via wantsMoreFrames
@@ -768,6 +811,7 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
             try {
                 while (!cancelled && demand > 0 && !buffer.isEmpty()) {
                     Pending p = buffer.pollFirst();
+                    bufferedBytes -= p.bytes;
                     demand--;
                     try {
                         sub.onNext(p.event);
@@ -847,16 +891,24 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
         }
     }
 
-    /** What may be published and persisted: the live cursor, or while a re-bootstrap is pending, what it owes. */
+    /**
+     * Under deliverLock. What may be published and persisted: the live cursor, or while a re-bootstrap is pending,
+     * what it owes. A shard whose base is still owed on this connection is at 0 there whatever the live cursor says,
+     * since the application holds nothing of it yet (W6-1), and a resume from 0 asks for its base again (W3-4a).
+     */
     private WatchCursor publishable() {
+        Map<Integer, Long> live = new java.util.HashMap<>(cursor);
+        for (Integer gid : owedGids) {
+            live.replace(gid, 0L);
+        }
         WatchCursor owed = owedFrom;
         if (owed == null) {
-            return buildCursor();
+            return sorted(live, topologyEpoch);
         }
         if (owed.topologyEpoch() != topologyEpoch) {
             return owed;
         }
-        Map<Integer, Long> merged = new java.util.HashMap<>(cursor);
+        Map<Integer, Long> merged = live;
         for (WatchCursor.Component c : owed.components()) {
             merged.merge(c.gid(), c.s(), Math::max);
         }

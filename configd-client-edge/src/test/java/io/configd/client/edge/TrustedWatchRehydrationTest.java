@@ -328,7 +328,7 @@ class TrustedWatchRehydrationTest {
             EdgeFrame.WatchCreate create = b.next(EdgeFrame.WatchCreate.class);
             ws.onFrame(b.conn, new EdgeFrame.WatchCreated(create.watchId(), List.of(
                     new EdgeFrame.ShardMode(0, 9, EdgeFrame.Mode.SNAPSHOT_FIRST))));
-            assertEquals(List.of("WatchEvent[gid=1, s=0, base, changes=0]"),
+            assertEquals(List.of("WatchEvent[gid=1, s=0, base, topologyEpoch=2, changes=0]"),
                     got.stream().map(WatchEvent::toString).toList(), "shard 1 of epoch 1 is replaced first");
             assertEquals(1L, store.load("w").orElseThrow().topologyEpoch(),
                     "until epoch 2's bases land, the epoch-1 position stays persisted");
