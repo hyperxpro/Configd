@@ -22,6 +22,8 @@ import com.azure.security.keyvault.keys.cryptography.CryptographyClientBuilder;
 import com.azure.security.keyvault.keys.cryptography.CryptographyServiceVersion;
 import com.azure.security.keyvault.keys.cryptography.models.KeyWrapAlgorithm;
 import com.azure.security.keyvault.keys.cryptography.models.UnwrapResult;
+import com.azure.security.keyvault.keys.cryptography.models.SignResult;
+import com.azure.security.keyvault.keys.cryptography.models.SignatureAlgorithm;
 import com.azure.security.keyvault.keys.cryptography.models.WrapResult;
 import com.azure.security.keyvault.keys.models.KeyType;
 import com.azure.security.keyvault.keys.models.KeyVaultKey;
@@ -30,6 +32,7 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 import java.io.IOException;
+import java.math.BigInteger;
 import java.net.ConnectException;
 import java.net.NoRouteToHostException;
 import java.net.SocketTimeoutException;
@@ -38,6 +41,9 @@ import java.net.http.HttpTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyFactory;
+import java.security.interfaces.RSAPublicKey;
+import java.security.spec.RSAPublicKeySpec;
 import java.time.OffsetDateTime;
 import java.util.Arrays;
 import java.util.Map;
@@ -193,6 +199,60 @@ final class AzureKeyVaultClient implements AutoCloseable {
         });
     }
 
+    /**
+     * A PS256 signature over {@code digest} by the private half of exactly {@code kid} (Key Vault sign; the
+     * keys/sign permission). The signature is what makes a carrier unforgeable from the public key alone.
+     */
+    byte[] sign(KeyVaultKeyId kid, byte[] digest) {
+        return call("sign", () -> {
+            stage = "sign";
+            SignResult r = crypto(kid).sign(SignatureAlgorithm.PS256, digest, Context.NONE);
+            KeyVaultKeyId reported = reported("sign", r.getKeyId());
+            if (!reported.sameVersion(kid)) {
+                throw new AzureKeyVaultException("Key Vault sign reports another key version than the one the request"
+                        + " named (" + kid + "): refusing to persist it");
+            }
+            byte[] sig = r.getSignature();
+            if (sig == null || sig.length < SealedCarrier.MIN_RSA_BYTES || sig.length > SealedCarrier.MAX_RSA_BYTES) {
+                throw new AzureKeyVaultException("Key Vault sign returned " + (sig == null ? "no" : "a " + sig.length
+                        + "-byte") + " signature; PS256 under a 2048-4096-bit key returns "
+                        + SealedCarrier.MIN_RSA_BYTES + ".." + SealedCarrier.MAX_RSA_BYTES + " bytes");
+            }
+            return sig;
+        });
+    }
+
+    /**
+     * The public half of exactly {@code kid}, as Key Vault reports it over the authenticated channel (keys/read). An
+     * unseal verifies the carrier's signature with it before anything is unwrapped.
+     */
+    RSAPublicKey publicKey(KeyVaultKeyId kid) {
+        return call("getKey", () -> {
+            stage = "getKey";
+            KeyVaultKey key = crypto(kid).getKey();
+            KeyVaultKeyId reported = reported("getKey", key.getId());
+            if (!reported.sameVersion(kid)) {
+                throw new AzureKeyVaultException("Key Vault getKey reports another key version than the carrier names ("
+                        + kid + ")");
+            }
+            KeyType kty = key.getKeyType();
+            if (!KeyType.RSA.equals(kty) && !KeyType.RSA_HSM.equals(kty)) {
+                throw new AzureKeyVaultException("the key " + kid + " is not an RSA key (RSA or RSA-HSM)");
+            }
+            byte[] n = key.getKey() == null ? null : key.getKey().getN();
+            byte[] e = key.getKey() == null ? null : key.getKey().getE();
+            if (n == null || e == null || n.length < SealedCarrier.MIN_RSA_BYTES - 1) {
+                throw new AzureKeyVaultException("Key Vault getKey returned no usable RSA public key for " + kid);
+            }
+            try {
+                return (RSAPublicKey) KeyFactory.getInstance("RSA").generatePublic(
+                        new RSAPublicKeySpec(new BigInteger(1, n), new BigInteger(1, e)));
+            } catch (java.security.GeneralSecurityException ex) {
+                throw new AzureKeyVaultException("Key Vault getKey returned a malformed RSA public key for " + kid);
+            }
+        });
+    }
+
     /** The configured key's current version, which must be an enabled RSA key. Needs the keys/read permission. */
     private KeyVaultKeyId currentVersion() {
         KeyVaultKey key = crypto(cfg.keyId()).getKey();
@@ -318,12 +378,13 @@ final class AzureKeyVaultClient implements AutoCloseable {
         return switch (status) {
             case 401 -> "rejected the request's credentials (an access token that is missing, expired, or issued"
                     + " for another tenant or audience) - check the identity in the credential chain";
-            case 403 -> "denied keys/" + (api.equals("getKey") ? "get" : api) + " to this identity: it needs the Key Vault Crypto Service Encryption"
-                    + " User role (keys read, wrap and unwrap) on the key, or the vault's firewall or private-link"
-                    + " rules refuse this node, or the key version is disabled";
+            case 403 -> "denied keys/" + (api.equals("getKey") ? "get" : api) + " to this identity: it needs keys"
+                    + " read, wrap, unwrap and sign on the key (Key Vault Crypto User, or a custom role with exactly"
+                    + " those data actions), or the vault's firewall or private-link rules refuse this node, or the"
+                    + " key version is disabled";
             case 404 -> "has no such key or key version - check " + keyHint + "; a carrier's version must still exist";
-            case 400 -> "rejected the request as invalid - the key must be an RSA key whose key_ops allow wrapKey and"
-                    + " unwrapKey; for an unseal, a tampered wrapped key is also refused this way";
+            case 400 -> "rejected the request as invalid - the key must be an RSA key whose key_ops allow wrapKey,"
+                    + " unwrapKey and sign; for an unseal, a tampered wrapped key is also refused this way";
             case 409 -> "reported a conflict";
             case 429 -> "is throttling this identity's requests";
             default -> status >= 500 ? "reported an internal error (an emulator also reports a failed unwrap this"
@@ -515,6 +576,7 @@ final class AzureKeyVaultClient implements AutoCloseable {
             CryptographyClient c = builder(kid, token, canned, true).buildClient();
             c.wrapKey(ALGORITHM, new byte[SealedCarrier.KEY_BYTES], Context.NONE);
             c.unwrapKey(ALGORITHM, new byte[SealedCarrier.MIN_WRAPPED_BYTES], Context.NONE);
+            c.sign(SignatureAlgorithm.PS256, new byte[32], Context.NONE);
             Thread.ofVirtual().start(() -> { }).join();
         } catch (RuntimeException ignored) {
             // a colder first call is the only consequence
@@ -580,6 +642,8 @@ final class AzureKeyVaultClient implements AutoCloseable {
             String body;
             if (path.endsWith("/wrapkey")) {
                 body = "{\"kid\":\"" + kid + "\",\"value\":\"" + b64url(SealedCarrier.MIN_WRAPPED_BYTES) + "\"}";
+            } else if (path.endsWith("/sign")) {
+                body = "{\"kid\":\"" + kid + "\",\"value\":\"" + b64url(SealedCarrier.MIN_RSA_BYTES) + "\"}";
             } else if (path.endsWith("/unwrapkey")) {
                 body = "{\"kid\":\"" + kid + "\",\"value\":\"" + b64url(SealedCarrier.KEY_BYTES) + "\"}";
             } else {
