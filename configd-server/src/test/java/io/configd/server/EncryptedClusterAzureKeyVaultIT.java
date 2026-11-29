@@ -162,14 +162,15 @@ final class EncryptedClusterAzureKeyVaultIT {
         caBundle = tlsDir.resolve("ca-bundle.pem");
         Files.writeString(caBundle, bundle);
 
-        // Lowkey maps wrapKey/unwrapKey onto its encrypt/decrypt operations, so its key needs all four.
+        // The provider wraps, unwraps and signs (PS256) with the key; Lowkey maps wrap/unwrap onto its encrypt/decrypt,
+        // so its key needs those operations too.
         String vault = "https://localhost:" + lowkey.getMappedPort(8443);
         HttpClient http = HttpClient.newBuilder().sslContext(admin).proxy(HttpClient.Builder.NO_PROXY).build();
         HttpResponse<String> created = http.send(HttpRequest.newBuilder(URI.create(vault + "/keys/" + KEY
                         + "/create?api-version=7.6")).header("Authorization", "Bearer setup")
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString("{\"kty\":\"RSA\",\"key_size\":2048,"
-                        + "\"key_ops\":[\"wrapKey\",\"unwrapKey\",\"encrypt\",\"decrypt\"]}")).build(),
+                        + "\"key_ops\":[\"wrapKey\",\"unwrapKey\",\"sign\",\"verify\",\"encrypt\",\"decrypt\"]}")).build(),
                 HttpResponse.BodyHandlers.ofString());
         assertEquals(200, created.statusCode(), "Lowkey key creation failed: " + created.body());
         Matcher kid = KID.matcher(created.body());

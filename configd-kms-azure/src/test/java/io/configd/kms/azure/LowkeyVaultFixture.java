@@ -130,7 +130,7 @@ final class LowkeyVaultFixture implements AutoCloseable {
     /** Creates an RSA key and returns its unversioned identifier. */
     String createKey(String name) throws IOException, InterruptedException {
         post("/keys/" + name + "/create", "{\"kty\":\"RSA\",\"key_size\":2048,"
-                + "\"key_ops\":[\"wrapKey\",\"unwrapKey\",\"encrypt\",\"decrypt\"]}");
+                + "\"key_ops\":[\"wrapKey\",\"unwrapKey\",\"sign\",\"verify\",\"encrypt\",\"decrypt\"]}");
         return vault + "/keys/" + name;
     }
 
