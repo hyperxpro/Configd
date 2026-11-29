@@ -17,9 +17,10 @@ import java.util.List;
  *       failure up to {@link EdgeStreamClient#MAX_BACKOFF_MS}, +/-50% full jitter). Metric:
  *       {@code edge_reconnects_total}.</li>
  *   <li>{@code edge.heartbeat.silenceFactor} ({@code --heartbeat-silence-factor}, default
- *       {@value #DEFAULT_HEARTBEAT_SILENCE_FACTOR}): reconnect after this many missed
- *       heartbeat intervals (silenceFactor * heartbeatMs, heartbeat cadence is the
- *       server's {@code edge.fanout.heartbeatMs} = 250 ms). Metric:
+ *       {@value #DEFAULT_HEARTBEAT_SILENCE_FACTOR}): reconnect after this many heartbeat
+ *       intervals (silenceFactor * heartbeatMs, heartbeat cadence is the server's
+ *       {@code edge.fanout.heartbeatMs} = 250 ms) with no frame of any type from the server;
+ *       a server streaming NOTIFY frames sends no HEARTBEAT (RFC 06 F6-8). Metric:
  *       {@code edge_reconnects_total} (reason visible in the structured log).</li>
  *   <li>{@code edge.poisonpill.maxRetries} ({@code --poison-max-retries}, default
  *       {@value #DEFAULT_POISON_MAX_RETRIES}): bounded apply-failure retries per seq before

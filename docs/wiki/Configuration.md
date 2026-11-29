@@ -60,7 +60,7 @@ item, not tuning.
 | `--verify-key <path>` | none | Ed25519 public key (SPKI DER); when set, every delta must verify (S) |
 | `--subscribe-prefix <prefix>` (repeatable) | full store | Edge-side storage filter |
 | `--reconnect-backoff-ms <long>` | `100` | Base reconnect backoff |
-| `--heartbeat-silence-factor <int>` | `8` | Missed-heartbeat count that triggers reconnect |
+| `--heartbeat-silence-factor <int>` | `8` | Reconnect after this many 250 ms heartbeat intervals with no frame of any type from the server |
 | `--poison-max-retries <int>` | `3` | Apply-failure retries before terminal exit |
 
 ## Storage and durability

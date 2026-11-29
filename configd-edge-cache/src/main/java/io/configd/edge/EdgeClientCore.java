@@ -23,7 +23,7 @@ import java.util.Objects;
  * {@code FanOutSessionCore}). Owns ALL protocol handling for one fan-out connection:
  * frame decode-effects, the signed-chain apply, snapshot reassembly + cutover, the
  * covered-frontier staleness measure, periodic cursor acknowledgement, and reconnect
- * directives on heartbeat silence. It is:
+ * directives on server silence. It is:
  * <ul>
  *   <li><b>transport-free</b> - no socket, TLS, or {@code java.net} type appears here; the
  *       only boundary is the {@link FrameSink} (outbound) and the {@link ConnectionDirective}
@@ -75,7 +75,7 @@ import java.util.Objects;
  *
  * <h2>{@link #tick(long)}</h2>
  * Periodic {@code CURSOR_ACK} if the cursor advanced since the last ack; staleness state is
- * available via {@link #stalenessState()}; on heartbeat silence longer than
+ * available via {@link #stalenessState()}; when no frame of any type has arrived for longer than
  * {@code silenceFactor x heartbeatMs} a {@link ConnectionDirective.ReconnectNextEndpoint}
  * is queued carrying the resume cursor (the shell/sim reconnects to the next endpoint).
  */
@@ -187,8 +187,8 @@ public final class EdgeClientCore {
     /** Cursor lag from the most recent heartbeat ({@code latestSeq - cursor}, clamped >= 0). */
     private long cursorLag;
 
-    /** Wall time (injected clock) of the last heartbeat received, -1 until first. */
-    private long lastHeartbeatAtMillis = -1L;
+    /** Wall time (injected clock) of the last frame received on this connection, -1 until the first. */
+    private long lastFrameAtMillis = -1L;
 
     /** Server-chosen subscription mode from SUBSCRIBE_OK; null until subscribed. */
     private EdgeFrame.Mode mode;
@@ -380,6 +380,7 @@ public final class EdgeClientCore {
             // Applying anything further could mask the wedge the terminal directive reports.
             return;
         }
+        lastFrameAtMillis = clock.currentTimeMillis();
         switch (frame) {
             case EdgeFrame.SubscribeOk ok -> onSubscribeOk(ok);
             case EdgeFrame.Notify n -> onNotify(n);
@@ -632,7 +633,6 @@ public final class EdgeClientCore {
     private void onHeartbeat(EdgeFrame.Heartbeat h) {
         heartbeatsObserved++;
         lastHeartbeatLatestSeq = h.latestSeq();
-        lastHeartbeatAtMillis = clock.currentTimeMillis();
         if (filtered) {
             // On a filtered stream latestSeq is the server's DRAINED-THROUGH covered-S (not the
             // buffer tip): everything matching this edge's prefixes through it has been delivered
@@ -676,7 +676,7 @@ public final class EdgeClientCore {
 
     /**
      * Periodic maintenance: re-ack the cursor if it advanced since the last ack, and emit a
-     * reconnect directive if the server has gone silent (no heartbeat for
+     * reconnect directive if the server has gone silent (no frame of any type for
      * {@code silenceFactor x heartbeatMs}). Staleness state is computed lazily on read
      * ({@link #stalenessState()} / {@link #stalenessMs()}) against the injected clock, so
      * {@code tick} need not recompute it.
@@ -694,12 +694,14 @@ public final class EdgeClientCore {
             ackCursor();
         }
 
-        // Heartbeat-silence reconnect: only once we have seen a heartbeat (a never-connected
-        // session is the shell's connect concern, not a silence reconnect).
-        if (!reconnectPending && lastHeartbeatAtMillis >= 0) {
-            long silentFor = nowMillis - lastHeartbeatAtMillis;
+        // Server-silence reconnect. Every frame proves the server alive, not only HEARTBEAT: the
+        // server sends a HEARTBEAT only when the session has sent nothing else for heartbeatMs, so
+        // a NOTIFY stream under sustained writes carries none (RFC 06 F6-8). Armed by the
+        // connection's first frame; before it, connecting is the shell's concern.
+        if (!reconnectPending && lastFrameAtMillis >= 0) {
+            long silentFor = nowMillis - lastFrameAtMillis;
             if (silentFor > silenceFactor * heartbeatMs) {
-                queueReconnect(cursor, "heartbeat-silence:" + silentFor + "ms");
+                queueReconnect(cursor, "server-silence:" + silentFor + "ms");
             }
         }
 
@@ -755,7 +757,7 @@ public final class EdgeClientCore {
      */
     public void onReconnected() {
         reconnectPending = false;
-        lastHeartbeatAtMillis = -1L; // fresh connection: silence window restarts after first hb
+        lastFrameAtMillis = -1L; // fresh connection: the silence window restarts at its first frame
         // A snapshot owed by the PREVIOUS session died with it; the new session decides anew.
         snapshotExpected = false;
         // Re-baseline the DISCONNECTED entry detector to the state at reconnect, so an
