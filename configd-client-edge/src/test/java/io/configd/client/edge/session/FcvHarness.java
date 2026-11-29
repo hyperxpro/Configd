@@ -64,16 +64,32 @@ final class FcvHarness {
     }
 
     FcvHarness(KeyPair key, String cursorKey, CursorStore cursors, EpochStore epochs, HostileServerLimits limits) {
+        this(key, cursorKey, cursors, epochs, limits, WatchTarget.key(KEY).with(WatchTarget.Flag.FULL_CHAIN_VERIFY),
+                null, Long.MAX_VALUE);
+    }
+
+    /** The subscriber's subscription, so a test that started with no demand can grant it later. */
+    volatile Flow.Subscription subscription;
+
+    /**
+     * The general form: any full_chain_verify {@code target}, a {@code minter} for watch_ids ({@code null}: the
+     * harness counter from 1000), and the subscriber's {@code initialDemand} (0: it requests nothing).
+     */
+    FcvHarness(KeyPair key, String cursorKey, CursorStore cursors, EpochStore epochs, HostileServerLimits limits,
+               WatchTarget target, java.util.function.LongSupplier minter, long initialDemand) {
         this.key = key;
         this.cursors = cursors;
         this.epochs = epochs;
-        this.watch = new FullChainWatch(WatchTarget.key(KEY).with(WatchTarget.Flag.FULL_CHAIN_VERIFY),
+        this.watch = new FullChainWatch(target,
                 SignedChainVerifier.verifying(key.getPublic(), epochs), limits, cursors,
-                cursorKey, Optional.empty(), exec, () -> nextWatchId++);
+                cursorKey, Optional.empty(), exec, minter != null ? minter : () -> nextWatchId++);
         watch.subscribe(new Flow.Subscriber<>() {
             @Override
             public void onSubscribe(Flow.Subscription s) {
-                s.request(Long.MAX_VALUE);
+                subscription = s;
+                if (initialDemand > 0) {
+                    s.request(initialDemand);
+                }
             }
 
             @Override
