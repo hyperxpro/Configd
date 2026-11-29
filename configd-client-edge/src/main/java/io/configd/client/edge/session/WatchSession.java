@@ -57,6 +57,20 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
 
     private final ConcurrentHashMap<Integer, Long> cursor = new ConcurrentHashMap<>();
     private final Map<Integer, SnapshotReassembler> catchUp = new ConcurrentHashMap<>();
+    /** The topology epoch the cursor belongs to: the start cursor's, or the one a STALE_TOPOLOGY named. */
+    private volatile long topologyEpoch = WatchCursor.INITIAL_TOPOLOGY_EPOCH;
+    /**
+     * While a re-bootstrap is pending: the position held before it, which is what is published and persisted
+     * until every shard's base has landed, so neither Watch.cursor() nor a restart ever resumes from-now past it.
+     * It survives reconnects that end before the bases arrive. Guarded by deliverLock.
+     */
+    private WatchCursor owedFrom;
+    /** The shards of the current re-bootstrap connection whose base has not landed yet. Guarded by deliverLock. */
+    private final java.util.Set<Integer> owedGids = new java.util.HashSet<>();
+    /** The current connection's WATCH_CREATE asked for the base of every shard. */
+    private volatile boolean baseRequested;
+    /** What the application has been handed: the last position released after delivery (W6-1). */
+    private volatile WatchCursor publishedCursor = WatchCursor.fromNow();
 
     private final java.util.concurrent.CompletableFuture<Void> created = new java.util.concurrent.CompletableFuture<>();
     private final java.util.concurrent.CompletableFuture<Void> watchTerminal = new java.util.concurrent.CompletableFuture<>();
@@ -66,11 +80,23 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
 
     private final AtomicReference<Flow.Subscriber<? super WatchEvent>> subscriber = new AtomicReference<>();
     private final Object deliverLock = new Object();
-    private final ArrayDeque<WatchEvent> buffer = new ArrayDeque<>();
+    private final ArrayDeque<Pending> buffer = new ArrayDeque<>();
     private long demand;       // guarded by deliverLock
     private boolean cancelled; // guarded by deliverLock
-    private final java.util.concurrent.LinkedBlockingQueue<WatchEvent> blockingQueue =
+    private final java.util.concurrent.LinkedBlockingQueue<Pending> blockingQueue =
             new java.util.concurrent.LinkedBlockingQueue<>();
+    /** The last emitted event the application has not taken yet; the cursor to persist rides on it. */
+    private Pending undeliveredTail; // guarded by deliverLock
+
+    /** An emitted event, and the position to persist once the application has it (null: none of its own). */
+    private static final class Pending {
+        final WatchEvent event;
+        WatchCursor after;
+
+        Pending(WatchEvent event) {
+            this.event = event;
+        }
+    }
 
     public WatchSession(WatchTarget target, SignedChainVerifier verifier,
                         io.configd.client.HostileServerLimits limits,
@@ -108,11 +134,17 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
         for (WatchCursor.Component c : start.components()) {
             cursor.put(c.gid(), c.s());
         }
+        topologyEpoch = start.topologyEpoch();
+        publishedCursor = start;
     }
 
-    /** The current live cursor vector (a snapshot). */
+    /**
+     * The position the application holds: what was last persisted (or would have been, without a persistence
+     * key) once the application had every event before it. While a re-bootstrap is pending it is the position held
+     * before it, and a shard known to be at 0 appears as 0, so a resume from it never skips a commit.
+     */
     public WatchCursor cursorVector() {
-        return fullChain != null ? fullChain.cursorVector() : buildCursor();
+        return fullChain != null ? fullChain.cursorVector() : publishedCursor;
     }
 
     /**
@@ -137,12 +169,17 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
         if (fullChain != null) {
             return fullChain.poll(timeoutMs);
         }
-        WatchEvent e = blockingQueue.poll(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+        Pending p = blockingQueue.poll(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+        if (p != null) {
+            synchronized (deliverLock) {
+                handedOver(p);
+            }
+        }
         EdgeConnection c = connection;
         if (c != null) {
             c.wakeReader(); // a drained blocking consumer un-parks the (backpressure-gated) reader
         }
-        return e;
+        return p == null ? null : p.event;
     }
 
     public long watchId() {
@@ -232,8 +269,9 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
     }
 
     /** Re-creates this watch on the SAME connection (a shared-connection Gap/Stale re-bootstrap). */
-    public void reBootstrapOnSameConnection(EdgeConnection conn) {
+    public void reBootstrapOnSameConnection(EdgeConnection conn, ConfigdException cause) {
         requireTrustedEdge("re-bootstrap on a shared connection");
+        noteTopology(cause);
         forceRebootstrap = true;
         onConnected(conn);
     }
@@ -268,7 +306,7 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
             }
             // Move any events buffered before this subscribe (blocking-facade mode) into the reactive buffer,
             // preserving order, THEN publish the subscriber so emit() routes subsequent events to the buffer.
-            WatchEvent e;
+            Pending e;
             while ((e = blockingQueue.poll()) != null) {
                 buffer.addLast(e);
             }
@@ -361,17 +399,31 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
         onWatchIdAssigned.accept(watchId); // register for demux BEFORE sending, so the reply routes race-free
         int flags = target.flagBits();
         WatchCursor resume;
-        if (forceRebootstrap) {
-            // Re-bootstrap: drop the cursor, ask for a fresh snapshot + tail (the watch-plane-native recovery).
-            forceRebootstrap = false;
-            cursor.clear();
-            resume = WatchCursor.fromNow();
+        boolean rebootstrap;
+        synchronized (deliverLock) {
+            // A shard at position 0 is resumed by asking for its base: on the wire a 0 component means from-now
+            // (W3-4), which would skip the shard's first commits if one landed while the watch was away. A
+            // from-now watch has no component at all until WATCH_CREATED, so it stays from-now only until then.
+            rebootstrap = forceRebootstrap || owedFrom != null
+                    || (!resetCursorOnConnect && cursor.containsValue(0L));
+            if (rebootstrap) {
+                // Re-bootstrap: drop the cursor, ask for a fresh snapshot + tail (the watch-plane-native recovery).
+                // The position held until now stays published and persisted until the bases land.
+                forceRebootstrap = false;
+                owe();
+                cursor.clear();
+            }
+            owedGids.clear();
+        }
+        baseRequested = rebootstrap;
+        if (rebootstrap) {
+            resume = WatchCursor.fromNow(topologyEpoch);
             flags |= EdgeFrame.WATCH_FLAG_WITH_INITIAL_SNAPSHOT;
         } else if (resetCursorOnConnect) {
             // A shared-connection watch has no independent resume: always (re)start from-now, honoring
             // the target's own flags (e.g. WITH_INITIAL_SNAPSHOT).
             cursor.clear();
-            resume = WatchCursor.fromNow();
+            resume = WatchCursor.fromNow(topologyEpoch);
         } else {
             resume = buildCursor();
         }
@@ -493,11 +545,53 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
             fullChain.post(new FullChainWatch.ConnectionDown(null, terminal));
             return;
         }
+        noteTopology(terminal);
         if (terminal instanceof io.configd.client.GapUnrecoverableException
                 || terminal instanceof io.configd.client.StaleTopologyException) {
             forceRebootstrap = true;
         }
         catchUp.clear();
+    }
+
+    /**
+     * A STALE_TOPOLOGY that names a newer topology epoch moves the watch to it. No position of the old epoch is
+     * sent at the new one (the shards may be renumbered): the cursor is dropped and the watch re-bootstraps there,
+     * while the old position stays published until the new bases land, so resuming from it is refused
+     * STALE_TOPOLOGY and re-bootstraps again rather than skipping. An older or absent epoch changes nothing.
+     */
+    private void noteTopology(ConfigdException error) {
+        if (!(error instanceof io.configd.client.StaleTopologyException stale)) {
+            return;
+        }
+        long named = stale.serverTopologyEpoch().orElse(0L);
+        if (named <= topologyEpoch) {
+            return;
+        }
+        synchronized (deliverLock) {
+            owe();
+            cursor.clear();
+            topologyEpoch = named;
+        }
+    }
+
+    /** Remembers the position held now as owed (merged into one already owed at the same epoch). */
+    private void owe() {
+        WatchCursor now = publishable();
+        if (owedFrom == null) {
+            owedFrom = now;
+            return;
+        }
+        if (owedFrom.topologyEpoch() != now.topologyEpoch()) {
+            return; // an older epoch's position stays owed until the new epoch's bases land
+        }
+        Map<Integer, Long> merged = new java.util.HashMap<>();
+        for (WatchCursor.Component c : owedFrom.components()) {
+            merged.merge(c.gid(), c.s(), Math::max);
+        }
+        for (WatchCursor.Component c : now.components()) {
+            merged.merge(c.gid(), c.s(), Math::max);
+        }
+        owedFrom = sorted(merged, owedFrom.topologyEpoch());
     }
 
     @Override
@@ -515,13 +609,41 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
     // ---- the trusted-edge watch ------------------------------------------------------------------------------
 
     private void handleWatchCreated(EdgeFrame.WatchCreated wc) {
-        for (EdgeFrame.ShardMode sm : wc.shards()) {
-            cursor.putIfAbsent(sm.gid(), 0L); // record the covered shard set (from-now components at 0)
-            // A SNAPSHOT_FIRST shard will be caught up by a WATCH_SNAPSHOT_* substream.
+        List<Integer> emptyShards = new ArrayList<>();
+        synchronized (deliverLock) {
+            for (EdgeFrame.ShardMode sm : wc.shards()) {
+                cursor.putIfAbsent(sm.gid(), 0L); // record the covered shard set (from-now components at 0)
+                // A SNAPSHOT_FIRST shard will be caught up by a WATCH_SNAPSHOT_* substream. Asked for its base, a
+                // shard is served TAIL only when it holds no data, so that empty state at 0 is its base.
+                if (baseRequested && owedFrom != null) {
+                    if (sm.mode() == EdgeFrame.Mode.SNAPSHOT_FIRST) {
+                        owedGids.add(sm.gid());
+                    } else {
+                        emptyShards.add(sm.gid());
+                    }
+                }
+            }
         }
+        for (int gid : emptyShards) {
+            emit(WatchEvent.base(gid, 0L, 0L, List.of()));
+        }
+        baseLanded(null); // before awaitCreated returns, so Watch.cursor() already names the covered shards
         if (!created.isDone()) {
             created.complete(null);
         }
+    }
+
+    /** One owed shard's base landed ({@code gid} null: none); once none is owed the live cursor is published. */
+    private void baseLanded(Integer gid) {
+        synchronized (deliverLock) {
+            if (gid != null) {
+                owedGids.remove(gid);
+            }
+            if (owedFrom != null && owedGids.isEmpty() && baseRequested) {
+                owedFrom = null;
+            }
+        }
+        checkpoint();
     }
 
     private void handleWatchEvent(EdgeFrame.WatchEvent we) {
@@ -563,7 +685,8 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
         snapshot.data().forEach((key, vv) -> puts.add(ConfigChange.put(key, vv.valueUnsafe(), seq)));
         cursor.put(e.gid(), seq);
         emit(WatchEvent.base(e.gid(), seq, 0L, puts));
-        ackAndPersist();
+        sendAck();
+        baseLanded(e.gid());
     }
 
     private SnapshotReassembler reassemblerFor(int gid) {
@@ -575,11 +698,13 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
             if (closed.get()) {
                 return; // the watch ended (and the end may already be visible): nothing is emitted after it
             }
+            Pending p = new Pending(event);
+            undeliveredTail = p;
             if (subscriber.get() == null) {
-                blockingQueue.offer(event); // blocking-facade mode; bounded via wantsMoreFrames
+                blockingQueue.offer(p); // blocking-facade mode; bounded via wantsMoreFrames
                 return;
             }
-            buffer.addLast(event);
+            buffer.addLast(p);
         }
         drain();
     }
@@ -591,20 +716,36 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
                 return;
             }
             while (!cancelled && demand > 0 && !buffer.isEmpty()) {
-                WatchEvent e = buffer.pollFirst();
+                Pending p = buffer.pollFirst();
                 demand--;
                 try {
-                    sub.onNext(e);
+                    sub.onNext(p.event);
                 } catch (RuntimeException ex) {
                     cancelled = true;
                     break;
                 }
+                handedOver(p);
             }
         }
     }
 
-    /** Sends the connection-level CURSOR_ACK (max applied S across shards) and persists the cursor vector. */
+    /** Under deliverLock: the application has {@code p}, so the position that rode on it is released. */
+    private void handedOver(Pending p) {
+        if (undeliveredTail == p) {
+            undeliveredTail = null;
+        }
+        if (p.after != null) {
+            release(p.after);
+        }
+    }
+
+    /** Sends the connection-level CURSOR_ACK (max applied S across shards) and checkpoints the cursor vector. */
     private void ackAndPersist() {
+        sendAck();
+        checkpoint();
+    }
+
+    private void sendAck() {
         long maxS = 0L;
         for (long s : cursor.values()) {
             maxS = Math.max(maxS, s);
@@ -617,21 +758,67 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
                 // reconnect re-creates and re-acks
             }
         }
-        if (cursorKey != null) {
-            try {
-                cursorStore.save(cursorKey, buildCursor());
-            } catch (RuntimeException e) {
-                throw new UnavailableException("failed to persist the watch cursor: " + e.getMessage(), e);
+    }
+
+    /**
+     * The position now is released (published and persisted) once the application holds every event emitted
+     * before it (W6-1 at-least-once): at once if it already does, else when it takes the last of them.
+     */
+    private void checkpoint() {
+        synchronized (deliverLock) {
+            if (closed.get()) {
+                return; // nothing after the end reaches the application, so no position after it is released
+            }
+            WatchCursor now = publishable();
+            Pending tail = undeliveredTail;
+            if (tail != null) {
+                tail.after = now;
+            } else {
+                release(now);
             }
         }
     }
 
+    /** Under deliverLock, so releases are persisted in the order they were taken. */
+    private void release(WatchCursor position) {
+        publishedCursor = position;
+        if (cursorKey == null) {
+            return;
+        }
+        try {
+            cursorStore.save(cursorKey, position);
+        } catch (RuntimeException e) {
+            onWatchTerminal.accept(new UnavailableException("failed to persist the watch cursor: " + e.getMessage(),
+                    e));
+        }
+    }
+
+    /** What may be published and persisted: the live cursor, or while a re-bootstrap is pending, what it owes. */
+    private WatchCursor publishable() {
+        WatchCursor owed = owedFrom;
+        if (owed == null) {
+            return buildCursor();
+        }
+        if (owed.topologyEpoch() != topologyEpoch) {
+            return owed;
+        }
+        Map<Integer, Long> merged = new java.util.HashMap<>(cursor);
+        for (WatchCursor.Component c : owed.components()) {
+            merged.merge(c.gid(), c.s(), Math::max);
+        }
+        return sorted(merged, topologyEpoch);
+    }
+
     /** Builds the wire cursor: components sorted by UNSIGNED gid ascending; empty ⇒ from-now. */
     private WatchCursor buildCursor() {
-        List<WatchCursor.Component> components = new ArrayList<>(cursor.size());
-        cursor.forEach((gid, s) -> components.add(new WatchCursor.Component(gid, s)));
-        components.sort(Comparator.comparingLong(c -> Integer.toUnsignedLong(c.gid())));
-        return components.isEmpty() ? WatchCursor.fromNow() : new WatchCursor(components);
+        return sorted(cursor, topologyEpoch);
+    }
+
+    private static WatchCursor sorted(Map<Integer, Long> components, long epoch) {
+        List<WatchCursor.Component> list = new ArrayList<>(components.size());
+        components.forEach((gid, s) -> list.add(new WatchCursor.Component(gid, s)));
+        list.sort(Comparator.comparingLong(c -> Integer.toUnsignedLong(c.gid())));
+        return list.isEmpty() ? WatchCursor.fromNow(epoch) : new WatchCursor(epoch, list);
     }
 
     private void failConnection(ConfigdException error) {

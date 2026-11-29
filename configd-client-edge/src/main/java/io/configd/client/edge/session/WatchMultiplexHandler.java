@@ -133,7 +133,7 @@ public final class WatchMultiplexHandler implements InboundFrameHandler {
             // Per-watch re-bootstrap on the SAME connection; the siblings never notice.
             EdgeConnection c = connection;
             if (c != null && !watch.isClosed()) {
-                watch.reBootstrapOnSameConnection(c); // re-registers its fresh watch_id via the shareOn sink
+                watch.reBootstrapOnSameConnection(c, error); // re-registers its fresh watch_id via the shareOn sink
             }
         } else {
             // Forbidden / BadSubscribe / ChainVerification / ... — end ONLY this watch; siblings keep streaming.

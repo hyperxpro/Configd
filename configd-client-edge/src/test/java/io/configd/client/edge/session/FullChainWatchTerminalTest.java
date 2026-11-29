@@ -42,10 +42,13 @@ class FullChainWatchTerminalTest {
     @Test
     void aFailedWriteCannotReplaceTheVerificationFailureOfTheSameNotify() throws Exception {
         KeyPair key = FcvHarness.ed25519();
+        java.util.concurrent.atomic.AtomicInteger saves = new java.util.concurrent.atomic.AtomicInteger();
         io.configd.client.CursorStore failing = new io.configd.client.CursorStore() {
             @Override
             public void save(String k, WatchCursor cursor) {
-                throw new IllegalStateException("disk full");
+                if (saves.incrementAndGet() > 1) { // the coverage's checkpoint lands; the NOTIFY's write fails
+                    throw new IllegalStateException("disk full");
+                }
             }
 
             @Override

@@ -126,8 +126,9 @@ final class FcvHarness {
         return watch.phase();
     }
 
+    /** The loop's cursor component for {@code gid} (-1: absent); {@code Watch.cursor()} is watch.cursorVector(). */
     long cursorOf(int gid) {
-        return watch.cursorVector().components().stream().filter(c -> c.gid() == gid)
+        return watch.liveCursor().components().stream().filter(c -> c.gid() == gid)
                 .mapToLong(WatchCursor.Component::s).findFirst().orElse(-1L);
     }
 
@@ -157,8 +158,17 @@ final class FcvHarness {
 
     static EdgeFrame.WatchSnapshotChunk coverageSignedBy(KeyPair signer, long watchId, int... gids)
             throws Exception {
-        byte[] sig = sign(signer, ChainAttestation.SignedCoverage.signingPayload(WatchCursor.INITIAL_TOPOLOGY_EPOCH,
-                gids, watchId));
+        return coverageAt(signer, WatchCursor.INITIAL_TOPOLOGY_EPOCH, watchId, gids);
+    }
+
+    /** The coverage statement of a serving node at topology epoch {@code epoch}. */
+    EdgeFrame.WatchSnapshotChunk coverageAt(long epoch, long watchId, int... gids) throws Exception {
+        return coverageAt(key, epoch, watchId, gids);
+    }
+
+    private static EdgeFrame.WatchSnapshotChunk coverageAt(KeyPair signer, long epoch, long watchId, int... gids)
+            throws Exception {
+        byte[] sig = sign(signer, ChainAttestation.SignedCoverage.signingPayload(epoch, gids, watchId));
         return new EdgeFrame.WatchSnapshotChunk(watchId, ChainAttestation.COVERAGE_CHUNK_GID,
                 ChainAttestation.COVERAGE_CHUNK_INDEX, new ChainAttestation.SignedCoverage(gids, sig).encodeValue());
     }
@@ -171,8 +181,13 @@ final class FcvHarness {
 
     /** A serving-node re-signed delta {@code from -> to} for {@code gid} at signing epoch {@code epoch}. */
     CommitNotification delta(int gid, long from, long to, long epoch, String value) throws Exception {
+        return delta(gid, from, to, epoch, value.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** As {@link #delta(int, long, long, long, String)} with raw value bytes. */
+    CommitNotification delta(int gid, long from, long to, long epoch, byte[] value) throws Exception {
         ConfigDelta unbound = new ConfigDelta(from, to,
-                List.of(new ConfigMutation.Put(KEY, value.getBytes(StandardCharsets.UTF_8))), null, epoch, new byte[0]);
+                List.of(new ConfigMutation.Put(KEY, value)), null, epoch, new byte[0]);
         byte[] sig = sign(key, ChainAttestation.shardBoundPayload(gid, WatchCursor.INITIAL_TOPOLOGY_EPOCH, 100L,
                 unbound));
         return new CommitNotification(to, 100L, ChainAttestation.shardBound(gid, unbound, sig));
@@ -211,14 +226,20 @@ final class FcvHarness {
     /** An attested base for {@code gid} at {@code seq} with value {@code value}; {@code signer} null: unsigned. */
     List<EdgeFrame> base(long watchId, int gid, long seq, long signingEpoch, String value, boolean attested)
             throws Exception {
+        return baseAt(WatchCursor.INITIAL_TOPOLOGY_EPOCH, watchId, gid, seq, signingEpoch, value, attested);
+    }
+
+    /** As {@link #base}, attested by a serving node at topology epoch {@code topologyEpoch}. */
+    List<EdgeFrame> baseAt(long topologyEpoch, long watchId, int gid, long seq, long signingEpoch, String value,
+                           boolean attested) throws Exception {
         HamtMap<String, VersionedValue> data = HamtMap.empty();
         data = data.put(KEY, new VersionedValue(value.getBytes(StandardCharsets.UTF_8), seq, 0L));
         byte[] body = EdgeSnapshotCodec.serialize(new ConfigSnapshot(data, seq, 0L));
         if (attested) {
-            byte[] payload = ChainAttestation.BaseAttestation.signingPayload(gid, WatchCursor.INITIAL_TOPOLOGY_EPOCH,
+            byte[] payload = ChainAttestation.BaseAttestation.signingPayload(gid, topologyEpoch,
                     seq, signingEpoch, 100L, ChainAttestation.sha256Prefix(body, body.length));
             body = EdgeSnapshotCodec.appendBaseAttestation(body, new ChainAttestation.BaseAttestation(gid,
-                    WatchCursor.INITIAL_TOPOLOGY_EPOCH, seq, signingEpoch, 100L, sign(key, payload)));
+                    topologyEpoch, seq, signingEpoch, 100L, sign(key, payload)));
         }
         List<EdgeFrame> frames = new ArrayList<>();
         List<EdgeFrame.SnapshotChunk> chunks = EdgeSnapshotCodec.chunk(body, 64);

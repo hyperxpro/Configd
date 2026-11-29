@@ -51,7 +51,9 @@ import static org.junit.jupiter.api.Assertions.fail;
  *   <li>every base reaches the application as a {@link WatchEvent.Kind#BASE} replacement, every delta as
  *       {@link WatchEvent.Kind#CHANGES};</li>
  *   <li>no WATCH_CREATE on a connection after the watch saw it go down;</li>
- *   <li>after an unreadable persisted cursor, nothing is persisted until every shard's position is known.</li>
+ *   <li>after an unreadable persisted cursor, nothing is persisted until every shard's position is known;</li>
+ *   <li>no WATCH_CREATE sends a position at a topology epoch the watch does not hold, and one at another epoch asks
+ *       for the base (a relay forges STALE_TOPOLOGY refusals naming other epochs; the honest node is at 1).</li>
  * </ol>
  * The genuine coverage statement always covers shards 0 and 1 (the server covers every shard); a hostile relay also
  * strips a shard from WATCH_CREATED, forges, replays and withholds coverage. One run in five starts from an
@@ -126,6 +128,11 @@ class FullChainWatchInterleavingTest {
 
         private void act() throws Exception {
             if (!hostile && rnd.nextBoolean() && lifecycleStep()) {
+                return;
+            }
+            if (rnd.nextInt(30) == 0) {
+                long named = hostileTurn() ? 1 + rnd.nextInt(9) : WatchCursor.INITIAL_TOPOLOGY_EPOCH;
+                post("stale topology naming " + named, new FullChainWatch.PerWatchEnded(cur, stale(named)));
                 return;
             }
             int roll = rnd.nextInt(100);
@@ -268,8 +275,15 @@ class FullChainWatchInterleavingTest {
                     post("reader starting " + cur, new FullChainWatch.ReaderStarting(cur));
                 }
                 case S0B_READER_LIVE -> post("up " + cur, new FullChainWatch.ConnectionUp(cur));
-                case S1_AWAIT_CREATED -> frame("created", FcvHarness.created(cur.watchId(), EdgeFrame.Mode.TAIL,
-                        COVERED));
+                case S1_AWAIT_CREATED -> {
+                    if (createdAtOtherEpoch(cur)) {
+                        // the honest node is at epoch 1: it refuses, naming its epoch
+                        post("refused at another epoch", new FullChainWatch.PerWatchEnded(cur,
+                                stale(WatchCursor.INITIAL_TOPOLOGY_EPOCH)));
+                    } else {
+                        frame("created", FcvHarness.created(cur.watchId(), EdgeFrame.Mode.TAIL, COVERED));
+                    }
+                }
                 case S1B_AWAIT_COVERAGE -> {
                     if (rnd.nextInt(4) == 0) {
                         return false; // ... an honest server is sometimes slow to
@@ -400,6 +414,27 @@ class FullChainWatchInterleavingTest {
             if (h.watch.positionUnknown()) {
                 assertEquals(0, store.saves, where("persisted while the position is unknown"));
             }
+            // 11. positions never cross topology epochs (only epoch 1 is ever signed here)
+            for (FakeLink l : links) {
+                for (EdgeFrame f : l.sent) {
+                    if (f instanceof EdgeFrame.WatchCreate c && c.cursor().topologyEpoch()
+                            != WatchCursor.INITIAL_TOPOLOGY_EPOCH) {
+                        assertTrue(c.cursor().isFromNow() && c.withInitialSnapshot(),
+                                where("a create at epoch " + c.cursor().topologyEpoch() + " sent " + c.cursor()));
+                    }
+                }
+            }
+            assertEquals(WatchCursor.INITIAL_TOPOLOGY_EPOCH, h.watch.topologyEpoch(), where("adopted an unsigned epoch"));
+        }
+
+        private static boolean createdAtOtherEpoch(FakeLink link) {
+            EdgeFrame.WatchCreate c = link == null ? null : link.lastCreate();
+            return c != null && c.cursor().topologyEpoch() != WatchCursor.INITIAL_TOPOLOGY_EPOCH;
+        }
+
+        private static io.configd.client.StaleTopologyException stale(long named) {
+            return new io.configd.client.StaleTopologyException("stale topology", ErrorCode.STALE_TOPOLOGY, "",
+                    named);
         }
 
         /** A base reached the application for {@code gid}: a base's value, or the first delta from version 0. */
@@ -429,7 +464,7 @@ class FullChainWatchInterleavingTest {
                     || (p == Phase.S1B_AWAIT_COVERAGE && !coverage);
             boolean repeated = (f instanceof EdgeFrame.WatchCreated && p != Phase.S1_AWAIT_CREATED)
                     || (coverage && p != Phase.S1B_AWAIT_COVERAGE);
-            if ((beforeCovered || repeated) && !hostileTurn()) {
+            if ((beforeCovered || repeated || createdAtOtherEpoch(cur)) && !hostileTurn()) {
                 return; // an honest server sends WATCH_CREATED, then the coverage, each once, before anything else
             }
             lastAction = action;

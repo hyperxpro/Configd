@@ -24,6 +24,7 @@ import io.configd.store.ConfigMutation;
 
 import java.io.IOException;
 import java.security.SecureRandom;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -41,7 +42,9 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 
 /**
@@ -71,12 +74,16 @@ import java.util.function.LongSupplier;
  * application only enqueue. Writes to the socket run on an outbound lane, cursor and epoch writes on a
  * persistence lane (its result comes back as an event), and every application callback on the delivery lane
  * ({@link WatchDelivery}); none of them can block the loop, so the staleness check, evaluated after every event in
- * every non-terminal state, always runs.
+ * every non-terminal state, always runs. None of them can grow without bound either: acks coalesce to the latest,
+ * writes to the store merge into one pending write, and the reader parks while frames, events (both counted in
+ * bytes too) or socket writes back up.
  *
  * <p><b>Invariants.</b> One terminal ({@link #terminate}, entered at most once, after which every event is dropped
  * and nothing is emitted); a terminal within {@code maxStaleness} (plus one timer period) of the last fresh point
  * in every state; nothing accepted from a connection before its verified coverage statement, and staleness judged
- * over the signed covered set; the cursor persisted before the epoch high-water; a pending floor persisted as
+ * over the signed covered set; a position persisted and published only once the application holds every event
+ * before it, and the cursor persisted before the epoch high-water; a shard at position 0 resumed only by asking
+ * for its base; no position of one topology epoch sent at another; a pending floor persisted as
  * {@code max(cursor, floor)}, an unknown one (unreadable cursor) never persisted over, and any reconnect while a
  * re-bootstrap or a floor is pending asking for the base; every base handed to the application as a
  * {@link WatchEvent.Kind#BASE} replacement; a {@code WATCH_CANCELED} ack honoured only in {@code C}.
@@ -85,6 +92,12 @@ final class FullChainWatch {
 
     static final byte WIRE = EdgeFrameCodec.EDGE_WIRE_VERSION_V2;
     static final int BACKLOG_CAP = 4096;
+    /** The most bytes of frames waiting for the loop, or of events waiting for the application, before parking. */
+    static final long BACKLOG_BYTES_CEILING = 64L << 20;
+    /** Writes waiting for the socket before the reader parks; acks coalesce, so an honest stream needs a few. */
+    static final int OUTBOUND_CAP = 64;
+    /** Signed progress statements held per shard while its cursor is behind them. */
+    static final int PENDING_PROGRESS_CAP = 16;
     /** How long a terminal may sit behind a blocked subscriber before the futures complete without it. */
     static final long TERMINAL_HANDOFF_GRACE_MS = 1_000;
 
@@ -229,19 +242,26 @@ final class FullChainWatch {
         final long topologyEpoch;
         /** This WATCH_CREATE asked for a base for every shard because a re-bootstrap was owed. */
         final boolean rebootstrap;
+        /** This WATCH_CREATE named a topology epoch other than the watch's: its coverage, once verified, proves it. */
+        final boolean epochChange;
         /** The unsigned WATCH_CREATED shard list, held until the signed coverage confirms it. */
         int[] claimedGids;
         final Map<Integer, Long> progressLatestSeq = new HashMap<>();
         final Map<Integer, Long> progressServerNow = new HashMap<>();
-        final Map<Integer, ChainAttestation.SignedProgress> pendingProgress = new HashMap<>();
+        /** Per shard, the verified statements its cursor has not reached yet, oldest first. */
+        final Map<Integer, ArrayDeque<ChainAttestation.SignedProgress>> pendingProgress = new HashMap<>();
         final Map<Integer, SnapshotReassembler> catchUp = new HashMap<>();
+        /** The latest CURSOR_ACK not yet written (-1: none); only the latest matters, so acks coalesce here. */
+        final AtomicLong ackToSend = new AtomicLong(-1L);
+        final AtomicBoolean ackScheduled = new AtomicBoolean();
 
-        Link(WatchLink conn, long watchId, int flags, long topologyEpoch, boolean rebootstrap) {
+        Link(WatchLink conn, long watchId, int flags, long topologyEpoch, boolean rebootstrap, boolean epochChange) {
             this.conn = conn;
             this.watchId = watchId;
             this.flags = flags;
             this.topologyEpoch = topologyEpoch;
             this.rebootstrap = rebootstrap;
+            this.epochChange = epochChange;
         }
 
         boolean negotiated(int flag) {
@@ -250,6 +270,19 @@ final class FullChainWatch {
     }
 
     private enum Source { LIVE, PENDING, STALE }
+
+    /** SAVE: cursor then epochs; EPOCHS_ONLY: the watch is not persisted; HOLD: the position is unknown (rule 9). */
+    private enum WriteMode { SAVE, EPOCHS_ONLY, HOLD }
+
+    /** One checkpoint: the cursor to publish (and in SAVE mode persist) and the epoch advances it covers. */
+    private record PersistPoint(WatchCursor cursor, WriteMode mode, SignedChainVerifier.EpochCheckpoint epochs)
+            implements WatchDelivery.Checkpoint {
+        @Override
+        public WatchDelivery.Checkpoint merge(WatchDelivery.Checkpoint later) {
+            PersistPoint l = (PersistPoint) later;
+            return new PersistPoint(l.cursor, l.mode, epochs.merge(l.epochs));
+        }
+    }
 
     private final WatchTarget target;
     private final SignedChainVerifier verifier;
@@ -292,16 +325,30 @@ final class FullChainWatch {
     private LongSupplier clock = System::currentTimeMillis;
     private long terminatedAtMs;
     private boolean createdSignalled;
+    /**
+     * The topology epoch the cursor, the floors and the covered set belong to. It changes only when a serving node
+     * signs coverage at another epoch (W8-4d), never on the unsigned STALE_TOPOLOGY that suggested trying it.
+     */
+    private long topologyEpoch;
+    /** The epoch the next WATCH_CREATE names: {@link #topologyEpoch}, or a higher one a STALE_TOPOLOGY suggested. */
+    private long attemptEpoch;
 
     /** Persistence-lane-confined: epochs a failed write could not make durable, folded into the next one. */
     private SignedChainVerifier.EpochCheckpoint unwritten = SignedChainVerifier.EpochCheckpoint.EMPTY;
+    /** Released checkpoints not yet written, merged into one: a stalled store holds one write, not one per frame. */
+    private final Object writeSlotLock = new Object();
+    private PersistPoint writeSlot; // guarded by writeSlotLock
+    private boolean writeScheduled; // guarded by writeSlotLock
 
     // Published for other threads.
     private volatile WatchCursor publishedCursor;
     private volatile long publishedWatchId;
     private volatile boolean ended;
     private volatile WatchLink readerLink;
+    private final long backlogBytesCap;
     private final AtomicInteger queuedFrames = new AtomicInteger();
+    private final AtomicLong queuedFrameBytes = new AtomicLong();
+    private final AtomicInteger outboundQueued = new AtomicInteger();
     private final CompletableFuture<Void> created = new CompletableFuture<>();
     private final CompletableFuture<Void> watchTerminal = new CompletableFuture<>();
 
@@ -329,7 +376,9 @@ final class FullChainWatch {
         this.loop = new SerialLane("fcv-loop", backing);
         this.outbound = new SerialLane("fcv-outbound", backing);
         this.persistence = new SerialLane("fcv-persistence", backing);
-        this.delivery = new WatchDelivery(new SerialLane("fcv-delivery", backing), this::wakeReader);
+        this.delivery = new WatchDelivery(new SerialLane("fcv-delivery", backing), this::wakeReader,
+                c -> released((PersistPoint) c));
+        this.backlogBytesCap = Math.min(limits.maxSnapshotTotalBytes(), BACKLOG_BYTES_CEILING);
 
         // Seed: an explicit resume, else the persisted cursor, else from-now. A persisted cursor that exists but
         // cannot be read is a forced re-bootstrap (W8-4a rule 9), never a silent from-now.
@@ -354,15 +403,18 @@ final class FullChainWatch {
         for (WatchCursor.Component c : start.components()) {
             cursor.put(c.gid(), c.s());
         }
+        this.topologyEpoch = start.topologyEpoch();
+        this.attemptEpoch = topologyEpoch;
         this.state = new Connecting();
-        publish();
+        this.publishedCursor = start;
     }
 
     // ---- inputs: any thread; each only enqueues -------------------------------------------------------------
 
     void post(Event event) {
-        if (event instanceof Frame) {
+        if (event instanceof Frame f) {
             queuedFrames.incrementAndGet();
+            queuedFrameBytes.addAndGet(weight(f.frame()));
         }
         loop.execute(() -> handle(event));
     }
@@ -381,11 +433,19 @@ final class FullChainWatch {
         awaitQuietly(done);
     }
 
-    /** Waits (bounded) until every event already enqueued is handled and every write it started is durable. */
+    /**
+     * Waits (bounded) until every event already enqueued is handled, the application has been handed what it can
+     * take, and every write those deliveries released is durable.
+     */
     void awaitQuiescent() {
         CompletableFuture<Void> reached = new CompletableFuture<>();
         post(new Barrier(reached));
-        if (awaitQuietly(reached)) {
+        if (!awaitQuietly(reached)) {
+            return;
+        }
+        CompletableFuture<Void> delivered = new CompletableFuture<>();
+        delivery.runInOrder(() -> delivered.complete(null));
+        if (awaitQuietly(delivered)) {
             CompletableFuture<Void> written = new CompletableFuture<>();
             persistence.execute(() -> written.complete(null));
             awaitQuietly(written);
@@ -409,6 +469,11 @@ final class FullChainWatch {
 
     // ---- outputs: any thread ---------------------------------------------------------------------------------
 
+    /**
+     * The position the application holds: what the last checkpoint released after delivery carried, the same value
+     * the cursor store is given. A shard that owes a base appears at its floor, and a shard known to be at 0 as 0,
+     * so resuming from this cursor never resumes from-now past a commit the application did not get.
+     */
     WatchCursor cursorVector() {
         return publishedCursor;
     }
@@ -437,14 +502,35 @@ final class FullChainWatch {
         return delivery.poll(timeoutMs);
     }
 
-    /** Parks the reader once a full buffer waits on either side of the loop (the existing backpressure bound). */
+    /**
+     * Parks the reader once a full buffer waits on either side of the loop, counted in frames or events and in
+     * bytes, or once writes back up behind the socket. Each bound is checked before the next frame is read, so a
+     * side holds at most its cap plus one frame's worth.
+     */
     boolean wantsMoreFrames() {
-        return queuedFrames.get() < BACKLOG_CAP && delivery.backlog() < BACKLOG_CAP;
+        return queuedFrames.get() < BACKLOG_CAP && queuedFrameBytes.get() < backlogBytesCap
+                && delivery.backlog() < BACKLOG_CAP && delivery.backlogBytes() < backlogBytesCap
+                && outboundQueued.get() < OUTBOUND_CAP;
+    }
+
+    /** For tests: the bytes of events waiting for the application. */
+    long deliveryBacklogBytes() {
+        return delivery.backlogBytes();
     }
 
     /** For tests on a manual executor: the current phase. */
     Phase phase() {
         return state.phase();
+    }
+
+    /** For tests on a manual executor: the loop's own cursor (ahead of {@link #cursorVector} until delivery). */
+    WatchCursor liveCursor() {
+        return buildCursor();
+    }
+
+    /** For tests on a manual executor: the topology epoch the watch's positions belong to. */
+    long topologyEpoch() {
+        return topologyEpoch;
     }
 
     /** For tests on a manual executor: whether a re-bootstrap floor is still waiting for its base. */
@@ -454,7 +540,7 @@ final class FullChainWatch {
 
     /** For tests on a manual executor: whether the next WATCH_CREATE must ask for the base. */
     boolean baseOwed() {
-        return rebootstrapOwed || !floors.isEmpty();
+        return rebootstrapOwed || !floors.isEmpty() || cursor.containsValue(0L) || attemptEpoch != topologyEpoch;
     }
 
     /** For tests on a manual executor: whether an unreadable cursor's position is still unknown (never saved over). */
@@ -472,8 +558,13 @@ final class FullChainWatch {
     // ---- the loop --------------------------------------------------------------------------------------------
 
     private void handle(Event event) {
-        if (event instanceof Frame && queuedFrames.decrementAndGet() == BACKLOG_CAP / 2) {
-            wakeReader();
+        if (event instanceof Frame f) {
+            long w = weight(f.frame());
+            long bytesLeft = queuedFrameBytes.addAndGet(-w);
+            boolean bytesCrossed = bytesLeft < backlogBytesCap / 2 && bytesLeft + w >= backlogBytesCap / 2;
+            if (queuedFrames.decrementAndGet() == BACKLOG_CAP / 2 || bytesCrossed) {
+                wakeReader();
+            }
         }
         try {
             dispatch(event);
@@ -487,7 +578,6 @@ final class FullChainWatch {
         if (!state.phase().terminal()) {
             checkFreshness(); // the one place W8-4c is evaluated: after every event, in every non-terminal state
         }
-        publish();
     }
 
     private void dispatch(Event event) {
@@ -522,6 +612,7 @@ final class FullChainWatch {
             case Frame f -> frame(f.source(), f.frame());
             case PerWatchEnded p -> {
                 if (classify(p.source()) == Source.LIVE) {
+                    noteTopologyHint(p.error());
                     retry(p.error(), forcesRebootstrap(p.error()));
                 } // before WATCH_CREATE (no watch exists on that connection to end), or a connection left behind
             }
@@ -571,31 +662,39 @@ final class FullChainWatch {
         }
         // Any reconnect while a re-bootstrap or a floor is pending asks for the base again: resuming would send the
         // pending shard at 0 without with_initial_snapshot, where no delta and no anchoring progress may be
-        // accepted for it.
-        boolean rebootstrap = rebootstrapOwed || !floors.isEmpty();
+        // accepted for it. So does a shard whose position is 0: on the wire 0 means from-now (W3-4), so the only
+        // way to resume it without skipping its first commits is to ask for its base. A from-now watch has no
+        // component at all until its first coverage, so it stays from-now only until it has a position.
+        boolean epochChange = attemptEpoch != topologyEpoch;
+        boolean rebootstrap = epochChange || rebootstrapOwed || !floors.isEmpty() || cursor.containsValue(0L);
         conn.pinVersion(WIRE);
         int flags = target.flagBits() | EdgeFrame.WATCH_FLAG_SIGNED_BASE | EdgeFrame.WATCH_FLAG_SHARD_BOUND
                 | EdgeFrame.WATCH_FLAG_SIGNED_PROGRESS;
         WatchCursor resume;
-        if (rebootstrap) {
+        if (epochChange) {
+            // No position of this epoch is sent to the other; they stay as floors here until a signed coverage
+            // statement proves the other epoch, since the STALE_TOPOLOGY that suggested it is unsigned.
+            resume = WatchCursor.fromNow(attemptEpoch);
+            flags |= EdgeFrame.WATCH_FLAG_WITH_INITIAL_SNAPSHOT;
+        } else if (rebootstrap) {
             // An unsigned GAP/STALE, a broken snapshot or an unreadable cursor can trigger this: it must never let an
             // older (genuine) base roll the watch back, so remember where it was, live or persisted.
             cursor.forEach((g, s) -> floors.merge(g, s, Math::max));
             persistedShadow.forEach((g, s) -> floors.merge(g, s, Math::max));
             cursor.clear();
-            resume = WatchCursor.fromNow();
+            resume = WatchCursor.fromNow(topologyEpoch);
             flags |= EdgeFrame.WATCH_FLAG_WITH_INITIAL_SNAPSHOT;
         } else {
             resume = buildCursor();
         }
         long watchId = watchIdMinter.getAsLong();
-        Link link = new Link(conn, watchId, flags, resume.topologyEpoch(), rebootstrap);
+        Link link = new Link(conn, watchId, flags, resume.topologyEpoch(), rebootstrap, epochChange);
         state = new AwaitCreated(link);
         readerLink = conn;
         publishedWatchId = watchId;
         EdgeFrame.WatchCreate create = new EdgeFrame.WatchCreate(
                 watchId, target.scope(), target.targetKindByte(), target.pathBytes(), resume, flags);
-        outbound.execute(() -> {
+        send(() -> {
             try {
                 conn.send(create, WIRE);
                 conn.armIdleDeadline();
@@ -605,11 +704,35 @@ final class FullChainWatch {
         });
     }
 
+    /** Every socket write goes through here, so the reader parks while writes back up (wantsMoreFrames). */
+    private void send(Runnable write) {
+        outboundQueued.incrementAndGet();
+        outbound.execute(() -> {
+            try {
+                write.run();
+            } finally {
+                outboundQueued.decrementAndGet();
+            }
+        });
+    }
+
+    /**
+     * A STALE_TOPOLOGY that names the serving node's current epoch: the next WATCH_CREATE names it, if it is above
+     * the watch's own. It is unsigned, so nothing else changes until a coverage statement at that epoch verifies;
+     * a lower epoch (a node behind the topology this watch already holds) is never followed.
+     */
+    private void noteTopologyHint(ConfigdException error) {
+        if (error instanceof StaleTopologyException stale) {
+            stale.serverTopologyEpoch().ifPresent(e -> attemptEpoch = Math.max(topologyEpoch, e));
+        }
+    }
+
     private void connectionDown(WatchLink source, ConfigdException error) {
         WatchLink current = currentConn();
         if (current == null || (source != null && source != current)) {
             return; // no connection to bring down, or one this watch already left
         }
+        noteTopologyHint(error);
         if (forcesRebootstrap(error)) {
             rebootstrapOwed = true;
         }
@@ -816,6 +939,9 @@ final class FullChainWatch {
         for (int g : signed) {
             covered.add(g);
         }
+        if (link.epochChange) {
+            adoptEpoch(link.topologyEpoch);
+        }
         if (coveredSet != null && !coveredSet.equals(covered)) {
             throw new ChainVerificationException("the signed coverage changed between connections of one watch in "
                     + "topology epoch " + link.topologyEpoch + ": " + coveredSet + " then " + covered);
@@ -838,12 +964,31 @@ final class FullChainWatch {
         if (link.rebootstrap) {
             rebootstrapOwed = false; // carried on by the per-shard floors from here
         }
+        state = floors.isEmpty() ? new Streaming(link) : new AwaitBase(link);
+        settleKnownPosition();
+        // The covered shards now have positions (0 included), which Watch.cursor() carries before awaitCreated
+        // returns: the release is ordered ahead of the completion on the delivery side.
+        checkpoint(link);
         if (!createdSignalled) {
             createdSignalled = true;
             delivery.runInOrder(() -> created.complete(null));
         }
-        state = floors.isEmpty() ? new Streaming(link) : new AwaitBase(link);
-        settleKnownPosition();
+    }
+
+    /**
+     * A key holder signed coverage at {@code epoch}, which this watch's positions do not belong to. A reshard
+     * renumbers shards, so none of them carries over: the cursor, the floors, the persisted shadow and the covered
+     * set are dropped, and every shard of the new epoch owes its base (floor 0, set by the caller's coverage path).
+     * The signing-epoch high-waters stay: they are replay floors, never positions, and only ever rise.
+     */
+    private void adoptEpoch(long epoch) {
+        cursor.clear();
+        floors.clear();
+        persistedShadow = Map.of();
+        coveredSet = null;
+        freshUntil.clear();
+        topologyEpoch = epoch;
+        attemptEpoch = epoch;
     }
 
     private static void requireInSigned(Set<Integer> covered, int gid, String holder) {
@@ -923,16 +1068,35 @@ final class FullChainWatch {
             verifier.advance(gid, p.signingEpoch());
             checkpoint(link);
         }
-        link.pendingProgress.put(gid, p);
+        ArrayDeque<ChainAttestation.SignedProgress> pending =
+                link.pendingProgress.computeIfAbsent(gid, g -> new ArrayDeque<>());
+        if (!pending.isEmpty() && pending.peekLast().latestSeq() == p.latestSeq()) {
+            pending.pollLast(); // the later statement for the same position says strictly more
+        }
+        pending.addLast(p);
+        if (pending.size() > PENDING_PROGRESS_CAP) {
+            pending.pollFirst(); // fails closed: the oldest claim is the one given up
+        }
         settleProgress(link, gid);
     }
 
-    /** Marks {@code gid} fresh if its cursor has reached the latest pending signed progress statement. */
+    /**
+     * Marks {@code gid} fresh up to the newest pending signed progress statement its cursor has reached. Each
+     * statement counts on its own, so a cursor that catches up with an older one is fresh from that one even while
+     * a newer one is still ahead of it.
+     */
     private void settleProgress(Link link, int gid) {
-        ChainAttestation.SignedProgress p = link.pendingProgress.get(gid);
-        if (p != null && cursor.getOrDefault(gid, 0L) >= p.latestSeq()) {
-            link.pendingProgress.remove(gid);
-            freshUntil.merge(gid, p.serverNowMillis() + maxStalenessMs, Math::max);
+        ArrayDeque<ChainAttestation.SignedProgress> pending = link.pendingProgress.get(gid);
+        if (pending == null) {
+            return;
+        }
+        long at = cursor.getOrDefault(gid, 0L);
+        ChainAttestation.SignedProgress reached = null;
+        while (!pending.isEmpty() && pending.peekFirst().latestSeq() <= at) {
+            reached = pending.pollFirst();
+        }
+        if (reached != null) {
+            freshUntil.merge(gid, reached.serverNowMillis() + maxStalenessMs, Math::max);
         }
     }
 
@@ -981,16 +1145,19 @@ final class FullChainWatch {
                     // Owed a base, and the signed fromVersion 0 proves the shard's state there was empty: that is
                     // its base, so the application replaces what it held for the shard before applying the delta.
                     floors.remove(gid);
-                    delivery.offer(WatchEvent.base(gid, 0L, notification.commitTimestampMillis(), List.of()));
+                    delivery.offer(WatchEvent.base(gid, 0L, notification.commitTimestampMillis(), List.of()),
+                            EVENT_OVERHEAD);
                     baseLanded();
                 }
                 cursor.put(gid, delta.toVersion());
                 advanced = true;
                 List<ConfigChange> matching = new ArrayList<>();
+                long bytes = EVENT_OVERHEAD;
                 for (ConfigMutation m : delta.mutations()) {
                     if (!target.matches(m.key())) {
                         continue;
                     }
+                    bytes += changeBytes(m.key(), m instanceof ConfigMutation.Put put ? put.valueUnsafe() : null);
                     matching.add(switch (m) {
                         case ConfigMutation.Put put ->
                                 ConfigChange.put(put.key(), put.valueUnsafe(), delta.toVersion());
@@ -999,7 +1166,7 @@ final class FullChainWatch {
                 }
                 if (!matching.isEmpty()) {
                     delivery.offer(new WatchEvent(gid, delta.toVersion(), notification.commitTimestampMillis(),
-                            matching));
+                            matching), bytes);
                 }
             }
         } finally {
@@ -1051,8 +1218,12 @@ final class FullChainWatch {
         verifier.verifyBase(a, ChainAttestation.sha256Prefix(body, parsed.trailerStart()));
         long seq = e.snapshotSeq();
         long live = cursor.get(e.gid());
-        if (seq < live && !floors.containsKey(e.gid())) {
-            return; // an older (genuine) base on a live position: discarded, never a regression
+        if (seq <= live && !floors.containsKey(e.gid())) {
+            // An older base on a live position would be a regression. One at exactly the live position tells the
+            // application nothing its verified chain did not, and the attestation carries no nonce, so a relay
+            // could replay it at will to fill the delivery buffer with copies of the shard. Discarded, not
+            // terminal: an honest node's W6-3 catch-up of an idle shard can land exactly at the live position.
+            return;
         }
         // Two floors survive the cleared cursor of every re-bootstrap path: the position held before it and the
         // epoch high-water (watch and client-wide). A base below either is a captured older state. Not terminal - a
@@ -1070,14 +1241,16 @@ final class FullChainWatch {
         cursor.put(e.gid(), seq);
         verifier.advance(e.gid(), a.signingEpoch());
         List<ConfigChange> puts = new ArrayList<>();
+        long[] bytes = {EVENT_OVERHEAD};
         parsed.snapshot().data().forEach((key, vv) -> {
             if (target.matches(key)) {
                 puts.add(ConfigChange.put(key, vv.valueUnsafe(), seq));
+                bytes[0] += changeBytes(key, vv.valueUnsafe());
             }
         });
         // Emitted even when empty: a base replaces the target's state within the shard, so an empty one is how
         // the application learns that every key it held there is gone (W5-10a).
-        delivery.offer(WatchEvent.base(e.gid(), seq, a.commitTimestampMillis(), puts));
+        delivery.offer(WatchEvent.base(e.gid(), seq, a.commitTimestampMillis(), puts), bytes[0]);
         baseLanded();
         checkpoint(link);
         settleProgress(link, e.gid());
@@ -1175,7 +1348,7 @@ final class FullChainWatch {
             done.complete(null);
             return;
         }
-        outbound.execute(() -> {
+        send(() -> {
             try {
                 live.conn.send(new EdgeFrame.WatchCancel(live.watchId), WIRE); // best-effort cancel
             } catch (IOException ignored) {
@@ -1187,44 +1360,86 @@ final class FullChainWatch {
     }
 
     /**
-     * Acks the max applied S on the live connection and schedules one cursor-then-epoch write. The snapshot of both
-     * is taken here, on the loop, so the write can never pair a cursor with an epoch from a later delta.
+     * Acks the max applied S on the live connection and hands one cursor-plus-epochs checkpoint to delivery, which
+     * releases it for publishing and persisting once the application holds every event before it. The snapshot of
+     * both is taken here, on the loop, so a write can never pair a cursor with an epoch from a later delta.
      */
     private void checkpoint(Link link) {
         long maxS = 0L;
         for (long s : cursor.values()) {
             maxS = Math.max(maxS, s);
         }
-        EdgeFrame.CursorAck ack = new EdgeFrame.CursorAck(maxS);
-        WatchLink conn = link.conn;
-        outbound.execute(() -> {
-            try {
-                conn.send(ack, WIRE);
-            } catch (IOException ignored) {
-                // reconnect re-creates and re-acks
-            }
-        });
+        link.ackToSend.set(maxS);
+        if (link.ackScheduled.compareAndSet(false, true)) {
+            WatchLink conn = link.conn;
+            send(() -> {
+                link.ackScheduled.set(false);
+                long ack = link.ackToSend.getAndSet(-1L);
+                if (ack < 0) {
+                    return;
+                }
+                try {
+                    conn.send(new EdgeFrame.CursorAck(ack), WIRE);
+                } catch (IOException ignored) {
+                    // reconnect re-creates and re-acks
+                }
+            });
+        }
         SignedChainVerifier.EpochCheckpoint epochs = verifier.takeCheckpoint();
+        WatchCursor position = persistableCursor();
+        WriteMode mode;
         if (positionUnknown) {
             // Neither the cursor (see positionUnknown) nor, so it is never durable ahead of one, the epochs: they
             // are folded into the first write once every shard's position is known.
-            persistence.execute(() -> unwritten = unwritten.merge(epochs));
-            return;
+            mode = WriteMode.HOLD;
+        } else if (cursorKey == null) {
+            mode = WriteMode.EPOCHS_ONLY;
+        } else {
+            mode = WriteMode.SAVE;
+            persistedShadow = toMap(position);
         }
-        WatchCursor toSave = cursorKey == null ? null : persistableCursor();
-        if (toSave != null) {
-            persistedShadow = toMap(toSave);
+        delivery.checkpoint(new PersistPoint(position, mode, epochs));
+    }
+
+    /**
+     * A checkpoint the application has caught up with (called under the delivery lock, so in checkpoint order):
+     * publish it, and merge it into the one pending write, so a stalled store holds one write, never a queue.
+     */
+    private void released(PersistPoint p) {
+        publishedCursor = p.cursor();
+        synchronized (writeSlotLock) {
+            writeSlot = writeSlot == null ? p : (PersistPoint) writeSlot.merge(p);
+            if (writeScheduled) {
+                return;
+            }
+            writeScheduled = true;
         }
-        persistence.execute(() -> write(toSave, epochs));
+        persistence.execute(this::writeLatest);
+    }
+
+    private void writeLatest() {
+        PersistPoint p;
+        synchronized (writeSlotLock) {
+            p = writeSlot;
+            writeSlot = null;
+            writeScheduled = false;
+        }
+        if (p != null) {
+            write(p);
+        }
     }
 
     /** Persistence lane: the cursor first, then the epochs it covers; the result comes back as an event. */
-    private void write(WatchCursor toSave, SignedChainVerifier.EpochCheckpoint epochs) {
-        SignedChainVerifier.EpochCheckpoint pending = unwritten.merge(epochs);
+    private void write(PersistPoint p) {
+        if (p.mode() == WriteMode.HOLD) {
+            unwritten = unwritten.merge(p.epochs());
+            return;
+        }
+        SignedChainVerifier.EpochCheckpoint pending = unwritten.merge(p.epochs());
         UnavailableException failure = null;
-        if (toSave != null) {
+        if (p.mode() == WriteMode.SAVE) {
             try {
-                cursorStore.save(cursorKey, toSave);
+                cursorStore.save(cursorKey, p.cursor());
             } catch (RuntimeException e) {
                 failure = new UnavailableException("failed to persist the watch cursor: " + e.getMessage(), e);
             }
@@ -1242,9 +1457,10 @@ final class FullChainWatch {
     }
 
     /**
-     * The cursor to persist. A shard waiting for the base of a forced re-bootstrap sits at 0 in memory, and a
-     * persisted 0 reads back as a from-now component that a restart would anchor at the next signed "now",
-     * skipping everything after its old position (W6-1, W8-4a rule 10). Such a shard is persisted at its floor.
+     * The cursor to persist and publish. A shard waiting for the base of a forced re-bootstrap sits at 0 in memory
+     * while its true position is its floor; it is persisted at the floor, so a restart resumes from there
+     * (W8-4a rule 10). A shard at 0 with no floor is at position 0 and is kept: a restart that reads a 0 asks
+     * for the base, never resumes it from-now.
      */
     private WatchCursor persistableCursor() {
         if (floors.isEmpty()) {
@@ -1255,20 +1471,40 @@ final class FullChainWatch {
         return sorted(merged);
     }
 
-    private void publish() {
-        publishedCursor = buildCursor();
-    }
-
     /** The wire cursor: components sorted by UNSIGNED gid ascending; empty means from-now. */
     private WatchCursor buildCursor() {
-        return cursor.isEmpty() ? WatchCursor.fromNow() : sorted(cursor);
+        return cursor.isEmpty() ? WatchCursor.fromNow(topologyEpoch) : sorted(cursor);
     }
 
-    private static WatchCursor sorted(Map<Integer, Long> components) {
+    private WatchCursor sorted(Map<Integer, Long> components) {
         List<WatchCursor.Component> list = new ArrayList<>(components.size());
         components.forEach((gid, s) -> list.add(new WatchCursor.Component(gid, s)));
         list.sort(Comparator.comparingLong(c -> Integer.toUnsignedLong(c.gid())));
-        return new WatchCursor(list);
+        return new WatchCursor(topologyEpoch, list);
+    }
+
+    private static final long EVENT_OVERHEAD = 64;
+
+    private static long changeBytes(String key, byte[] value) {
+        return 48L + 2L * key.length() + (value == null ? 0 : value.length);
+    }
+
+    /** About what a frame holds in memory while it waits for the loop: its payload bytes, and a little more. */
+    private static long weight(EdgeFrame frame) {
+        return switch (frame) {
+            case EdgeFrame.WatchSnapshotChunk c -> EVENT_OVERHEAD + c.bytes().length;
+            case EdgeFrame.Notify n -> {
+                long w = EVENT_OVERHEAD;
+                for (CommitNotification cn : n.notifications()) {
+                    w += 160; // the delta's header, signature and nonce
+                    for (ConfigMutation m : cn.delta().mutations()) {
+                        w += changeBytes(m.key(), m instanceof ConfigMutation.Put p ? p.valueUnsafe() : null);
+                    }
+                }
+                yield w;
+            }
+            default -> EVENT_OVERHEAD; // a WATCH_EVENT included: it ends this watch, whatever it holds
+        };
     }
 
     private static void sortUnsigned(int[] gids) {

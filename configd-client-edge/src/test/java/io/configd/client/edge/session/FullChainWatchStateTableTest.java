@@ -5,11 +5,13 @@ import io.configd.client.ConfigdException;
 import io.configd.client.ForbiddenException;
 import io.configd.client.GapUnrecoverableException;
 import io.configd.client.StaleStreamException;
+import io.configd.client.StaleTopologyException;
 import io.configd.client.UnavailableException;
 import io.configd.client.edge.session.FcvHarness.FakeLink;
 import io.configd.client.edge.session.FullChainWatch.Phase;
 import io.configd.distribution.wire.EdgeFrame;
 import io.configd.distribution.wire.ErrorCode;
+import io.configd.distribution.wire.WatchCursor;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.TestFactory;
@@ -47,35 +49,36 @@ import static org.junit.jupiter.api.Assertions.fail;
  * failed cursor write, {@code UNT} an untagged WATCH_EVENT, {@code BAS} a verifying base at or above every floor,
  * {@code BLF} a verifying base below the pending floor, {@code COV} the watch's verifying coverage statement for the
  * shard WATCH_CREATED listed, {@code CVM} a verifying coverage statement for a different set (a relay stripped a
- * shard from WATCH_CREATED), {@code CVF} a coverage statement signed by another key. Frames are sent on the row's current connection (the
+ * shard from WATCH_CREATED), {@code CVF} a coverage statement signed by another key, {@code STH} a per-watch
+ * STALE_TOPOLOGY naming topology epoch 2, {@code BEQ} a verifying base at exactly the live position of shard 0. Frames are sent on the row's current connection (the
  * pending one in S0b, the live one in S1-S3, the dying one in S4, the one left behind in S5, an unknown one in S0).
  */
 class FullChainWatchStateTableTest {
 
     enum Ev {
         RS, UP, RUP, CRT, EVT, NTF, PRG, WPR, STL, GAP, FRB, ACK, DWN, BST, BEX, GVU, TKF, TKS, CLS, PSF, UNT, BAS, BLF,
-        COV, CVM, CVF
+        COV, CVM, CVF, STH, BEQ
     }
 
     private static final String TABLE = """
-            #     RS   UP   RUP  CRT     EVT     NTF     PRG     WPR  STL  GAP     FRB      ACK     DWN  BST  BEX  GVU     TKF  TKS      CLS  PSF     UNT     BAS     BLF     COV     CVM     CVF
-            S0    S0b  S0   S1   S0      S0      S0      S0      S0   S0   S0      S0       S0      S0   S5   S0   T2:Unav S0   T1:Stale C    S0      T2:CVE  S0      S0      S0      S0      S0
-            S0b   S0b  S1   S1   T2:CVE  T2:CVE  T2:CVE  T2:CVE  S0b  S0b  S0b     S0b      S0b     S5   S5   S0b  T2:Unav S0b  T1:Stale C    S0b     T2:CVE  T2:CVE  T2:CVE  T2:CVE  T2:CVE  T2:CVE
-            S1    S0b  S1   S1   S1b     T2:CVE  T2:CVE  T2:CVE  S1   S1   S4:Gap  S5:Forb  S5:Unav S5   S1   S1   T2:Unav S1   T1:Stale C    S5:Unav T2:CVE  T2:CVE  T2:CVE  T2:CVE  T2:CVE  T2:CVE
-            S1b   S0b  S1b  S1   T2:CVE  T2:CVE  T2:CVE  T2:CVE  S1b  S1b  S4:Gap  S5:Forb  S5:Unav S5   S1b  S1b  T2:Unav S1b  T1:Stale C    S5:Unav T2:CVE  T2:CVE  T2:CVE  S3      T2:CVE  T2:CVE
-            S2    S0b  S2   S1   T2:CVE  T2:CVE  T2:CVE  S2      S2   S2   S4:Gap  S5:Forb  S5:Unav S5   S2   S2   T2:Unav S2   T1:Stale C    S5:Unav T2:CVE  S3      S4:Unav T2:CVE  T2:CVE  T2:CVE
-            S3    S0b  S3   S1   T2:CVE  T2:CVE  S3      S3      S3   S3   S4:Gap  S5:Forb  S5:Unav S5   S3   S3   T2:Unav S3   T1:Stale C    S5:Unav T2:CVE  S3      S3      T2:CVE  T2:CVE  T2:CVE
-            S4    S0b  S4   S1   S4      S4      S4      S4      S4   S4   S4      S4       S4      S5   S4   S4   T2:Unav S4   T1:Stale C    S4      T2:CVE  S4      S4      S4      S4      S4
-            S5    S0b  S5   S1   S5      S5      S5      S5      S5   S5   S5      S5       S5      S5   S5   S0   T2:Unav S5   T1:Stale C    S5      T2:CVE  S5      S5      S5      S5      S5
-            T1    T1   T1   T1   T1      T1      T1      T1      T1   T1   T1      T1       T1      T1   T1   T1   T1      T1   T1       T1   T1      T1      T1      T1      T1      T1      T1
-            T2    T2   T2   T2   T2      T2      T2      T2      T2   T2   T2      T2       T2      T2   T2   T2   T2      T2   T2       T2   T2      T2      T2      T2      T2      T2      T2
-            C     C    C    C    C       C       C       C       C    C    C       C        C       C    C    C    C       C    C        C    C       C       C       C       C       C       C
+            #    RS   UP   RUP  CRT     EVT     NTF     PRG     WPR  STL  GAP     FRB      ACK      DWN  BST  BEX  GVU      TKF  TKS       CLS  PSF      UNT     BAS     BLF      COV     CVM     CVF     STH      BEQ
+            S0   S0b  S0   S1   S0      S0      S0      S0      S0   S0   S0      S0       S0       S0   S5   S0   T2:Unav  S0   T1:Stale  C    S0       T2:CVE  S0      S0       S0      S0      S0      S0       S0
+            S0b  S0b  S1   S1   T2:CVE  T2:CVE  T2:CVE  T2:CVE  S0b  S0b  S0b     S0b      S0b      S5   S5   S0b  T2:Unav  S0b  T1:Stale  C    S0b      T2:CVE  T2:CVE  T2:CVE   T2:CVE  T2:CVE  T2:CVE  S0b      T2:CVE
+            S1   S0b  S1   S1   S1b     T2:CVE  T2:CVE  T2:CVE  S1   S1   S4:Gap  S5:Forb  S5:Unav  S5   S1   S1   T2:Unav  S1   T1:Stale  C    S5:Unav  T2:CVE  T2:CVE  T2:CVE   T2:CVE  T2:CVE  T2:CVE  S4:Topo  T2:CVE
+            S1b  S0b  S1b  S1   T2:CVE  T2:CVE  T2:CVE  T2:CVE  S1b  S1b  S4:Gap  S5:Forb  S5:Unav  S5   S1b  S1b  T2:Unav  S1b  T1:Stale  C    S5:Unav  T2:CVE  T2:CVE  T2:CVE   S3      T2:CVE  T2:CVE  S4:Topo  T2:CVE
+            S2   S0b  S2   S1   T2:CVE  T2:CVE  T2:CVE  S2      S2   S2   S4:Gap  S5:Forb  S5:Unav  S5   S2   S2   T2:Unav  S2   T1:Stale  C    S5:Unav  T2:CVE  S3      S4:Unav  T2:CVE  T2:CVE  T2:CVE  S4:Topo  S4:Unav
+            S3   S0b  S3   S1   T2:CVE  T2:CVE  S3      S3      S3   S3   S4:Gap  S5:Forb  S5:Unav  S5   S3   S3   T2:Unav  S3   T1:Stale  C    S5:Unav  T2:CVE  S3      S3       T2:CVE  T2:CVE  T2:CVE  S4:Topo  S3
+            S4   S0b  S4   S1   S4      S4      S4      S4      S4   S4   S4      S4       S4       S5   S4   S4   T2:Unav  S4   T1:Stale  C    S4       T2:CVE  S4      S4       S4      S4      S4      S4       S4
+            S5   S0b  S5   S1   S5      S5      S5      S5      S5   S5   S5      S5       S5       S5   S5   S0   T2:Unav  S5   T1:Stale  C    S5       T2:CVE  S5      S5       S5      S5      S5      S5       S5
+            T1   T1   T1   T1   T1      T1      T1      T1      T1   T1   T1      T1       T1       T1   T1   T1   T1       T1   T1        T1   T1       T1      T1      T1       T1      T1      T1      T1       T1
+            T2   T2   T2   T2   T2      T2      T2      T2      T2   T2   T2      T2       T2       T2   T2   T2   T2       T2   T2        T2   T2       T2      T2      T2       T2      T2      T2      T2       T2
+            C    C    C    C    C       C       C       C       C    C    C       C        C        C    C    C    C        C    C         C    C        C       C       C        C       C       C       C        C
             """;
 
     private static final Map<String, Class<? extends ConfigdException>> CAUSES = Map.of(
             "Gap", GapUnrecoverableException.class, "Forb", ForbiddenException.class,
             "Unav", UnavailableException.class, "CVE", ChainVerificationException.class,
-            "Stale", StaleStreamException.class);
+            "Stale", StaleStreamException.class, "Topo", StaleTopologyException.class);
 
     private static KeyPair key;
 
@@ -152,6 +155,21 @@ class FullChainWatchStateTableTest {
                 }
             }
         }
+        if (ev == Ev.STH && outcome == Phase.S4_REBOOTSTRAP_PENDING && state != Phase.S4_REBOOTSTRAP_PENDING) {
+            // The refusal named epoch 2: the next create names it, without a position of epoch 1, and the watch
+            // keeps epoch 1 until a coverage statement signed at 2 verifies.
+            cell.h.post(new FullChainWatch.ConnectionDown(cell.current, topo()));
+            cell.h.post(new FullChainWatch.BackoffExpired());
+            cell.h.post(new FullChainWatch.ReaderStarting(cell.fresh));
+            cell.h.post(new FullChainWatch.ConnectionUp(cell.fresh));
+            EdgeFrame.WatchCreate create = cell.fresh.lastCreate();
+            assertEquals(2L, create.cursor().topologyEpoch());
+            assertTrue(create.cursor().isFromNow() && create.withInitialSnapshot());
+            assertEquals(WatchCursor.INITIAL_TOPOLOGY_EPOCH, cell.h.watch.topologyEpoch());
+        }
+        if (ev == Ev.BEQ && outcome == Phase.S3_STREAMING) {
+            assertEquals(eventsBefore, cell.h.events.size(), "a base at the live position is discarded");
+        }
         if (ev == Ev.UP && state != Phase.S0B_READER_LIVE) {
             assertNull(cell.fresh.lastCreate(), "nothing is created on a connection whose reader this watch never saw");
         }
@@ -160,9 +178,13 @@ class FullChainWatchStateTableTest {
             EdgeFrame.WatchCreate create = on.lastCreate();
             assertNotNull(create, "WATCH_CREATE on the authenticated connection");
             assertTrue(create.signedBase() && create.shardBound() && create.signedProgress());
-            boolean basePending = state == Phase.S2_AWAIT_BASE || state == Phase.S4_REBOOTSTRAP_PENDING;
+            // S3 and S5 hold shard 0 at position 0 (created from-now, never anchored): on the wire a 0 would be
+            // from-now again, so it is resumed by asking for its base (W3-4a).
+            boolean basePending = state == Phase.S2_AWAIT_BASE || state == Phase.S4_REBOOTSTRAP_PENDING
+                    || state == Phase.S3_STREAMING || state == Phase.S5_BACKOFF;
             assertEquals(basePending, create.withInitialSnapshot(),
-                    "a reconnect asks for the base iff a re-bootstrap or a floor is pending");
+                    "a reconnect asks for the base iff a re-bootstrap or a floor is pending, or a shard is at 0");
+            assertEquals(WatchCursor.INITIAL_TOPOLOGY_EPOCH, create.cursor().topologyEpoch());
         }
     }
 
@@ -290,6 +312,11 @@ class FullChainWatchStateTableTest {
                 case COV -> frame(h.coverage(wid, 0));
                 case CVM -> frame(h.coverage(wid, 0, 1));
                 case CVF -> frame(h.forgedCoverage(wid, 0));
+                case STH -> h.post(new FullChainWatch.PerWatchEnded(framesOn, topo()));
+                case BEQ -> {
+                    long c = Math.max(0L, h.cursorOf(0));
+                    frames(h.base(wid, 0, c, c, "base-live", true));
+                }
             }
         }
 
@@ -302,6 +329,11 @@ class FullChainWatchStateTableTest {
                 frame(f);
             }
         }
+    }
+
+    /** A STALE_TOPOLOGY whose oldest vector names topology epoch 2 (RFC 02 W5-9). */
+    private static StaleTopologyException topo() {
+        return new StaleTopologyException("stale topology", ErrorCode.STALE_TOPOLOGY, "", 2L);
     }
 
     private static GapUnrecoverableException gap() {

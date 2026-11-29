@@ -16,7 +16,6 @@ import io.configd.distribution.wire.WatchCursor;
 import io.configd.store.HamtMap;
 import io.configd.store.VersionedValue;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -40,13 +39,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 /**
- * Round-5 verification FINDINGS on the full_chain_verify watch: each test states a guarantee of RFC 02 (W6-1,
- * W8-4a rules 9-10, W8-4, W5-10) or of the review brief (bounded client resources under relay-controlled frames) and
- * FAILS on the reviewed tip ({@code fix/fcv-state-machine} a21c26d). They are kept failing on purpose, as
- * executable findings; each message says what was observed. Tagged {@code verify5-finding}.
+ * Guarantees of the full_chain_verify watch across reconnects, resumes and slow consumers: each test states a
+ * guarantee of RFC 02 (W3-4a, W6-1, W8-4a rules 9-10, W8-4, W5-10) or a bound on client resources under
+ * relay-controlled frames; each message says what a violation looks like.
  */
-@Tag("verify5-finding")
-class FullChainWatchFindingsTest {
+class FullChainWatchResumeAndBoundsTest {
 
     private static final int[] SHARDS = {0, 1};
     private static KeyPair key;
@@ -85,16 +82,16 @@ class FullChainWatchFindingsTest {
     }
 
     /**
-     * FINDING (W6-1 / W8-4 "no skip goes undetected"): a covered shard whose signed position is 0 - it has never been
+     * W3-4a / W6-1 / W8-4 "no skip goes undetected": a covered shard whose signed position is 0 - it has never been
      * written; the serving node signs latestSeq 0 and the watch counts it current at 0 - is held in the cursor as 0,
-     * which on the wire means "from now" (W3-4). Commits 1 and 2 land on it; the relay withholds the NOTIFY that
+     * which on the wire would mean "from now" (W3-4), so the reconnect must ask for its base instead. Commits 1 and 2 land on it; the relay withholds the NOTIFY that
      * carries commit 1 and closes the connection (a plain connection reset with the frame in flight does the same).
-     * The reconnect sends component 0 without with_initial_snapshot, the honest server tails that shard from its
-     * frontier, and the next signed "now" anchors it at 2: the application never learns of commits 1 and 2 and the
-     * watch is healthy.
+     * Resumed with component 0 and no with_initial_snapshot, the honest server would tail that shard from its
+     * frontier and the next signed "now" would anchor it at 2, so the application would never learn of commits 1
+     * and 2 while the watch looked healthy.
      */
     @Test
-    void aShardSignedCurrentAtZeroIsResumedFromNowAndItsFirstCommitsAreSkipped() {
+    void aShardSignedCurrentAtZeroIsResumedWithItsBaseSoNoCommitIsSkipped() {
         FcvHarness h = new FcvHarness(key, null, new InMemoryCursorStore(), new InMemoryEpochStore(),
                 HostileServerLimits.defaults(), prefix(), null, Long.MAX_VALUE);
         FakeLink c1 = connect(h, "c1");
@@ -141,14 +138,13 @@ class FullChainWatchFindingsTest {
     }
 
     /**
-     * FINDING (W8-4a rule 10 applied to the public cursor): while a forced re-bootstrap is pending, the driver
-     * persists the owed shard at max(cursor, floor) - never 0 - because a 0 reads back as from-now. The cursor it
-     * publishes to the application ({@code Watch.cursor()}) is the raw cleared cursor, 0. An application that
-     * checkpoints that cursor and later resumes with {@code WatchOptions.resume(cursor)} creates a from-now watch
-     * with no base request and silently skips every commit after the position it held (here 6).
+     * W8-4a rule 10 applied to the public cursor: while a forced re-bootstrap is pending, {@code Watch.cursor()} is
+     * what the driver persists, the owed shard at max(cursor, floor), not the raw cleared cursor. An application that
+     * checkpoints it and later resumes with {@code WatchOptions.resume(cursor)} must never get a from-now watch with
+     * no base request, which would skip every commit after the position it held (here 6).
      */
     @Test
-    void thePublishedCursorFallsToFromNowWhileAReBootstrapIsPending() {
+    void thePublishedCursorKeepsTheOwedPositionWhileAReBootstrapIsPending() {
         FcvHarness h = new FcvHarness(key, null, new InMemoryCursorStore(), new InMemoryEpochStore(),
                 HostileServerLimits.defaults(), prefix(), null, Long.MAX_VALUE);
         FakeLink c1 = connect(h, "c1");
@@ -187,14 +183,13 @@ class FullChainWatchFindingsTest {
     }
 
     /**
-     * FINDING (W6-1 at-least-once / W5-10a "the application's state can outlive the driver"): the cursor is
-     * persisted as soon as a delta verifies, on the persistence lane, independently of whether the application has
-     * received the event. A subscriber that has not yet requested it (Flow backpressure) or a slow onNext leaves the
-     * event in the delivery buffer while its position is already durable; a crash there resumes after it and the
-     * application never sees that commit.
+     * W6-1 at-least-once / W5-10a "the application's state can outlive the driver": a verified delta's position is
+     * made durable only once the application has received the event. A subscriber that has not yet requested it
+     * (Flow backpressure) or a slow onNext leaves the event in the delivery buffer, and its position must not be
+     * durable yet, or a crash there would resume after it and the application would never see that commit.
      */
     @Test
-    void theCursorIsDurableBeforeTheApplicationHasTheEvent() {
+    void theCursorIsDurableOnlyOnceTheApplicationHasTheEvent() {
         InMemoryCursorStore store = new InMemoryCursorStore();
         FcvHarness h = new FcvHarness(key, "w", store, new InMemoryEpochStore(), HostileServerLimits.defaults(),
                 prefix(), null, 0L); // the subscriber has requested nothing yet
@@ -354,14 +349,13 @@ class FullChainWatchFindingsTest {
     }
 
     /**
-     * FINDING (bounded resources): once a socket write blocks - the relay simply stops reading the client's side -
-     * every advancing NOTIFY still queues one more CURSOR_ACK task on the outbound lane, and the outbound lane does not
-     * feed {@code wantsMoreFrames}, so the reader is never parked and the queue grows with every genuine frame the
-     * relay forwards, while the watch stays healthy (signed progress keeps arriving). There is no write timeout on
-     * {@code EdgeConnection.send}.
+     * Bounded resources: once a socket write blocks - the relay simply stops reading the client's side - the
+     * genuine frames the relay keeps forwarding must not queue one CURSOR_ACK each on the outbound lane: acks
+     * coalesce, and the outbound backlog feeds {@code wantsMoreFrames}. ({@code EdgeConnection} also fails a write
+     * blocked past the read-idle deadline.)
      */
     @Test
-    void aBlockedSocketWriteGrowsTheOutboundLaneWithoutBound() throws Exception {
+    void aBlockedSocketWriteLeavesTheOutboundLaneBounded() throws Exception {
         ExecutorService pool = Executors.newCachedThreadPool(daemon());
         BlockingLink link = new BlockingLink(true);
         try {
@@ -379,12 +373,11 @@ class FullChainWatchFindingsTest {
     }
 
     /**
-     * FINDING (bounded resources): a cursor store that stalls (fsync on a saturated or hung disk) holds the
-     * persistence lane, and every advancing frame queues another cursor-plus-epoch write behind it. The persistence
-     * lane does not feed {@code wantsMoreFrames} either, so the relay (or just a fast stream) grows it without bound.
+     * Bounded resources: a cursor store that stalls (fsync on a saturated or hung disk) holds the persistence lane;
+     * the writes of every later advancing frame must merge into one pending write, not queue one each behind it.
      */
     @Test
-    void aStalledCursorStoreGrowsThePersistenceLaneWithoutBound() throws Exception {
+    void aStalledCursorStoreLeavesThePersistenceLaneBounded() throws Exception {
         ExecutorService pool = Executors.newCachedThreadPool(daemon());
         StalledStore store = new StalledStore();
         BlockingLink link = new BlockingLink(false);
@@ -403,15 +396,13 @@ class FullChainWatchFindingsTest {
     }
 
     /**
-     * FINDING (bounded resources, W5-10 "bound the bytes it holds"): the delivery backlog is capped at
-     * {@code BACKLOG_CAP} events, not bytes, and a genuine base whose seq equals the live cursor is accepted and
-     * re-delivered every time it arrives (it is not "older"; the attestation carries no nonce, so a relay that
-     * recorded it once can replay it at will). With the consumer behind, the client then holds BACKLOG_CAP copies of a
-     * whole shard: here 4096 x 16 KiB = 64 MiB against a configured snapshot cap of 64 KiB, and with the default cap
-     * (512 MiB) the bound is 4096 x 512 MiB.
+     * Bounded resources, W5-10 "bound the bytes it holds" and W8-4b: a genuine base whose seq equals the live cursor
+     * carries no nonce, so a relay that recorded it once can replay it at will. With the consumer behind, the bytes
+     * held for the application must stay within a few snapshot caps, not BACKLOG_CAP copies of a whole shard: a base
+     * at the live position is discarded, and the delivery backlog is bounded in bytes as well as events.
      */
     @Test
-    void aReplayedGenuineBaseMultipliesTheBytesHeldByTheDeliveryBacklog() {
+    void aReplayedGenuineBaseDoesNotMultiplyTheBytesHeldForTheApplication() {
         HostileServerLimits d = HostileServerLimits.defaults();
         long cap = 64 * 1024;
         HostileServerLimits small = new HostileServerLimits(d.maxFrameBytes(), d.connectTimeoutMs(),
@@ -431,7 +422,7 @@ class FullChainWatchFindingsTest {
             base.forEach(f -> frame(h, l, f));
             replays++;
         }
-        long held = (long) replays * valueBytes;
+        long held = h.watch.deliveryBacklogBytes();
         assertTrue(held <= 4 * cap, "the reader was parked only after " + replays + " copies of the same genuine "
                 + "base (seq 4 = the live cursor) were queued for the application: " + held + " bytes of values "
                 + "held against a snapshot cap of " + cap + " (phase " + h.phase() + ")");

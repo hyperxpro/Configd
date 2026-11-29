@@ -5,32 +5,59 @@ import io.configd.client.edge.WatchEvent;
 import java.util.ArrayDeque;
 import java.util.Objects;
 import java.util.concurrent.Flow;
-import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 /**
  * The application side of a full_chain_verify watch: a bounded handoff from the watch's event loop to its consumer.
  *
- * <p>The loop only appends ({@link #offer}, {@link #end}); it never runs application code and never waits for it.
- * Every subscriber signal, and every completion the application can observe ({@link #runInOrder}), runs on this
- * object's own serial lane, so an {@code onNext} that blocks (or that waits for {@code close()} on another thread)
- * stalls only delivery, never the loop that enforces freshness. The lock guards bookkeeping only and is never held
- * across a subscriber call. The bound is the existing backpressure contract: {@link #backlog} feeds
- * {@code wantsMoreFrames}, which parks the reader once a full buffer is waiting, so the server demotes a slow
- * consumer instead of this side buffering without limit.
+ * <p>The loop only appends ({@link #offer}, {@link #checkpoint}, {@link #end}); it never runs application code and
+ * never waits for it. Every subscriber signal, and every completion the application can observe
+ * ({@link #runInOrder}), runs on this object's own serial lane, so an {@code onNext} that blocks (or that waits for
+ * {@code close()} on another thread) stalls only delivery, never the loop that enforces freshness. The lock guards
+ * bookkeeping only and is never held across a subscriber call. The bound is the existing backpressure contract:
+ * {@link #backlog} and {@link #backlogBytes} feed {@code wantsMoreFrames}, which parks the reader once a full buffer
+ * is waiting, so the server demotes a slow consumer instead of this side buffering without limit.
+ *
+ * <p><b>Checkpoints.</b> A checkpoint (the position to make durable) is released only once every event offered
+ * before it has been handed to the application: {@code onNext} returned, or {@link #poll} took it. Until then it
+ * rides on the last undelivered event, and checkpoints that meet there merge, so the buffer never holds more of them
+ * than events. Releases happen under the lock, so they reach their consumer in offer order. A checkpoint whose
+ * event is dropped (the subscriber cancelled or failed, or the watch ended first) is never released: a position is
+ * durable only once the application has everything up to it (W6-1 at-least-once).
  *
  * <p>An end is ordered after every event offered before it: those are delivered while the subscriber has demand,
- * the rest are dropped, then {@code onError} (none for an application close) and the end's completion run.
+ * the rest are dropped, then {@code onError} (none for an application close) and the end's completion run. A
+ * blocking consumer ({@link #poll}, no subscriber) can still take what was offered before the end.
  */
 final class WatchDelivery {
 
+    /** A position to make durable once the events before it are delivered; two adjacent ones merge. */
+    interface Checkpoint {
+        Checkpoint merge(Checkpoint later);
+    }
+
+    private static final class Entry {
+        final WatchEvent event;
+        final long bytes;
+        Checkpoint after;
+
+        Entry(WatchEvent event, long bytes) {
+            this.event = event;
+            this.bytes = bytes;
+        }
+    }
+
     private final SerialLane lane;
     private final Runnable onDrained;
+    private final Consumer<Checkpoint> release;
     private final Object lock = new Object();
-    private final ArrayDeque<WatchEvent> buffer = new ArrayDeque<>();
-    private final LinkedBlockingQueue<WatchEvent> blockingQueue = new LinkedBlockingQueue<>();
+    private final ArrayDeque<Entry> buffer = new ArrayDeque<>();
 
     // All guarded by lock.
+    private long bufferedBytes;
+    /** The entry whose onNext is running: a checkpoint offered meanwhile waits for it to return. */
+    private Entry inFlight;
     private Flow.Subscriber<? super WatchEvent> subscriber;
     private long demand = Long.MAX_VALUE; // unbounded until a reactive subscriber takes control
     private boolean subscribing;
@@ -41,24 +68,44 @@ final class WatchDelivery {
     private Throwable endCause;
     private Runnable afterEnd;
 
-    WatchDelivery(SerialLane lane, Runnable onDrained) {
+    WatchDelivery(SerialLane lane, Runnable onDrained, Consumer<Checkpoint> release) {
         this.lane = lane;
         this.onDrained = onDrained;
+        this.release = release;
     }
 
-    /** Loop side: hands one event to the consumer; dropped once the watch has ended. */
-    void offer(WatchEvent event) {
+    /** Loop side: hands one event of about {@code bytes} bytes to the consumer; dropped once the watch has ended. */
+    void offer(WatchEvent event, long bytes) {
+        boolean reactive;
         synchronized (lock) {
             if (ended) {
                 return;
             }
-            if (subscriber == null) {
-                blockingQueue.offer(event); // blocking-facade mode; bounded via backlog()
+            buffer.addLast(new Entry(event, bytes));
+            bufferedBytes += bytes;
+            reactive = subscriber != null;
+            if (!reactive) {
+                lock.notifyAll(); // a blocked poll
+            }
+        }
+        if (reactive) {
+            lane.execute(this::drain);
+        }
+    }
+
+    /** Loop side: releases {@code c} once every event offered before it has been handed to the application. */
+    void checkpoint(Checkpoint c) {
+        synchronized (lock) {
+            if (ended) {
                 return;
             }
-            buffer.addLast(event);
+            Entry waitingOn = buffer.isEmpty() ? inFlight : buffer.peekLast();
+            if (waitingOn != null) {
+                waitingOn.after = waitingOn.after == null ? c : waitingOn.after.merge(c);
+            } else {
+                release.accept(c);
+            }
         }
-        lane.execute(this::drain);
     }
 
     /** Loop side: the single end of the stream; {@code cause} null is an application close (no onError). */
@@ -70,6 +117,7 @@ final class WatchDelivery {
             ended = true;
             endCause = cause;
             afterEnd = completion;
+            lock.notifyAll();
         }
         lane.execute(this::drain);
     }
@@ -81,14 +129,38 @@ final class WatchDelivery {
 
     int backlog() {
         synchronized (lock) {
-            return buffer.size() + blockingQueue.size();
+            return buffer.size();
         }
     }
 
+    long backlogBytes() {
+        synchronized (lock) {
+            return bufferedBytes;
+        }
+    }
+
+    /** The blocking facade: the next event within {@code timeoutMs}, or null. Only without a reactive subscriber. */
     WatchEvent poll(long timeoutMs) throws InterruptedException {
-        WatchEvent e = blockingQueue.poll(timeoutMs, TimeUnit.MILLISECONDS);
+        Entry e;
+        synchronized (lock) {
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMs));
+            while ((subscriber != null || buffer.isEmpty()) && !(ended && subscriber == null)) {
+                long left = deadline - System.nanoTime();
+                if (left <= 0) {
+                    break;
+                }
+                TimeUnit.NANOSECONDS.timedWait(lock, left);
+            }
+            e = subscriber == null ? buffer.pollFirst() : null;
+            if (e != null) {
+                bufferedBytes -= e.bytes;
+                if (e.after != null) {
+                    release.accept(e.after);
+                }
+            }
+        }
         onDrained.run();
-        return e;
+        return e == null ? null : e.event;
     }
 
     void subscribe(Flow.Subscriber<? super WatchEvent> sub) {
@@ -97,14 +169,11 @@ final class WatchDelivery {
         synchronized (lock) {
             second = subscriber != null;
             if (!second) {
-                // Events buffered for the blocking facade move to the reactive buffer, in order.
-                WatchEvent e;
-                while ((e = blockingQueue.poll()) != null) {
-                    buffer.addLast(e);
-                }
+                // Events buffered for the blocking facade stay in order for the reactive subscriber.
                 demand = 0;
                 subscribing = true;
                 subscriber = sub;
+                lock.notifyAll();
             }
         }
         if (second) {
@@ -125,7 +194,7 @@ final class WatchDelivery {
     private void drain() {
         while (true) {
             Flow.Subscriber<? super WatchEvent> sub;
-            WatchEvent next = null;
+            Entry next = null;
             Throwable error = null;
             Runnable completion = null;
             synchronized (lock) {
@@ -136,9 +205,11 @@ final class WatchDelivery {
                 } else if (live && requestError != null) {
                     error = requestError;
                     done = true;
-                    buffer.clear();
+                    clear();
                 } else if (live && demand > 0 && !buffer.isEmpty()) {
                     next = buffer.pollFirst();
+                    bufferedBytes -= next.bytes;
+                    inFlight = next;
                     if (demand != Long.MAX_VALUE) {
                         demand--;
                     }
@@ -152,18 +223,29 @@ final class WatchDelivery {
                         error = endCause;
                         done = true;
                     }
-                    buffer.clear();
+                    if (sub != null) {
+                        clear();
+                    }
                 } else {
                     break;
                 }
             }
             if (next != null) {
+                boolean handed = false;
                 try {
-                    sub.onNext(next);
+                    sub.onNext(next.event);
+                    handed = true;
                 } catch (RuntimeException ex) {
                     synchronized (lock) {
                         done = true;
-                        buffer.clear();
+                        clear();
+                    }
+                } finally {
+                    synchronized (lock) {
+                        inFlight = null;
+                        if (handed && next.after != null) {
+                            release.accept(next.after);
+                        }
                     }
                 }
                 continue;
@@ -180,6 +262,11 @@ final class WatchDelivery {
             }
         }
         onDrained.run();
+    }
+
+    private void clear() {
+        buffer.clear();
+        bufferedBytes = 0;
     }
 
     private final class Subscription implements Flow.Subscription {
@@ -199,7 +286,7 @@ final class WatchDelivery {
         public void cancel() {
             synchronized (lock) {
                 done = true;
-                buffer.clear();
+                clear();
             }
         }
     }

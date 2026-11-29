@@ -292,7 +292,9 @@ public final class EdgeConnection implements WatchLink {
             }
             case EdgeFrame.WatchCanceled wc -> {
                 // Carry the watch_id so a multiplexed handler can terminate only this watch.
-                return reactWatch(wc.watchId(), ErrorClassifier.classify(wc.code(), Carrier.WATCH_CANCELED, wc.message()));
+                long epoch = wc.hasOldest() ? wc.oldest().topologyEpoch() : 0L;
+                return reactWatch(wc.watchId(),
+                        ErrorClassifier.classify(wc.code(), Carrier.WATCH_CANCELED, wc.message(), epoch));
             }
             case EdgeFrame.Heartbeat hb -> handler.onHeartbeat(hb);
             case EdgeFrame.Auth ignored -> {

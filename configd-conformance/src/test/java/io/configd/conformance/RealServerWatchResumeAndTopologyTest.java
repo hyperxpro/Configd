@@ -69,14 +69,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 /**
- * Round-5 verification FINDINGS against a live {@link FanOutServer} through a scripted relay (the RFC 02 W8-4
- * adversary: it forwards, drops and closes, holding no key). Each test FAILS on the reviewed tip
- * ({@code fix/fcv-state-machine} a21c26d) and is kept failing as an executable finding; the messages say what was
- * observed. Tagged {@code verify5-finding}.
+ * Watch resume and topology guarantees against a live {@link FanOutServer} through a scripted relay (the RFC 02
+ * W8-4 adversary: it forwards, drops and closes, holding no key), for both trust modes; the messages say what a
+ * violation looks like.
  */
 @Timeout(120)
-@Tag("verify5-finding")
-class RealServerFullChainVerifyFindingsTest {
+class RealServerWatchResumeAndTopologyTest {
 
     private static final long T0 = 1_700_000_000_000L;
     private static final String TOKEN = "s3cr3t-fcv-token";
@@ -99,19 +97,22 @@ class RealServerFullChainVerifyFindingsTest {
     }
 
     /**
-     * FINDING (liveness, W8-4d "Topology changes" / W3-5): a serving node at topology epoch 2 - a deployment whose
-     * descriptor was minted after a reshard - refuses every WATCH_CREATE the reference client sends, because the client
-     * always sends the static epoch 1 ({@code WatchCursor.fromNow()} / {@code new WatchCursor(List)}). A
-     * full_chain_verify watch re-bootstraps into the same refusal until W8-4c ends it stale; it is never created.
+     * Liveness, W8-4d "Topology changes" / W3-5 / W5-9: a serving node at topology epoch 2 - a deployment whose
+     * descriptor was minted after a reshard - refuses a fresh client's epoch-1 WATCH_CREATE with a STALE_TOPOLOGY that
+     * names epoch 2; the full_chain_verify watch re-hydrates there and is created once the coverage signed at epoch 2
+     * verifies.
      */
+    @Tag("clause:W3-5")
+    @Tag("clause:W8-4d")
     @Test
-    void aServerAtTopologyEpochTwoNeverCreatesAFullChainVerifyWatch() throws Exception {
+    void aServerAtTopologyEpochTwoCreatesAFullChainVerifyWatch() throws Exception {
         assertCreatedAtEpochTwo(WatchTarget.prefix("/app/").with(WatchTarget.Flag.FULL_CHAIN_VERIFY));
     }
 
-    /** FINDING (liveness): the same for a trusted-edge watch - it is never created at a topology epoch other than 1. */
+    /** Liveness, W3-5 / W5-9: the same for a trusted-edge watch. */
+    @Tag("clause:W3-5")
     @Test
-    void aServerAtTopologyEpochTwoNeverCreatesATrustedEdgeWatch() throws Exception {
+    void aServerAtTopologyEpochTwoCreatesATrustedEdgeWatch() throws Exception {
         assertCreatedAtEpochTwo(WatchTarget.prefix("/app/"));
     }
 
@@ -145,25 +146,27 @@ class RealServerFullChainVerifyFindingsTest {
     }
 
     /**
-     * FINDING (W6-1 / W8-4 "no skip goes undetected", full_chain_verify): the shard has never been written, so the
+     * W3-4a / W6-1 / W8-4 "no skip goes undetected", full_chain_verify: the shard has never been written, so the
      * serving node signs latestSeq 0 and the watch is current at 0. Commit 1 lands; the relay drops the NOTIFY that
-     * carries it and closes the connection. The client reconnects with cursor component 0, which the server reads as
-     * from-now (FanOutConnectionDriver.coreCursorFor), so commit 1 is never sent; commit 2 then arrives as a
-     * verifying delta 1->2 that anchors the from-now component. The application gets "2" and never "1", and the watch
-     * stays healthy.
+     * carries it and closes the connection. A reconnect with cursor component 0 would be served from-now
+     * (FanOutConnectionDriver.coreCursorFor), so the client asks for the base instead, and the application gets "1".
      */
+    @Tag("clause:W3-4")
+    @Tag("clause:W8-4a")
     @Test
-    void aFullChainVerifyWatchSilentlyLosesTheFirstCommitOfAnEmptyShardAcrossAReconnect() throws Exception {
+    void aFullChainVerifyWatchKeepsTheFirstCommitOfAnEmptyShardAcrossAReconnect() throws Exception {
         assertNoLossAcrossReconnect(WatchTarget.prefix("/app/").with(WatchTarget.Flag.FULL_CHAIN_VERIFY),
                 (conn, f) -> conn == 0 && f instanceof EdgeFrame.Notify);
     }
 
     /**
-     * FINDING (W6-1, trusted-edge): the same loss without any malice - a connection reset that takes the in-flight
+     * W3-4a / W6-1, trusted-edge: the same without any malice - a connection reset that takes the in-flight
      * WATCH_EVENT of an empty shard's first commit with it - on the default trusted-edge watch.
      */
+    @Tag("clause:W3-4")
+    @Tag("clause:W6-1")
     @Test
-    void aTrustedEdgeWatchSilentlyLosesTheFirstCommitOfAnEmptyShardAcrossAReconnect() throws Exception {
+    void aTrustedEdgeWatchKeepsTheFirstCommitOfAnEmptyShardAcrossAReconnect() throws Exception {
         assertNoLossAcrossReconnect(WatchTarget.prefix("/app/"),
                 (conn, f) -> conn == 0 && f instanceof EdgeFrame.WatchEvent);
     }
