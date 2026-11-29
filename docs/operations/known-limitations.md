@@ -134,8 +134,19 @@ corrupt cursor file, including one that happens after a process restart), the Ja
 whose `isBase()` is true. Its changes are the complete state of the watch's target within that shard; every key of
 the target the application holds from that shard and that is not listed has been deleted, including when the list
 is empty. Merging a base as ordinary upserts keeps deleted values alive. The events that delivered a key carry its
-shard (`gid`), and a key never changes shard, so an application that persists its own copy should persist each
-key's `gid` with it.
+shard (`gid`), so an application that persists its own copy should persist each key's `gid` with it, and record it
+anew whenever an event delivers the key. A shard that holds no data has no snapshot, and its base is an empty one at
+version 0. Within one topology epoch a key never changes shard. A reshard (a new topology epoch) can renumber shards
+and move a key to another `gid`: the client then sends an empty base for every shard of the old epoch that the new
+epoch does not have, and a base for every shard of the new epoch. An application that applies each base to the keys
+it holds under that `gid` converges, though a key that moved can be absent between two of those bases. If the
+client's own cursor record cannot be read, it no longer knows which shards the old epoch had; an application whose
+state outlives the process should then discard its state for any `gid` that the new bases do not cover.
+
+**A re-hydration never moves the application back.** A watch that asks for its bases again (after a gap, a corrupt
+cursor file, or a reconnect while a shard has never been written) keeps every shard's position as a floor. A base
+from a serving node that lags behind that position is not applied, and the client reconnects until a serving node
+has caught up, so neither the application's state nor `Watch.cursor()` regresses.
 
 **A subscription's change stream carries every snapshot as a base too.** When a `subscribeFullStore` or
 `subscribePrefixes` subscription loads a snapshot (its initial hydration, a catch-up, a re-bootstrap after a gap, a
