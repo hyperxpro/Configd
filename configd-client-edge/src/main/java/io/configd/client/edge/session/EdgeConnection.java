@@ -27,7 +27,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /**
  * Physical edge connection: single reader thread (demux: read → bounds → decode → dispatch); serialized
  * writes under one lock (one reader, one writer, no frame interleaving). Hostile-server-hardened: bounds
- * before allocation, CRC before decode, deadlines on all blocking steps, clean exception on any failure.
+ * before allocation, CRC before decode, deadlines on all blocking steps, clean exception on any failure. A write
+ * that stays blocked past the read-idle deadline (a peer that stopped reading) fails the connection, so neither the
+ * writer nor anything queued behind it waits forever.
  */
 public final class EdgeConnection implements WatchLink {
 
@@ -47,6 +49,8 @@ public final class EdgeConnection implements WatchLink {
     private volatile DataInputStream in;
     private volatile Thread reader;
     private volatile boolean closing;
+    /** {@link System#nanoTime} when the write in progress started; 0 while none is. */
+    private volatile long writeStartedNanos;
 
     private volatile Byte pinnedVersion;
     private volatile boolean idleDeadlineArmed;
@@ -112,8 +116,13 @@ public final class EdgeConnection implements WatchLink {
             if (o == null || closing) {
                 throw new IOException("connection is not writable (state=" + state + ")");
             }
-            o.write(wire);
-            o.flush();
+            writeStartedNanos = System.nanoTime() | 1L;
+            try {
+                o.write(wire);
+                o.flush();
+            } finally {
+                writeStartedNanos = 0L;
+            }
         }
     }
 
@@ -190,6 +199,38 @@ public final class EdgeConnection implements WatchLink {
         t.setDaemon(true);
         this.reader = t;
         t.start();
+        Thread.ofVirtual().name(readerThreadName + "-write-deadline").start(this::runWriteDeadline);
+    }
+
+    /**
+     * Fails the connection once one write has been blocked longer than the read-idle deadline. The socket is
+     * reset (SO_LINGER 0) rather than closed gracefully: a TLS close would first queue its close_notify behind the
+     * very write that is stuck.
+     */
+    private void runWriteDeadline() {
+        long deadlineNanos = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(limits.readIdleDeadlineMs());
+        long periodMs = Math.max(10L, limits.readIdleDeadlineMs() / 4L);
+        while (!closing && !terminalDelivered.get()) {
+            try {
+                Thread.sleep(periodMs);
+            } catch (InterruptedException ie) {
+                return;
+            }
+            long started = writeStartedNanos;
+            if (started != 0L && System.nanoTime() - started > deadlineNanos && !closing) {
+                Socket s = socket;
+                if (s != null) {
+                    try {
+                        s.setSoLinger(true, 0);
+                    } catch (IOException ignored) {
+                        // closed meanwhile
+                    }
+                }
+                deliverTerminal(new UnavailableException("an edge write was blocked for more than "
+                        + limits.readIdleDeadlineMs() + " ms: the server is not reading"));
+                return;
+            }
+        }
     }
 
     private void runReader() {
