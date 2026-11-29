@@ -59,11 +59,20 @@ class AwsKmsProviderContractTest extends KmsProviderContract {
 
     static AwsKmsProvider provider(URI endpoint, String keyId, String aad, String accessKeyId, String secretKey,
                                    Duration timeout) {
+        return provider(endpoint, keyId, aad, accessKeyId, secretKey, timeout, null);
+    }
+
+    /** @param caFile {@code tls.ca.file}, or {@code null} for the JDK's default trust */
+    static AwsKmsProvider provider(URI endpoint, String keyId, String aad, String accessKeyId, String secretKey,
+                                   Duration timeout, java.nio.file.Path caFile) {
         Map<String, String> m = new HashMap<>();
         m.put("configd.kms.aws.key.id", keyId);
         m.put("configd.kms.aws.region", REGION);
         m.put("configd.kms.aws.endpoint", endpoint.toString());
         m.put("configd.kms.aws.timeout.ms", Long.toString(timeout.toMillis()));
+        if (caFile != null) {
+            m.put("configd.kms.aws.tls.ca.file", caFile.toString());
+        }
         AwsKmsConfig cfg = AwsKmsConfig.parse(new MapConfig(m), new KmsBootContext(aad));
         return new AwsKmsProvider(cfg,
                 http -> StaticCredentialsProvider.create(AwsBasicCredentials.create(accessKeyId, secretKey)),

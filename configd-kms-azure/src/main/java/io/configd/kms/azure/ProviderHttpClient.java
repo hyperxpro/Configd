@@ -7,6 +7,8 @@ import com.azure.core.http.jdk.httpclient.JdkHttpClientBuilder;
 import com.azure.core.util.Configuration;
 import com.azure.core.util.Context;
 
+import io.configd.common.kms.JdkHttpClientSwitches;
+
 import reactor.core.publisher.Mono;
 
 import java.io.IOException;
@@ -34,7 +36,10 @@ import javax.net.ssl.TrustManagerFactory;
  *       (the {@code https.proxyHost} family), and azure-core would add {@code HTTPS_PROXY} from the environment. The
  *       builder handed to azure-core ignores every proxy and authenticator it is given; only {@code proxy.url}
  *       applies;</li>
- *   <li>trust is the JDK default or exactly {@code tls.ca.file};</li>
+ *   <li>trust is exactly {@code tls.ca.file}, or the JDK's default trust anchors in a context built fresh, so a
+ *       context installed with {@code SSLContext.setDefault} is never used;</li>
+ *   <li>hostname verification is pinned on in the client's SSL parameters, which the JDK keeps even when
+ *       {@code -Djdk.internal.httpclient.disableHostnameVerification} is set;</li>
  *   <li>at the deadline every exchange is torn down ({@code shutdownNow}) and later sends are refused, so an
  *       abandoned retry never reaches the network.</li>
  * </ul>
@@ -53,9 +58,11 @@ final class ProviderHttpClient implements HttpClient, AutoCloseable {
     static ProviderHttpClient create(AzureKeyVaultConfig cfg) {
         ProxySelector proxy = cfg.proxy() == null ? java.net.http.HttpClient.Builder.NO_PROXY
                 : ProxySelector.of(InetSocketAddress.createUnresolved(cfg.proxy().getHost(), cfg.proxy().getPort()));
+        SSLContext tls = sslContext(cfg);
         PinnedBuilder builder = new PinnedBuilder(java.net.http.HttpClient.newBuilder()
                 .proxy(proxy)
-                .sslContext(sslContext(cfg))
+                .sslContext(tls)
+                .sslParameters(JdkHttpClientSwitches.verifyingHostnames(tls))
                 .followRedirects(java.net.http.HttpClient.Redirect.NEVER));
         Duration attempt = cfg.attemptTimeout();
         HttpClient azure = new JdkHttpClientBuilder(builder)
@@ -77,7 +84,8 @@ final class ProviderHttpClient implements HttpClient, AutoCloseable {
     private static SSLContext sslContext(AzureKeyVaultConfig cfg) {
         try {
             if (cfg.caCertificates().isEmpty()) {
-                return SSLContext.getDefault();
+                // Fresh, not SSLContext.getDefault(): any code in the JVM can replace that with a trust-all one.
+                return JdkHttpClientSwitches.jdkDefaultTrust();
             }
             KeyStore trust = KeyStore.getInstance(KeyStore.getDefaultType());
             trust.load(null, null);
@@ -171,7 +179,7 @@ final class ProviderHttpClient implements HttpClient, AutoCloseable {
 
         @Override
         public java.net.http.HttpClient.Builder sslParameters(SSLParameters sslParameters) {
-            delegate.sslParameters(sslParameters);
+            // Ignored, like sslContext: the parameters set before wrapping pin hostname verification.
             return this;
         }
 

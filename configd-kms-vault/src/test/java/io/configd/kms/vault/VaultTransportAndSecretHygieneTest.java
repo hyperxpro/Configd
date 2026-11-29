@@ -4,6 +4,7 @@ import io.configd.common.config.ConfigException;
 import io.configd.common.kms.HostileHttpEndpoint;
 import io.configd.common.kms.KmsBootContext;
 import io.configd.common.kms.KmsProvider;
+import io.configd.common.kms.KmsUnavailableException;
 
 import com.sun.net.httpserver.HttpServer;
 
@@ -161,6 +162,45 @@ class VaultTransportAndSecretHygieneTest {
         }
     }
 
+    /**
+     * Without {@code tls.ca.file} the provider trusts the JDK's default anchors, but not whatever context
+     * {@code SSLContext.setDefault} last installed: a trust-all one set by any other code in the JVM would otherwise
+     * send the AppRole secret id to a server no anchor vouches for.
+     */
+    @Test
+    void aJvmWideTrustAllDefaultContextIsNotTrustedForVault(@TempDir Path dir) throws Exception {
+        TestTls tls = TestTls.selfSigned(dir);
+        SSLContext original = SSLContext.getDefault();
+        try (FakeVaultTransit vault = new FakeVaultTransit(tls.server(), MOUNT, KEY)) {
+            assertThrows(KmsUnavailableException.class,
+                    () -> new VaultTransitKmsProvider(config(appRoleMap(vault.baseUrl()))).generateRootKey());
+            assertEquals(0, vault.requestCount(), "control: the fixture certificate is in no trust store");
+
+            SSLContext trustAll = SSLContext.getInstance("TLS");
+            trustAll.init(null, new javax.net.ssl.TrustManager[]{new javax.net.ssl.X509TrustManager() {
+                @Override
+                public void checkClientTrusted(java.security.cert.X509Certificate[] chain, String authType) {
+                }
+
+                @Override
+                public void checkServerTrusted(java.security.cert.X509Certificate[] chain, String authType) {
+                }
+
+                @Override
+                public java.security.cert.X509Certificate[] getAcceptedIssuers() {
+                    return new java.security.cert.X509Certificate[0];
+                }
+            }}, null);
+            SSLContext.setDefault(trustAll);
+            assertThrows(KmsUnavailableException.class,
+                    () -> new VaultTransitKmsProvider(config(appRoleMap(vault.baseUrl()))).generateRootKey());
+            assertEquals(0, vault.requestCount(), "with a JVM-wide trust-all default SSLContext the provider sent its"
+                    + " AppRole login to a server no trust anchor vouches for");
+        } finally {
+            SSLContext.setDefault(original);
+        }
+    }
+
     private static List<String> observe(RecordingRelay relay, Map<String, String> cfg) throws Exception {
         byte[] secret;
         try (KmsProvider p = new VaultTransitKmsProvider(config(cfg))) {
@@ -264,6 +304,56 @@ class VaultTransportAndSecretHygieneTest {
             int firstToken = out.indexOf(VaultClientProbe.TOKEN);
             assertTrue(firstToken < 0 || warning < firstToken,
                     "the token was printed before the operator was warned");
+        }
+    }
+
+    /**
+     * {@code -Djdk.internal.httpclient.disableHostnameVerification} cannot weaken the provider's client: it pins
+     * hostname verification in its SSL parameters, which the JDK keeps whatever the switch says. A plain JDK client
+     * in the same child JVM, trusting the same certificate, connects to the impostor, so the switch is in force.
+     */
+    @Test
+    void theHostnameVerificationSwitchCannotWeakenTheProvidersClient(@TempDir Path dir) throws Exception {
+        TestTls wrongName = TestTls.selfSigned(dir, "dns:not-the-vault.invalid");
+        java.util.concurrent.atomic.AtomicInteger reached = new java.util.concurrent.atomic.AtomicInteger();
+        com.sun.net.httpserver.HttpsServer impostor = com.sun.net.httpserver.HttpsServer.create(
+                new java.net.InetSocketAddress(java.net.InetAddress.getLoopbackAddress(), 0), 0);
+        impostor.setHttpsConfigurator(new com.sun.net.httpserver.HttpsConfigurator(wrongName.server()));
+        impostor.createContext("/", ex -> {
+            reached.incrementAndGet();
+            ex.sendResponseHeaders(204, -1);
+            ex.close();
+        });
+        impostor.start();
+        try {
+            Process proc = childJvm(List.of("-Djdk.internal.httpclient.disableHostnameVerification=true"), "pin",
+                    "https://127.0.0.1:" + impostor.getAddress().getPort(), wrongName.caPem().toString())
+                    .redirectErrorStream(true).start();
+            String out = new String(proc.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            assertTrue(proc.waitFor(180, TimeUnit.SECONDS), out);
+            assertTrue(out.contains("CONTROL-CONNECTED"), "control: the switch must be in force in the child:\n" + out);
+            assertEquals(1, reached.get(), "the provider's client reached a server whose certificate names another"
+                    + " host; only the control may:\n" + out);
+        } finally {
+            impostor.stop(0);
+        }
+    }
+
+    /**
+     * The JDK reads its HttpClient switches once: a switch given at launch and cleared from the live properties
+     * afterwards is still in force, so the provider must still refuse a non-loopback Vault.
+     */
+    @Test
+    void aSwitchClearedAfterLaunchStillRefusesTheProvider() throws Exception {
+        for (String property : List.of("jdk.internal.httpclient.disableHostnameVerification=true",
+                "jdk.httpclient.HttpClient.log=headers")) {
+            String name = property.substring(0, property.indexOf('='));
+            Process proc = childJvm(List.of("-D" + property), "guard", name, "https://vault.internal:8200")
+                    .redirectErrorStream(true).start();
+            String out = new String(proc.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            assertTrue(proc.waitFor(180, TimeUnit.SECONDS), out);
+            assertTrue(out.contains("GUARD-REFUSED"), "-D" + property + " cleared after launch fooled the guard:\n"
+                    + out);
         }
     }
 
@@ -394,11 +484,16 @@ class VaultTransportAndSecretHygieneTest {
     private record TestTls(SSLContext server, Path caPem) {
 
         static TestTls selfSigned(Path dir) throws Exception {
+            return selfSigned(dir, "ip:127.0.0.1");
+        }
+
+        /** A certificate for {@code san} (keytool -ext SAN syntax), e.g. one that does not name the host. */
+        static TestTls selfSigned(Path dir, String san) throws Exception {
             Path ks = dir.resolve("vault.p12");
             Path pem = dir.resolve("vault-ca.pem");
             String keytool = Path.of(System.getProperty("java.home"), "bin", "keytool").toString();
             run(keytool, "-genkeypair", "-alias", "vault", "-keyalg", "EC", "-groupname", "secp256r1",
-                    "-dname", "CN=127.0.0.1", "-ext", "SAN=ip:127.0.0.1", "-validity", "2",
+                    "-dname", "CN=vault", "-ext", "SAN=" + san, "-validity", "2",
                     "-keystore", ks.toString(), "-storetype", "PKCS12", "-storepass", "changeit");
             run(keytool, "-exportcert", "-rfc", "-alias", "vault", "-keystore", ks.toString(),
                     "-storepass", "changeit", "-file", pem.toString());

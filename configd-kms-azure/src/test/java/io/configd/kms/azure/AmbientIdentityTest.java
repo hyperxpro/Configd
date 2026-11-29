@@ -152,20 +152,47 @@ class AmbientIdentityTest {
 
     @Test
     void jdkHostnameVerificationSwitchRefusesEveryNonLoopbackHttpsTokenEndpoint() {
-        props.put(AzureKeyVaultConfig.JDK_DISABLE_HOSTNAME_VERIFICATION, "");
-        resolve();
+        AzureKeyVaultConfig cfg = loopbackVaultUnder(FixedSwitches.live(
+                io.configd.common.kms.JdkHttpClientSwitches.DISABLE_HOSTNAME_VERIFICATION, ""));
+        AmbientIdentity.resolve(cfg, surroundings); // IMDS is plain http: no TLS for the switch to weaken
         env.put("AZURE_FEDERATED_TOKEN_FILE", "/tokens/t");
         env.put("AZURE_TENANT_ID", TENANT);
         env.put("AZURE_CLIENT_ID", CLIENT);
-        assertTrue(refusal().contains("the Entra ID authority host from the Azure public cloud default"));
+        assertTrue(refusal(cfg).contains("the Entra ID authority host from the Azure public cloud default"));
         env.put("AZURE_AUTHORITY_HOST", "https://127.0.0.1:8443/");
-        resolve();
+        AmbientIdentity.resolve(cfg, surroundings);
         env.remove("AZURE_FEDERATED_TOKEN_FILE");
         env.put("IDENTITY_ENDPOINT", "https://10.0.0.5:8081/msi/token");
         env.put("IDENTITY_HEADER", "app-service-header");
-        assertTrue(refusal().contains("App Service managed-identity endpoint"));
+        assertTrue(refusal(cfg).contains("App Service managed-identity endpoint"));
         env.put("IDENTITY_ENDPOINT", "http://127.0.0.1:41741/msi/token");
-        resolve();
+        AmbientIdentity.resolve(cfg, surroundings);
+    }
+
+    @Test
+    void jdkHeaderLoggingRefusesEveryNonLoopbackTokenEndpointOverHttpToo() {
+        AzureKeyVaultConfig cfg = loopbackVaultUnder(FixedSwitches.live(
+                io.configd.common.kms.JdkHttpClientSwitches.LOG, "headers"));
+        // The identity header (App Service) or the IMDS request would be printed whatever the scheme.
+        assertTrue(refusal(cfg).contains("IMDS managed-identity endpoint"), refusal(cfg));
+        env.put("IDENTITY_ENDPOINT", "http://127.0.0.1:41741/msi/token");
+        env.put("IDENTITY_HEADER", "app-service-header");
+        AmbientIdentity.resolve(cfg, surroundings);
+        env.put("AZURE_FEDERATED_TOKEN_FILE", "/tokens/t");
+        env.put("AZURE_TENANT_ID", TENANT);
+        env.put("AZURE_CLIENT_ID", CLIENT);
+        assertTrue(refusal(cfg).contains("Entra ID authority host"));
+    }
+
+    private static AzureKeyVaultConfig loopbackVaultUnder(FixedSwitches jvm) {
+        Map<String, String> m = new HashMap<>();
+        m.put(AzureKeyVaultConfig.PREFIX + "key.id", "https://127.0.0.1:8443/keys/configd-root");
+        return AzureKeyVaultConfig.parse(new MapConfig(m), new io.configd.common.kms.KmsBootContext("n"), jvm);
+    }
+
+    private String refusal(AzureKeyVaultConfig cfg) {
+        return assertThrows(AzureKeyVaultException.class, () -> AmbientIdentity.resolve(cfg, surroundings))
+                .getMessage();
     }
 
     @Test

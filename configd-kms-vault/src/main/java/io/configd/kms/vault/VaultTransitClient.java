@@ -1,5 +1,7 @@
 package io.configd.kms.vault;
 
+import io.configd.common.kms.JdkHttpClientSwitches;
+
 import java.io.InputStream;
 import java.net.ConnectException;
 import java.net.URI;
@@ -74,13 +76,16 @@ final class VaultTransitClient implements AutoCloseable {
         // NO_PROXY: an ambient -Dhttp(s).proxyHost would otherwise route custody traffic through a host nobody
         // configured for Vault - a cleartext observer for http://, and a CONNECT relay that sees every
         // request's timing and size for https://. There is deliberately no proxy key either.
-        HttpClient.Builder b = HttpClient.newBuilder()
+        // Always an explicit context: without one the client takes SSLContext.getDefault(), which any code in the JVM
+        // can replace with a trust-all one. The parameters pin hostname verification, which the JDK keeps even under
+        // -Djdk.internal.httpclient.disableHostnameVerification.
+        SSLContext tls = cfg.caFile() != null ? buildSslContext(cfg.caFile()) : jdkDefaultTrust();
+        this.http = HttpClient.newBuilder()
                 .connectTimeout(cfg.timeout())
-                .proxy(HttpClient.Builder.NO_PROXY);
-        if (cfg.caFile() != null) {
-            b.sslContext(buildSslContext(cfg.caFile()));
-        }
-        this.http = b.build();
+                .proxy(HttpClient.Builder.NO_PROXY)
+                .sslContext(tls)
+                .sslParameters(JdkHttpClientSwitches.verifyingHostnames(tls))
+                .build();
     }
 
     String login() {
@@ -445,6 +450,14 @@ final class VaultTransitClient implements AutoCloseable {
 
     private static String b64(byte[] bytes) {
         return Base64.getEncoder().encodeToString(bytes);
+    }
+
+    private static SSLContext jdkDefaultTrust() {
+        try {
+            return JdkHttpClientSwitches.jdkDefaultTrust();
+        } catch (java.security.GeneralSecurityException e) {
+            throw new VaultException("failed to build the JDK default TLS context [" + e.getClass().getName() + "]");
+        }
     }
 
     private static SSLContext buildSslContext(Path caFile) {

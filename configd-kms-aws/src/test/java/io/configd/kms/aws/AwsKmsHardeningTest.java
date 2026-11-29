@@ -493,27 +493,28 @@ class AwsKmsHardeningTest {
     @Test
     void jvmWideHostnameVerifierAndSocketFactoryCannotWeakenTls(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
             throws Exception {
-        javax.net.ssl.SSLContext jvmDefault = javax.net.ssl.SSLContext.getDefault();
         javax.net.ssl.HostnameVerifier defaultVerifier = javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier();
         javax.net.ssl.SSLSocketFactory defaultFactory = javax.net.ssl.HttpsURLConnection.getDefaultSSLSocketFactory();
         try (HttpsFixture matching = new HttpsFixture(dir, "matching", "ip:127.0.0.1");
              HttpsFixture otherName = new HttpsFixture(dir, "other-name", "dns:not-kms.example")) {
-            javax.net.ssl.SSLContext.setDefault(HttpsFixture.trusting(matching.certificate, otherName.certificate));
+            // Both fixture certificates are trusted, through tls.ca.file: only the hostname check can tell them apart.
+            java.nio.file.Path ca = HttpsFixture.pemBundle(dir.resolve("fixtures-ca.pem"), matching.certificate,
+                    otherName.certificate);
             javax.net.ssl.HttpsURLConnection.setDefaultHostnameVerifier((host, session) -> true);
 
             // Control: with the fixtures trusted, a matching certificate reaches the server.
             assertThrows(KmsUnavailableException.class, () -> AwsKmsProviderContractTest.provider(matching.uri(),
-                    ALIAS, "node-A", AKID, SECRET, Duration.ofMillis(BACKEND_TIMEOUT_MS)).generateRootKey());
+                    ALIAS, "node-A", AKID, SECRET, Duration.ofMillis(BACKEND_TIMEOUT_MS), ca).generateRootKey());
             assertTrue(matching.requests() >= 1, "control: TLS to a matching, trusted certificate succeeds");
 
             String msg = assertThrows(KmsUnavailableException.class, () -> AwsKmsProviderContractTest.provider(
-                    otherName.uri(), ALIAS, "node-A", AKID, SECRET, Duration.ofMillis(BACKEND_TIMEOUT_MS))
+                    otherName.uri(), ALIAS, "node-A", AKID, SECRET, Duration.ofMillis(BACKEND_TIMEOUT_MS), ca)
                     .generateRootKey()).getMessage();
             assertEquals(0, otherName.requests(), "a certificate for another host must be refused, whatever the"
                     + " JVM-wide default HostnameVerifier says: " + msg);
 
-            // A trust-all JVM-wide socket factory: the provider uses the JVM's default TLS context instead.
-            javax.net.ssl.SSLContext.setDefault(jvmDefault);
+            // A JVM-wide default socket factory that trusts the fixture: without tls.ca.file the provider uses its
+            // own JDK-default trust instead, which does not.
             javax.net.ssl.HttpsURLConnection.setDefaultSSLSocketFactory(
                     HttpsFixture.trusting(matching.certificate).getSocketFactory());
             int before = matching.requests();
@@ -521,7 +522,6 @@ class AwsKmsHardeningTest {
                     ALIAS, "node-A", AKID, SECRET, Duration.ofMillis(BACKEND_TIMEOUT_MS)).generateRootKey());
             assertEquals(before, matching.requests(), "the JVM-wide default socket factory must not be used");
         } finally {
-            javax.net.ssl.SSLContext.setDefault(jvmDefault);
             javax.net.ssl.HttpsURLConnection.setDefaultHostnameVerifier(defaultVerifier);
             javax.net.ssl.HttpsURLConnection.setDefaultSSLSocketFactory(defaultFactory);
         }

@@ -1,5 +1,7 @@
 package io.configd.kms.aws;
 
+import io.configd.common.kms.JdkHttpClientSwitches;
+
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
@@ -38,7 +40,8 @@ import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
-import java.security.NoSuchAlgorithmException;
+import java.security.GeneralSecurityException;
+import java.security.KeyStore;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
@@ -60,6 +63,7 @@ import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.TrustManagerFactory;
 
 /**
  * One AWS KMS {@code Encrypt} or {@code Decrypt} under one end-to-end deadline, with every failure reduced to a
@@ -134,7 +138,8 @@ final class AwsKmsClient implements AutoCloseable {
         this.cfg = cfg;
         warmUp();
         try {
-            this.http = new AbortableHttpClient(UrlConnectionHttpClient.create(uri -> openConnection(cfg, uri)));
+            SSLSocketFactory tls = socketFactory(cfg);
+            this.http = new AbortableHttpClient(UrlConnectionHttpClient.create(uri -> openConnection(cfg, tls, uri)));
             this.credentials = credentials.open(http);
             KmsClientBuilder b = KmsClient.builder()
                     .region(Region.of(cfg.region()))
@@ -237,15 +242,33 @@ final class AwsKmsClient implements AutoCloseable {
     /** Consulted only after the standard hostname check has failed; it never overrides that failure. */
     static final HostnameVerifier REJECT_MISMATCHED_HOSTS = (host, session) -> false;
 
-    private static SSLSocketFactory defaultSocketFactory() {
+    /**
+     * Trust is exactly {@code tls.ca.file}, or the JDK's default anchors in a context built fresh: never
+     * {@code SSLContext.getDefault()}, which any code in the JVM can replace with a trust-all context.
+     */
+    static SSLSocketFactory socketFactory(AwsKmsConfig cfg) {
         try {
-            return SSLContext.getDefault().getSocketFactory();
-        } catch (NoSuchAlgorithmException e) {
-            throw new AwsKmsException("the JVM has no default TLS context [" + e.getClass().getName() + "]");
+            if (cfg.caCertificates().isEmpty()) {
+                return JdkHttpClientSwitches.jdkDefaultTrust().getSocketFactory();
+            }
+            KeyStore trust = KeyStore.getInstance(KeyStore.getDefaultType());
+            trust.load(null, null);
+            int i = 0;
+            for (java.security.cert.X509Certificate cert : cfg.caCertificates()) {
+                trust.setCertificateEntry("configd-aws-ca-" + i++, cert);
+            }
+            TrustManagerFactory tmf = TrustManagerFactory.getInstance("PKIX");
+            tmf.init(trust);
+            SSLContext ctx = SSLContext.getInstance("TLS");
+            ctx.init(null, tmf.getTrustManagers(), null);
+            return ctx.getSocketFactory();
+        } catch (GeneralSecurityException | IOException e) {
+            throw new AwsKmsException("could not build the TLS context" + (cfg.caFile() == null ? ""
+                    : " from " + AwsKmsConfig.PREFIX + AwsKmsConfig.TLS_CA_FILE) + " [" + e.getClass().getName() + "]");
         }
     }
 
-    private static HttpURLConnection openConnection(AwsKmsConfig cfg, URI uri) {
+    private static HttpURLConnection openConnection(AwsKmsConfig cfg, SSLSocketFactory tls, URI uri) {
         Proxy proxy = cfg.proxy() == null ? Proxy.NO_PROXY : new Proxy(Proxy.Type.HTTP,
                 InetSocketAddress.createUnresolved(cfg.proxy().getHost(), cfg.proxy().getPort()));
         try {
@@ -255,9 +278,9 @@ final class AwsKmsClient implements AutoCloseable {
                 // setDefaultHostnameVerifier / setDefaultSSLSocketFactory. HttpsURLConnection consults a non-default
                 // verifier when the certificate does not match the host, so a permissive one would let a
                 // certificate for any name stand in for KMS. Pinning a verifier that accepts nothing leaves only the
-                // standard RFC 2818 check, and the socket factory is the JVM's default TLS context.
+                // standard RFC 2818 check; the socket factory is the provider's own (socketFactory).
                 https.setHostnameVerifier(REJECT_MISMATCHED_HOSTS);
-                https.setSSLSocketFactory(defaultSocketFactory());
+                https.setSSLSocketFactory(tls);
             }
             int attemptMs = (int) Math.min(Integer.MAX_VALUE, cfg.attemptTimeout().toMillis());
             c.setConnectTimeout(attemptMs);
