@@ -197,9 +197,9 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
 
     public void close() {
         cancelRequested.set(true);
-        synchronized (deliverLock) {
-            closed.set(true); // under deliverLock: no event is emitted once the end is visible (see emit)
-        }
+        // Not under deliverLock: drain() holds it across the subscriber's onNext, and an onNext that waits for
+        // another thread's close() must not deadlock. An event racing the app's own cancel is harmless.
+        closed.set(true);
         watchTerminal.complete(null); // a user cancel is a normal end
         EdgeConnection c = connection;
         if (c != null) {
