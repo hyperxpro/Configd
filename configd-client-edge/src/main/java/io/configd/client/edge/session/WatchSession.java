@@ -831,7 +831,8 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
         // unreadable cursor, a fresh watch) has cleared the cursor. Two floors survive that: the position held before
         // the re-bootstrap and the epoch high-water (watch and client-wide). A base below either is a captured older
         // state. Not terminal - a lagging serving node sends one honestly - but never applied: re-bootstrap on a new
-        // connection; a relay that keeps offering it ends the watch through the bounded reconnect budget.
+        // connection. A relay that keeps offering it is ended by the W8-4c staleness bound, not by the reconnect
+        // budget: a connection held past the stability window resets that budget.
         long seqFloor = Math.max(live, rebootstrapFloor.getOrDefault(e.gid(), 0L));
         long epochFloor = verifier.baseFloor(e.gid());
         if (seq < seqFloor || a.signingEpoch() < epochFloor) {

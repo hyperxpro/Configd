@@ -1009,8 +1009,9 @@ snapshot, a fresh watch) starts it at `0`. So:
   no signed delta yet;
 - a base that fails a floor is **not** applied and is **not** a verification failure, since a lagging serving node
   sends one honestly: the driver re-bootstraps on a new connection, keeping the floors (`UnavailableException` in
-  the reference driver). A relay that keeps offering it never gets it applied and ends the watch through the
-  bounded reconnect budget;
+  the reference driver). A relay that keeps offering it never gets it applied. The reconnect budget does not end
+  the watch, because a connection that stays up past the stability window resets it. The W8-4c staleness bound
+  does: the shard is never caught up, so the watch ends with `StaleStreamException` within `maxStaleness`;
 - only then set `cursor[gid] = snapshotSeq`, raise `epoch_hw[gid]` to `max(epoch_hw[gid], signingEpoch)`, clear the
   floor, filter the entries locally, and persist (cursor first).
 
