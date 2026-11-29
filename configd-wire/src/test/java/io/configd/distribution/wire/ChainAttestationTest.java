@@ -132,7 +132,7 @@ class ChainAttestationTest {
     @Test
     void everyDomainIsNulTerminatedAndNoneIsAPrefixOfAnother() {
         List<String> domains = List.of(ChainAttestation.BASE_ATTEST_DOMAIN, ChainAttestation.SHARD_DELTA_DOMAIN,
-                ChainAttestation.SHARD_PROGRESS_DOMAIN);
+                ChainAttestation.SHARD_PROGRESS_DOMAIN, ChainAttestation.WATCH_COVERAGE_DOMAIN);
         for (String d : domains) {
             assertEquals('\0', d.charAt(d.length() - 1), d);
             for (String other : domains) {
@@ -166,6 +166,54 @@ class ChainAttestationTest {
         assertArrayEquals(expect.array(), p);
         assertNotEquals(Arrays.toString(p), Arrays.toString(
                 ChainAttestation.SignedProgress.signingPayload(7, 1, 42, 41, 99, 0x0123456789ABCDEEL)));
+    }
+
+    @Test
+    void signedCoverageLayoutIsPinnedAndRoundTrips() {
+        ChainAttestation.SignedCoverage c = new ChainAttestation.SignedCoverage(new int[]{0, 2, 0x80000000}, SIG);
+        byte[] v = c.encodeValue();
+        assertEquals(4 + 12 + 64, v.length);
+        assertEquals("00000003" + "00000000" + "00000002" + "80000000" + "5a".repeat(64), HexFormat.of().formatHex(v));
+        assertEquals(c, ChainAttestation.SignedCoverage.decodeValue(v));
+        assertEquals(Integer.MAX_VALUE - 1, ChainAttestation.COVERAGE_CHUNK_INDEX);
+        assertEquals(0, ChainAttestation.COVERAGE_CHUNK_GID);
+    }
+
+    @Test
+    void signedCoverageRejectsAnythingButOneCanonicalSet() {
+        // unordered, duplicate, empty, and a count that disagrees with the length (either way)
+        assertThrows(IllegalArgumentException.class, () -> new ChainAttestation.SignedCoverage(new int[]{2, 1}, SIG));
+        assertThrows(IllegalArgumentException.class, () -> new ChainAttestation.SignedCoverage(new int[]{1, 1}, SIG));
+        assertThrows(IllegalArgumentException.class, () -> new ChainAttestation.SignedCoverage(new int[0], SIG));
+        assertThrows(IllegalArgumentException.class,
+                () -> new ChainAttestation.SignedCoverage(new int[]{0x80000000, 1}, SIG), "unsigned order");
+        byte[] v = new ChainAttestation.SignedCoverage(new int[]{0, 1}, SIG).encodeValue();
+        byte[] more = v.clone();
+        more[3] = 3;
+        assertThrows(IllegalArgumentException.class, () -> ChainAttestation.SignedCoverage.decodeValue(more));
+        byte[] fewer = v.clone();
+        fewer[3] = 1;
+        assertThrows(IllegalArgumentException.class, () -> ChainAttestation.SignedCoverage.decodeValue(fewer));
+        byte[] huge = v.clone();
+        huge[0] = (byte) 0xFF;
+        assertThrows(IllegalArgumentException.class, () -> ChainAttestation.SignedCoverage.decodeValue(huge));
+        assertThrows(IllegalArgumentException.class, () -> ChainAttestation.SignedCoverage.decodeValue(new byte[67]));
+    }
+
+    @Test
+    void signedCoveragePayloadLayoutIsPinnedAndBindsEpochSetAndNonce() {
+        byte[] p = ChainAttestation.SignedCoverage.signingPayload(1, new int[]{0, 1}, 0x0123456789ABCDEFL);
+        byte[] domain = "configd/watch-coverage/v1\0".getBytes(StandardCharsets.US_ASCII);
+        ByteBuffer expect = ByteBuffer.allocate(domain.length + 8 + 4 + 8 + 8)
+                .put(domain).putLong(1).putInt(2).putInt(0).putInt(1).putLong(0x0123456789ABCDEFL);
+        assertArrayEquals(expect.array(), p);
+        String base = Arrays.toString(p);
+        assertNotEquals(base, Arrays.toString(
+                ChainAttestation.SignedCoverage.signingPayload(2, new int[]{0, 1}, 0x0123456789ABCDEFL)));
+        assertNotEquals(base, Arrays.toString(
+                ChainAttestation.SignedCoverage.signingPayload(1, new int[]{1}, 0x0123456789ABCDEFL)));
+        assertNotEquals(base, Arrays.toString(
+                ChainAttestation.SignedCoverage.signingPayload(1, new int[]{0, 1}, 0x0123456789ABCDEEL)));
     }
 
     @Test

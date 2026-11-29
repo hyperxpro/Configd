@@ -23,6 +23,8 @@ import java.util.Objects;
  *       signature.</li>
  *   <li><b>Base attestation</b> (WATCH_CREATE bit3, W8-4b). A catch-up snapshot body carries an Ed25519 signature
  *       over {@link BaseAttestation#signingPayload} in snapshot-trailer TLV {@link #BASE_ATTEST_TLV_TAG}.</li>
+ *   <li><b>Signed progress</b> (WATCH_CREATE bit5, W8-4c) and <b>signed coverage</b> (bit5, W8-4d), each carried in a
+ *       {@code WATCH_SNAPSHOT_CHUNK} at a reserved index and bound to the watch's random {@code watch_id}.</li>
  * </ul>
  *
  * <p>Both messages start with an ASCII domain string ({@code 'c'} = 0x63); a leader delta payload starts with the
@@ -51,6 +53,18 @@ public final class ChainAttestation {
     /** Length of a {@link SignedProgress} body: three u64 + the signature. */
     public static final int PROGRESS_VALUE_LEN = 3 * Long.BYTES + 64;
 
+    /** Domain-separation prefix of the signed coverage statement (W8-4d). */
+    public static final String WATCH_COVERAGE_DOMAIN = "configd/watch-coverage/v1\u0000";
+
+    /**
+     * The {@code WATCH_SNAPSHOT_CHUNK.index} that marks a signed coverage statement on a {@code signed_progress}
+     * (bit5) watch; like {@link #PROGRESS_CHUNK_INDEX} no transfer can reach it.
+     */
+    public static final int COVERAGE_CHUNK_INDEX = Integer.MAX_VALUE - 1;
+
+    /** The {@code gid} field of a coverage chunk: the statement names its shards in its body, so the field is 0. */
+    public static final int COVERAGE_CHUNK_GID = 0;
+
     /** Snapshot-trailer TLV tag carrying a {@link BaseAttestation} (F7-2; 0x0001 is signing_epoch). */
     public static final int BASE_ATTEST_TLV_TAG = 0x0002;
 
@@ -66,6 +80,7 @@ public final class ChainAttestation {
     private static final byte[] BASE_DOMAIN_BYTES = BASE_ATTEST_DOMAIN.getBytes(StandardCharsets.US_ASCII);
     private static final byte[] SHARD_DOMAIN_BYTES = SHARD_DELTA_DOMAIN.getBytes(StandardCharsets.US_ASCII);
     private static final byte[] PROGRESS_DOMAIN_BYTES = SHARD_PROGRESS_DOMAIN.getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] COVERAGE_DOMAIN_BYTES = WATCH_COVERAGE_DOMAIN.getBytes(StandardCharsets.US_ASCII);
     private static final int SHA256_LEN = 32;
 
     private ChainAttestation() {
@@ -336,6 +351,118 @@ public final class ChainAttestation {
         public String toString() {
             return "SignedProgress[latestSeq=" + latestSeq + ", signingEpoch=" + signingEpoch
                     + ", serverNowMillis=" + serverNowMillis + "]";
+        }
+    }
+
+    /**
+     * A signed coverage statement (W8-4d): the serving node's claim of exactly which shards it streams to one watch.
+     * It is the body of a {@code WATCH_SNAPSHOT_CHUNK} with index {@link #COVERAGE_CHUNK_INDEX} and gid
+     * {@link #COVERAGE_CHUNK_GID}, sent once per connection right after {@code WATCH_CREATED}:
+     * <pre>
+     *   [4 u32] gidCount  ( [4 u32] gid )*gidCount  [64] Ed25519 signature        (4 + 4 * gidCount + 64 bytes)
+     * </pre>
+     * The gids are strictly ascending as unsigned values (so each set has exactly one encoding) and there is at
+     * least one. The topology epoch and the {@code clientNonce} (the watch's {@code watch_id}) are not carried: the
+     * driver verifies with the ones it sent. The signature covers {@link #signingPayload}.
+     */
+    public record SignedCoverage(int[] gids, byte[] signature) {
+
+        public SignedCoverage {
+            Objects.requireNonNull(gids, "gids");
+            Objects.requireNonNull(signature, "signature");
+            if (gids.length == 0) {
+                throw new IllegalArgumentException("a coverage statement names at least one shard");
+            }
+            for (int i = 1; i < gids.length; i++) {
+                if (Integer.compareUnsigned(gids[i - 1], gids[i]) >= 0) {
+                    throw new IllegalArgumentException("coverage gids must be strictly ascending (unsigned)");
+                }
+            }
+            if (signature.length != SIGNATURE_LEN) {
+                throw new IllegalArgumentException("signature must be " + SIGNATURE_LEN + " bytes");
+            }
+            gids = gids.clone();
+            signature = signature.clone();
+        }
+
+        @Override
+        public int[] gids() {
+            return gids.clone();
+        }
+
+        @Override
+        public byte[] signature() {
+            return signature.clone();
+        }
+
+        /**
+         * <pre>
+         *   "configd/watch-coverage/v1\0" || BE64(topologyEpoch) || BE32(gidCount) || BE32(gid)*gidCount
+         *     || BE64(clientNonce)
+         * </pre>
+         *
+         * @param gids strictly ascending (unsigned), as in the statement
+         */
+        public static byte[] signingPayload(long topologyEpoch, int[] gids, long clientNonce) {
+            Objects.requireNonNull(gids, "gids");
+            ByteBuffer buf = ByteBuffer.allocate(COVERAGE_DOMAIN_BYTES.length + Long.BYTES + 4 + 4 * gids.length
+                            + Long.BYTES)
+                    .put(COVERAGE_DOMAIN_BYTES)
+                    .putLong(topologyEpoch)
+                    .putInt(gids.length);
+            for (int g : gids) {
+                buf.putInt(g);
+            }
+            return buf.putLong(clientNonce).array();
+        }
+
+        public byte[] encodeValue() {
+            ByteBuffer buf = ByteBuffer.allocate(4 + 4 * gids.length + SIGNATURE_LEN).putInt(gids.length);
+            for (int g : gids) {
+                buf.putInt(g);
+            }
+            return buf.put(signature).array();
+        }
+
+        /** Decodes a coverage body; a length that disagrees with its count, or an unordered set, throws. */
+        public static SignedCoverage decodeValue(byte[] value) {
+            Objects.requireNonNull(value, "value");
+            if (value.length < 4 + SIGNATURE_LEN) {
+                throw new IllegalArgumentException("signed coverage too short: " + value.length + " bytes");
+            }
+            ByteBuffer buf = ByteBuffer.wrap(value);
+            long count = Integer.toUnsignedLong(buf.getInt());
+            if (value.length != 4 + 4 * count + SIGNATURE_LEN) {
+                throw new IllegalArgumentException("signed coverage of " + count + " shards must be "
+                        + (4 + 4 * count + SIGNATURE_LEN) + " bytes: " + value.length);
+            }
+            int[] gids = new int[(int) count];
+            for (int i = 0; i < gids.length; i++) {
+                gids[i] = buf.getInt();
+            }
+            byte[] sig = new byte[SIGNATURE_LEN];
+            buf.get(sig);
+            return new SignedCoverage(gids, sig);
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            return o instanceof SignedCoverage that && Arrays.equals(gids, that.gids)
+                    && Arrays.equals(signature, that.signature);
+        }
+
+        @Override
+        public int hashCode() {
+            return Arrays.hashCode(gids) * 31 + Arrays.hashCode(signature);
+        }
+
+        @Override
+        public String toString() {
+            StringBuilder sb = new StringBuilder("SignedCoverage[gids=");
+            for (int i = 0; i < gids.length; i++) {
+                sb.append(i == 0 ? "" : ",").append(Integer.toUnsignedString(gids[i]));
+            }
+            return sb.append(']').toString();
         }
     }
 }
