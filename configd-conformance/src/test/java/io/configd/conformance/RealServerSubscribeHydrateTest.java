@@ -149,6 +149,59 @@ class RealServerSubscribeHydrateTest {
         }
     }
 
+    @Test
+    @Tag("clause:F10-1f")
+    void aRestartedClassicSubscriptionHydratesTheViewBeforeAwaitHydratedReturns() throws Exception {
+        restartWithinTheBuffer(FanOutConfig.defaults(), "", SubscribeOptions.defaults());
+    }
+
+    @Test
+    @Tag("clause:F10-1f")
+    void aRestartedFilteredSubscriptionHydratesTheViewBeforeAwaitHydratedReturns() throws Exception {
+        restartWithinTheBuffer(FanOutConfig.defaults().withServerSidePrefixFilter(true, java.util.Set.of()), "app/",
+                SubscribeOptions.defaults().withAcceptFiltered(true));
+    }
+
+    /**
+     * A previous process applied the whole chain and persisted its cursor; the buffer still reaches back to it and
+     * nothing is committed while the client is down, so resuming at that cursor would be answered TAIL with no
+     * deltas to come. The new process's view must nevertheless hold the whole state once awaitHydrated returns.
+     */
+    private void restartWithinTheBuffer(FanOutConfig fanOut, String prefix, SubscribeOptions options) throws Exception {
+        KeyPair leader = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        FanOutBuffer buffer = new FanOutBuffer(10_000);
+        int port = startServer(buffer, fanOut);
+        publish(buffer, leader, 0, 1, 1, "app/name", "configd");
+        publish(buffer, leader, 1, 2, 2, "app/region", "us-east");
+        publish(buffer, leader, 2, 3, 3, "app/tier", "gold");
+
+        InMemoryCursorStore cursors = new InMemoryCursorStore();
+        ConfigdClientConfig config = ConfigdClientConfig.builder()
+                .endpoint("127.0.0.1", port)
+                .allowPlaintext(true)
+                .verifyWith(leader.getPublic())
+                .cursorStore(cursors)
+                .retryPolicy(new RetryPolicy(Duration.ofMillis(10), Duration.ofMillis(100), 5))
+                .limits(longIdle())
+                .build();
+        List<String> prefixes = prefix.isEmpty() ? List.of() : List.of(prefix);
+
+        try (ConfigdEdgeClient client = ConfigdEdgeClient.open(config)) {
+            Subscription sub = prefixes.isEmpty() ? client.subscribeFullStore(options)
+                    : client.subscribePrefixes(prefixes, options);
+            sub.awaitHydrated(Duration.ofSeconds(20));
+            await("the first process applied the chain", () -> sub.view().size() == 3 && sub.cursor() >= 3);
+        }
+
+        try (ConfigdEdgeClient client = ConfigdEdgeClient.open(config)) {
+            Subscription sub = prefixes.isEmpty() ? client.subscribeFullStore(options)
+                    : client.subscribePrefixes(prefixes, options);
+            sub.awaitHydrated(Duration.ofSeconds(20));
+            assertEquals(3, sub.view().size(), "the restarted view is whole as soon as awaitHydrated returns");
+            assertArrayEquals("gold".getBytes(StandardCharsets.UTF_8), sub.view().get("app/tier").orElseThrow());
+        }
+    }
+
     /** One key of an application's persisted copy, with the version of its latest change. */
     private record Held(byte[] value, long version) {
     }
@@ -206,13 +259,17 @@ class RealServerSubscribeHydrateTest {
     }
 
     private int startServer(FanOutBuffer buffer) throws Exception {
+        return startServer(buffer, FanOutConfig.defaults());
+    }
+
+    private int startServer(FanOutBuffer buffer, FanOutConfig fanOut) throws Exception {
         MetricsRegistry registry = new MetricsRegistry();
         server = new FanOutServer(
                 new InetSocketAddress(InetAddress.getLoopbackAddress(), 0),
                 null, // plaintext (test-only)
                 buffer,
                 new SnapshotReplaySource(replayState::get),
-                FanOutConfig.defaults(),
+                fanOut,
                 FanOutServer.DEFAULT_TRANSPORT_QUEUE_FRAMES,
                 new RegistryFanOutSessionMetrics(registry),
                 Clock.system());

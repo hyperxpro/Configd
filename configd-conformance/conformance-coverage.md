@@ -1,11 +1,11 @@
 # Configd Driver-Protocol Conformance Coverage
 
-**Generated + asserted by `CoverageAuditTest`** against `catalog-clauses.txt` (the 250 normative clauses transcribed from the requirements catalog). Do not hand-edit — a change here must come from adding a covering case or an honest SKIP, then regenerating.
+**Generated + asserted by `CoverageAuditTest`** against `catalog-clauses.txt` (the 251 normative clauses transcribed from the requirements catalog). Do not hand-edit — a change here must come from adding a covering case or an honest SKIP, then regenerating.
 
 ## Tally
 
-- Total clauses: 250
-- **Covered** (a `@Tag("clause:…")` conformance case asserts it): 202
+- Total clauses: 251
+- **Covered** (a `@Tag("clause:…")` conformance case asserts it): 203
 - **Skipped** (explicit, reasoned): 48
   - SKIP:guidance: 2
   - SKIP:model: 33
@@ -251,6 +251,7 @@
 | F10-1c | edge | C | LIVE | COVERED — clientHandlesASnapshotFirstReBootstrap() |
 | F10-1d | edge | C | LIVE | COVERED — firstRoutedFrameIsSentEagerlyOnConnectNotIdled() |
 | F10-1e | edge | C | LIVE | COVERED — tokenEdgeSendsAuthBeforeAnyBusinessFrame() |
+| F10-1f | edge | C | LIVE | COVERED — aRestartedClassicSubscriptionHydratesTheViewBeforeAwaitHydratedReturns(), aRestartedFilteredSubscriptionHydratesTheViewBeforeAwaitHydratedReturns() |
 | F10-2 | edge | C | LIVE | COVERED — silentCloseIsRetryableAndDistinctFromAFrameBearingReject() |
 | F10-2a | edge | operator | NO | SKIP:model (no) |
 | F10-3 | edge | C | LIVE | COVERED — demotedToCatchupIsNonFatalTheConnectionSurvives(), quarantinedIsAConnectionFatalTeardown(), watchEmitsCursorAckAsMandatoryFlowControl() |

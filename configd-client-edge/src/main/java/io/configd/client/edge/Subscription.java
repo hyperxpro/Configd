@@ -64,10 +64,20 @@ import java.util.concurrent.atomic.AtomicReference;
  * bases are per shard (RFC 06 F6-6b, RFC 02 W5-10a). For a prefix subscription the stream can also carry changes to
  * keys outside its prefixes, which the view does not store; an application ignores them.
  *
+ * <p><b>Resume and the persisted cursor.</b> The view lives only in memory, so a subscription whose view this process
+ * has not yet hydrated sends its {@code SUBSCRIBE} at cursor 0, whatever cursor was persisted. A server that holds
+ * data answers a cursor-0 {@code SUBSCRIBE} with a snapshot, which the stream receives as a base. Once the view is
+ * hydrated, a reconnect resumes at the cursor (and from 0 after a gap). The persisted cursor is the floor across
+ * restarts: the subscription never hydrates from a snapshot below it, and it refuses a {@code TAIL} answer to a
+ * cursor-0 {@code SUBSCRIBE} while the floor is above 0, since that server holds nothing at or above the floor. In
+ * both cases it reconnects and asks again, and {@link #awaitHydrated} keeps waiting. {@link #awaitHydrated} returns
+ * once the view holds a complete state: a snapshot is applied, a hydrated view resumed {@code TAIL}, or a
+ * {@code TAIL} from 0 has reached the frontier its {@code SUBSCRIBE_OK} reported (RFC 06 F10-1f).
+ *
  * <p>Fail-closed on a crypto-verification failure ({@link ChainVerificationException}, tears the connection
  * down); re-bootstrap on a chain gap or a truncated snapshot ({@link GapUnrecoverableException} — the client
- * reconnects and re-{@code SUBSCRIBE}s from scratch). Reconnect/resume are driven by {@link ConfigdEdgeClient}:
- * {@link #onConnected(EdgeConnection)} (re)sends the {@code SUBSCRIBE} at the persisted cursor.
+ * reconnects and re-{@code SUBSCRIBE}s from scratch). Reconnect/resume are driven by {@link ConfigdEdgeClient}
+ * through {@link #onConnected(EdgeConnection)}.
  *
  * <p><b>Server-side filtered ({@code 0x03}) sessions.</b> When the {@code SUBSCRIBE_OK} confirms
  * filtering, the delivered chain is intentionally non-contiguous (the server drops whole out-of-prefix signed
@@ -92,7 +102,9 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
     private final String cursorKey;
 
     private volatile EdgeConnection connection;
-    private volatile long cursor;               // highest applied notification seq S (the resume position)
+    private volatile long cursor;               // highest applied notification seq S (resume position, and floor)
+    private volatile boolean viewHydrated;      // the view holds a state this process applied (a base, or TAIL from 0)
+    private long hydrateTarget = -1;            // reader thread: the frontier a TAIL from 0 must reach to hydrate
     private volatile long latestServerSeq;      // server frontier, from SUBSCRIBE_OK/HEARTBEAT (staleness)
     private volatile boolean forceRebootstrap;  // re-SUBSCRIBE at 0 after a gap / truncated snapshot
     private volatile boolean snapshotExpected;  // a snapshot flow is coming (SNAPSHOT_FIRST or DEMOTED_TO_CATCHUP)
@@ -140,7 +152,7 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
         return view;
     }
 
-    /** Blocks until the initial state is hydrated (snapshot applied, or a TAIL resume acknowledged). */
+    /** Blocks until the view holds a complete state (see "Resume and the persisted cursor" above). */
     public long awaitHydrated(Duration timeout) throws InterruptedException, TimeoutException {
         try {
             return hydrated.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
@@ -153,7 +165,7 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
         }
     }
 
-    /** The current resume position (highest applied notification seq). */
+    /** The highest applied notification seq; before this process hydrates the view, the persisted floor. */
     public long cursor() {
         return cursor;
     }
@@ -235,7 +247,7 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
         this.connection = conn;
         conn.pinVersion(wireVersion);
         reassembler.reset();
-        long resume = forceRebootstrap ? 0L : cursor;
+        long resume = (forceRebootstrap || !viewHydrated) ? 0L : cursor;
         forceRebootstrap = false;
         EdgeFrame.Subscribe subscribe = new EdgeFrame.Subscribe(
                 fullStore, prefixes, WatchCursor.INITIAL_TOPOLOGY_EPOCH, resume, -1L,
@@ -279,10 +291,11 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
         // On filtered (0x03) session, latestSeq is the drained-through covered-S (everything matching prefixes
         // has been delivered or filtered out, not the raw buffer tip). Advance the dense cursor monotonically
         // so reconnect resumes near head and the ack watermark climbs past filtered-out skips.
-        if (filtered && heartbeat.latestSeq() > cursor) {
+        if (filtered && viewHydrated && heartbeat.latestSeq() > cursor) {
             cursor = heartbeat.latestSeq();
             persistCursor();
             sendCursorAck(drainToSubscriber());
+            completeHydrationIfCaughtUp();
         }
     }
 
@@ -314,9 +327,18 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
         // Gate filtered behaviour on this bit so classic sessions keep strict-contiguity byte-for-byte.
         this.filtered = ok.filtered();
         if (ok.mode() == EdgeFrame.Mode.TAIL) {
-            if (!hydrated.isDone()) {
-                hydrated.complete(cursor);
+            if (!viewHydrated) {
+                // The SUBSCRIBE asked from 0, so TAIL replays from genesis into the empty view. A server that holds
+                // data answers 0 with a snapshot, so TAIL while the floor is above 0 means it holds nothing we had.
+                if (cursor > 0) {
+                    throw new GapUnrecoverableException("the server answered TAIL from 0 (frontier "
+                            + ok.latestSeq() + ") below this subscription's floor " + cursor
+                            + "; an empty view needs a snapshot at or above it");
+                }
+                viewHydrated = true;
             }
+            hydrateTarget = ok.latestSeq();
+            completeHydrationIfCaughtUp();
         } else {
             snapshotExpected = true;
         }
@@ -330,8 +352,9 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
         }
         ConfigSnapshot previous = view.snapshot();
         view.loadSnapshot(snapshot);
+        viewHydrated = true;
         cursor = snapshot.version();
-        bufferBase(previous, snapshot);
+        bufferBase(previous, view.snapshot());
         snapshotExpected = false;
         persistCursor();
         if (!hydrated.isDone()) {
@@ -367,6 +390,11 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
     }
 
     private void handleNotify(EdgeFrame.Notify notify) {
+        if (!viewHydrated) {
+            // Only after a snapshot was refused for being below the floor: these deltas have no base here.
+            forceRebootstrap = true;
+            throw new GapUnrecoverableException("a NOTIFY arrived before the view had a base; re-bootstrapping");
+        }
         for (CommitNotification notification : notify.notifications()) {
             ConfigDelta delta = notification.delta();
             verifier.verify(delta);
@@ -395,6 +423,13 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
         long acked = drainToSubscriber();
         persistCursor();
         sendCursorAck(acked);
+        completeHydrationIfCaughtUp();
+    }
+
+    private void completeHydrationIfCaughtUp() {
+        if (viewHydrated && !hydrated.isDone() && cursor >= hydrateTarget) {
+            hydrated.complete(cursor);
+        }
     }
 
     private void bufferChanges(ConfigDelta delta, long notifSeq) {
