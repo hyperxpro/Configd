@@ -736,7 +736,9 @@ final class FullChainWatch {
                         signedCoverage(link, c);
                 case EdgeFrame.WatchSnapshotChunk c -> {
                     requireSignedBaseFor(link, c.gid(), "WATCH_SNAPSHOT_CHUNK");
-                    reassemblerFor(link, c.gid()).chunk(new EdgeFrame.SnapshotChunk(c.index(), c.bytes()));
+                    SnapshotReassembler r = reassemblerFor(link, c.gid());
+                    SnapshotReassembler.requireConnectionBudget(link.catchUp.values(), limits, c.bytes().length);
+                    r.chunk(new EdgeFrame.SnapshotChunk(c.index(), c.bytes()));
                 }
                 case EdgeFrame.WatchSnapshotEnd e -> {
                     requireSignedBaseFor(link, e.gid(), "WATCH_SNAPSHOT_END");

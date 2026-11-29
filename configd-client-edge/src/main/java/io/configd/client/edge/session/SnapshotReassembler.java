@@ -39,6 +39,24 @@ public final class SnapshotReassembler {
         return snapshotSeq;
     }
 
+    /**
+     * Refuses a chunk of {@code incomingBytes} that would take the bytes held by all of one connection's in-flight
+     * transfers past the per-snapshot cap: each transfer is capped on its own, but a connection may run one per
+     * shard, so without this the cap would multiply by the shard count.
+     */
+    public static void requireConnectionBudget(Iterable<SnapshotReassembler> inFlight, HostileServerLimits limits,
+                                               int incomingBytes) {
+        long held = 0L;
+        for (SnapshotReassembler r : inFlight) {
+            held += r.accumulatedBytes;
+        }
+        if (held + incomingBytes > limits.maxSnapshotTotalBytes()) {
+            throw new ProtocolViolationException("snapshot chunks in flight on this connection would hold "
+                    + (held + incomingBytes) + " bytes across all shards, above the client cap "
+                    + limits.maxSnapshotTotalBytes());
+        }
+    }
+
     public void begin(EdgeFrame.SnapshotBegin b) {
         if (b.chunkCount() > maxChunks) {
             throw new ProtocolViolationException("SNAPSHOT_BEGIN chunkCount " + b.chunkCount()

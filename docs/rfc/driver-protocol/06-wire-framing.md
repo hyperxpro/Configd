@@ -424,7 +424,9 @@ applied over that base. Four consequences a conforming driver **MUST** internali
 3. A driver **MUST NOT** accept and rely on an unattested hydration snapshot over an unauthenticated / plaintext
    transport (F9, OV7-1) — nothing else binds the base state to the real leader.
 4. A driver **MUST** still bound the snapshot **structurally** (exactly `chunkCount` chunks, reassembled length
-   == `totalBytes`, and its own accumulation ceilings) so a hostile or buggy server cannot amplify allocation.
+   == `totalBytes`, and its own accumulation ceilings) so a hostile or buggy server cannot amplify allocation. On the
+   watch plane a connection can carry one `WATCH_SNAPSHOT_*` transfer per shard at once, so the ceiling applies to
+   the bytes held across all of a connection's in-flight transfers, not only to each (§02 W5-10).
 
 **F6-7 `CURSOR_ACK` (`0x07`)** — *client→server*; golden `cursor_ack.bin`: `[8 u64] seq` (`[0,2^63)` — F5-1;
 **client-emitted**). This is **mandatory flow-control**, not optional progress: see F10-3.

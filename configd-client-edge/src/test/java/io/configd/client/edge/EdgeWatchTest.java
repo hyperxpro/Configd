@@ -220,6 +220,35 @@ class EdgeWatchTest {
         }
     }
 
+    /** Each transfer is capped on its own, and so is what all of one connection's transfers hold together. */
+    @Test
+    void theBytesInFlightAcrossShardsAreBoundedPerConnection() throws Exception {
+        try (MockEdgeServer server = MockEdgeServer.startPlaintext(conn -> {
+            long wid = ((EdgeFrame.WatchCreate) conn.readFrame()).watchId();
+            w(conn, new EdgeFrame.WatchCreated(wid, List.of(new EdgeFrame.ShardMode(0, 0, EdgeFrame.Mode.TAIL))));
+            for (int gid = 0; gid < 4; gid++) {
+                w(conn, new EdgeFrame.WatchSnapshotBegin(wid, gid, 1, 1, 400));
+                w(conn, new EdgeFrame.WatchSnapshotChunk(wid, gid, 0, new byte[400]));
+            }
+            conn.parkUntilClosed();
+        })) {
+            HostileServerLimits d = longIdle();
+            ConfigdClientConfig config = ConfigdClientConfig.builder()
+                    .endpoint("127.0.0.1", server.port()).allowPlaintext(true).trustUnverified()
+                    .retryPolicy(fastRetry())
+                    .limits(new HostileServerLimits(d.maxFrameBytes(), d.connectTimeoutMs(), d.handshakeTimeoutMs(),
+                            d.readIdleDeadlineMs(), 1_000, d.maxSnapshotChunks()))
+                    .build();
+            try (ConfigdEdgeClient client = ConfigdEdgeClient.open(config)) {
+                Watch watch = client.watch(WatchTarget.prefix("/"), WatchOptions.defaults());
+                ExecutionException ee = assertThrows(ExecutionException.class,
+                        () -> watch.terminalFuture().get(10, TimeUnit.SECONDS),
+                        "1,200 bytes held across three shards exceeds the 1,000-byte cap");
+                assertInstanceOf(io.configd.client.ProtocolViolationException.class, ee.getCause());
+            }
+        }
+    }
+
     @Test
     void badSubscribeRejectIsPerWatchTerminalNoReconnect() throws Exception {
         try (MockEdgeServer server = MockEdgeServer.startPlaintext(conn -> {

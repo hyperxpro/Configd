@@ -407,8 +407,11 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
                 case EdgeFrame.WatchProgress wp -> handleWatchProgress(wp);
                 case EdgeFrame.WatchSnapshotBegin b -> reassemblerFor(b.gid()).begin(
                         new EdgeFrame.SnapshotBegin(b.snapshotSeq(), b.chunkCount(), b.totalBytes()));
-                case EdgeFrame.WatchSnapshotChunk c -> reassemblerFor(c.gid()).chunk(
-                        new EdgeFrame.SnapshotChunk(c.index(), c.bytes()));
+                case EdgeFrame.WatchSnapshotChunk c -> {
+                    SnapshotReassembler r = reassemblerFor(c.gid());
+                    SnapshotReassembler.requireConnectionBudget(catchUp.values(), limits, c.bytes().length);
+                    r.chunk(new EdgeFrame.SnapshotChunk(c.index(), c.bytes()));
+                }
                 case EdgeFrame.WatchSnapshotEnd e -> handleWatchSnapshotEnd(e);
                 default -> {
                     // Other frames (SUBSCRIBE_OK, a NOTIFY outside full_chain_verify, ...) do not belong to the

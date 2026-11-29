@@ -584,7 +584,10 @@ in order, **MUST NOT** act on a partial snapshot before `END`, and on `END` **MU
 watch the snapshot is **not** prefix-filtered (the target is match-all; the driver filters locally), and the
 driver **MUST** first verify its base attestation — a missing or invalid attestation, or any
 `WATCH_SNAPSHOT_*` on a watch that did not negotiate `signed_base`, is a terminal verification failure with
-nothing applied.
+nothing applied. A driver **MUST** bound the bytes it holds for **all** of one connection's in-flight transfers
+together, not only per transfer, since one connection may run a transfer per covered shard; the reference driver
+holds them to its per-snapshot cap and treats a breach like the per-snapshot cap (a protocol violation that ends
+the watch).
 
 **W5-10a (a base replaces the shard's state — both modes, normative).** A completed catch-up snapshot is the
 **complete** state of the watch's target within that shard as of `snapshot_seq`; it is not a list of upserts. A

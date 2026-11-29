@@ -60,11 +60,15 @@ final class FcvHarness {
     }
 
     FcvHarness(KeyPair key, String cursorKey, CursorStore cursors, EpochStore epochs) {
+        this(key, cursorKey, cursors, epochs, HostileServerLimits.defaults());
+    }
+
+    FcvHarness(KeyPair key, String cursorKey, CursorStore cursors, EpochStore epochs, HostileServerLimits limits) {
         this.key = key;
         this.cursors = cursors;
         this.epochs = epochs;
         this.watch = new FullChainWatch(WatchTarget.key(KEY).with(WatchTarget.Flag.FULL_CHAIN_VERIFY),
-                SignedChainVerifier.verifying(key.getPublic(), epochs), HostileServerLimits.defaults(), cursors,
+                SignedChainVerifier.verifying(key.getPublic(), epochs), limits, cursors,
                 cursorKey, Optional.empty(), exec, () -> nextWatchId++);
         watch.subscribe(new Flow.Subscriber<>() {
             @Override

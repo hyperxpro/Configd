@@ -1,6 +1,10 @@
 package io.configd.client.edge.session;
 
 import io.configd.client.ChainVerificationException;
+import io.configd.client.HostileServerLimits;
+import io.configd.client.InMemoryCursorStore;
+import io.configd.client.InMemoryEpochStore;
+import io.configd.client.ProtocolViolationException;
 import io.configd.client.StaleStreamException;
 import io.configd.client.UnavailableException;
 import io.configd.client.edge.session.FcvHarness.FakeLink;
@@ -25,7 +29,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * W8-4d: a full_chain_verify watch learns which shards it covers only from the serving node's signed coverage
  * statement. The unsigned WATCH_CREATED list must equal it, nothing is accepted and nothing is fresh before it,
  * and staleness runs over the signed set, so a relay can no longer hide a whole shard by removing it from
- * WATCH_CREATED. Also W5-5: exactly one WATCH_CREATED.
+ * WATCH_CREATED. Also W5-5 (exactly one WATCH_CREATED) and the per-connection snapshot reassembly budget.
  */
 class FullChainWatchCoverageTest {
 
@@ -174,6 +178,31 @@ class FullChainWatchCoverageTest {
         h.post(new FullChainWatch.Tick());
         StaleStreamException e = terminal(h, StaleStreamException.class);
         assertTrue(e.getMessage().contains("shard 0"), e.getMessage());
+    }
+
+    /**
+     * Finding 4: each shard's transfer is capped at maxSnapshotTotalBytes, and the bytes held across every shard's
+     * in-flight transfer on one connection are capped at the same amount, so a relay opening a transfer on every
+     * covered shard cannot multiply the client's memory by the shard count.
+     */
+    @Test
+    void theBytesHeldAcrossEveryShardsTransferAreBoundedPerConnection() throws Exception {
+        HostileServerLimits d = HostileServerLimits.defaults();
+        HostileServerLimits small = new HostileServerLimits(d.maxFrameBytes(), d.connectTimeoutMs(),
+                d.handshakeTimeoutMs(), d.readIdleDeadlineMs(), 100, d.maxSnapshotChunks());
+        FcvHarness h = new FcvHarness(key, null, new InMemoryCursorStore(), new InMemoryEpochStore(), small);
+        FakeLink l = connect(h);
+        h.open(l, EdgeFrame.Mode.TAIL, 0, 1);
+        long w = l.watchId();
+        h.post(new FullChainWatch.Frame(l, new EdgeFrame.WatchSnapshotBegin(w, 0, 5, 2, 100)));
+        h.post(new FullChainWatch.Frame(l, new EdgeFrame.WatchSnapshotChunk(w, 0, 0, new byte[60])));
+        h.post(new FullChainWatch.Frame(l, new EdgeFrame.WatchSnapshotBegin(w, 1, 5, 2, 100)));
+        h.post(new FullChainWatch.Frame(l, new EdgeFrame.WatchSnapshotChunk(w, 1, 0, new byte[30])));
+        assertEquals(Phase.S3_STREAMING, h.phase(), "90 bytes in flight is within the cap");
+        h.post(new FullChainWatch.Frame(l, new EdgeFrame.WatchSnapshotChunk(w, 1, 1, new byte[30])));
+        assertEquals(Phase.S5_BACKOFF, h.phase(), "120 bytes across two shards exceeds it");
+        assertInstanceOf(ProtocolViolationException.class, l.failure,
+                "a cap breach fails the connection as a protocol violation (not retried by the session)");
     }
 
     private static EdgeFrame.WatchSnapshotChunk relabel(EdgeFrame.WatchSnapshotChunk c, long watchId) {
