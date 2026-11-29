@@ -269,7 +269,10 @@ generation that minted it** (the server's `ShardMap.epoch()`, sourced from the a
   its own, append TLV `0x0003` (F7-2) naming its epoch to every snapshot of that session. A driver that receives a
   snapshot naming an epoch other than its own **MUST** adopt that epoch and drop every position of the old one
   (its persisted floor included) before applying the snapshot. The TLV is unsigned, like the rest of the
-  subscription's snapshot.
+  subscription's snapshot. A driver that serves reads from its view **MUST NOT** serve a view that mixes epochs:
+  it applies no delta of one epoch to a view of another, and until the new epoch's snapshot replaces its view
+  whole it serves the old epoch's last complete view, or refuses reads, never an emptied one. The reference edge
+  node keeps serving the old view, which ages like that of any edge cut off from its server.
 - **never emit `0`** (nor a high-bit value) — either is `FRAME_CORRUPT`.
 - **persist the epoch with the cursor and re-send it on resume.** If the server's epoch has advanced past the
   token's, the server rejects the whole generation with **`STALE_TOPOLOGY`** (§07 code 12) — the driver

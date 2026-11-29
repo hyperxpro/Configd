@@ -9,6 +9,7 @@ for you.
 - [Encryption at rest](#encryption-at-rest-is-off-by-default)
 - [Watches: ordering, topology, and the security model](#watches-ordering-topology-and-the-security-model)
 - [Sharding and leadership](#sharding-and-leadership)
+- [The edge node across a topology epoch change](#the-edge-node-across-a-topology-epoch-change)
 - [Authorization: LIST is defined but not exposed](#authorization-list-is-defined-but-not-exposed)
 - [What's measured, and what isn't](#whats-measured-and-what-isnt)
 
@@ -313,6 +314,31 @@ the follower still reassembles the whole snapshot in heap under a fail-closed ca
 of buffering the whole snapshot in heap is not built. See
 [`deployer-must-know.md` section 4](deployer-must-know.md) for the upgrade-ordering requirement this
 implies.
+
+## The edge node across a topology epoch change
+
+The edge node (`configd-edge-node`) follows the serving node's topology epoch on the subscribe plane (RFC 06
+F5-3). It names its epoch in every `SUBSCRIBE`, starting from 1, and adopts the epoch a snapshot names, so a fresh
+edge hydrates from a node at any epoch and then resumes from its cursor across reconnects. When a node refuses a
+positioned `SUBSCRIBE` with `STALE_TOPOLOGY`, the edge re-subscribes from cursor 0, and the node's snapshot, which
+names its epoch, replaces the edge's view whole. The epoch lives in memory next to the cursor; the edge persists
+neither, so a restarted edge always hydrates from cursor 0.
+
+While it re-hydrates, the edge serves the last complete view of the old epoch, read-only, until the new epoch's
+snapshot replaces it in one step. It never applies a delta of one epoch to the other's state and never empties
+the view first. That view ages like that of any edge cut off from its server: reads carry `X-Configd-Stale` once it
+is more than 500 ms behind, and `/health/ready` reports not ready past 5 s.
+
+- **A reader's version cursor carries no epoch.** The new epoch's versions are compared with an
+  `X-Configd-Cursor` by number. A reader whose cursor is above the new epoch's version is refused `cursor-behind`
+  until the edge passes it, and each such refusal counts a monotonic-read invariant violation; a reader whose
+  cursor is below it is served the new epoch's state.
+- **The signing-epoch replay floor is not reset.** The edge's `epoch.lock` floor applies across topology epochs. If
+  the node serving the new topology signs below the highest signing epoch the edge has seen, its deltas are
+  rejected as replays (`edge_verify_rejections_total`) and the edge advances only by the snapshots its ack-lag
+  demotions bring.
+- **Endpoints at different epochs.** An edge configured with endpoints that serve different epochs, as during a
+  rolling topology change, re-hydrates each time it fails over from one epoch to the other.
 
 ## Authorization: LIST is a reserved capability
 
