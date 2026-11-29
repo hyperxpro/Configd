@@ -67,7 +67,13 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
     private WatchCursor owedFrom;
     /** The shards of the current re-bootstrap connection whose base has not landed yet. Guarded by deliverLock. */
     private final java.util.Set<Integer> owedGids = new java.util.HashSet<>();
-    /** The current connection's WATCH_CREATE asked for the base of every shard. */
+    /**
+     * Per shard of the current topology epoch, the position held before the cursor was last dropped to ask for the
+     * bases (W3-6): a base below it, from a serving node that lags behind it, is never applied, and an event at or
+     * below it is a redelivery. Dropped on a topology change, whose shards may be renumbered.
+     */
+    private final ConcurrentHashMap<Integer, Long> floors = new ConcurrentHashMap<>();
+    /** The current connection's WATCH_CREATE set with_initial_snapshot, so every covered shard is owed a base. */
     private volatile boolean baseRequested;
     /** What the application has been handed: the last position released after delivery (W6-1). */
     private volatile WatchCursor publishedCursor = WatchCursor.fromNow();
@@ -411,22 +417,24 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
                 // The position held until now stays published and persisted until the bases land.
                 forceRebootstrap = false;
                 owe();
+            }
+            if (rebootstrap || resetCursorOnConnect) {
+                cursor.forEach((g, s) -> floors.merge(g, s, Math::max));
                 cursor.clear();
             }
             owedGids.clear();
         }
-        baseRequested = rebootstrap;
         if (rebootstrap) {
             resume = WatchCursor.fromNow(topologyEpoch);
             flags |= EdgeFrame.WATCH_FLAG_WITH_INITIAL_SNAPSHOT;
         } else if (resetCursorOnConnect) {
             // A shared-connection watch has no independent resume: always (re)start from-now, honoring
             // the target's own flags (e.g. WITH_INITIAL_SNAPSHOT).
-            cursor.clear();
             resume = WatchCursor.fromNow(topologyEpoch);
         } else {
             resume = buildCursor();
         }
+        baseRequested = (flags & EdgeFrame.WATCH_FLAG_WITH_INITIAL_SNAPSHOT) != 0;
         EdgeFrame.WatchCreate create = new EdgeFrame.WatchCreate(
                 watchId, target.scope(), target.targetKindByte(), target.pathBytes(), resume, flags);
         try {
@@ -570,6 +578,7 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
         synchronized (deliverLock) {
             owe();
             cursor.clear();
+            floors.clear();
             topologyEpoch = named;
         }
     }
@@ -610,19 +619,49 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
 
     private void handleWatchCreated(EdgeFrame.WatchCreated wc) {
         List<Integer> emptyShards = new ArrayList<>();
+        String behind = null;
         synchronized (deliverLock) {
+            // Moving to another topology epoch: a shard of the old one that the new one lacks holds nothing of the
+            // target any more, which only an empty base can tell the application (W5-10a). This precedes every
+            // release of a position of the new epoch, so a restart that loses it re-hydrates from the old epoch.
+            List<Integer> dropped = new ArrayList<>();
+            if (baseRequested && owedFrom != null && owedFrom.topologyEpoch() != topologyEpoch) {
+                java.util.Set<Integer> covered = new java.util.HashSet<>();
+                wc.shards().forEach(sm -> covered.add(sm.gid()));
+                for (WatchCursor.Component c : owedFrom.components()) {
+                    if (!covered.contains(c.gid())) {
+                        dropped.add(c.gid());
+                    }
+                }
+            }
             for (EdgeFrame.ShardMode sm : wc.shards()) {
+                long held = cursor.getOrDefault(sm.gid(), 0L);
                 cursor.putIfAbsent(sm.gid(), 0L); // record the covered shard set (from-now components at 0)
+                if (!baseRequested) {
+                    continue;
+                }
                 // A SNAPSHOT_FIRST shard will be caught up by a WATCH_SNAPSHOT_* substream. Asked for its base, a
-                // shard is served TAIL only when it holds no data, so that empty state at 0 is its base.
-                if (baseRequested && owedFrom != null) {
-                    if (sm.mode() == EdgeFrame.Mode.SNAPSHOT_FIRST) {
-                        owedGids.add(sm.gid());
+                // shard is served TAIL at 0 only when it holds no data, so that empty state at 0 is its base. A
+                // shard served TAIL at a later position rides a drain another watch positioned and gets no base.
+                if (sm.mode() == EdgeFrame.Mode.SNAPSHOT_FIRST) {
+                    owedGids.add(sm.gid());
+                } else if (sm.latestSeq() == 0L && held == 0L) {
+                    if (floors.getOrDefault(sm.gid(), 0L) > 0L) {
+                        behind = "shard " + Integer.toUnsignedString(sm.gid()) + " is empty on this serving node, "
+                                + "but this watch already held it at S=" + floors.get(sm.gid());
                     } else {
+                        floors.remove(sm.gid());
                         emptyShards.add(sm.gid());
                     }
                 }
             }
+            if (behind == null) {
+                emptyShards.addAll(0, dropped);
+            }
+        }
+        if (behind != null) {
+            failConnection(lagging(behind));
+            return;
         }
         for (int gid : emptyShards) {
             emit(WatchEvent.base(gid, 0L, 0L, List.of()));
@@ -647,7 +686,7 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
     }
 
     private void handleWatchEvent(EdgeFrame.WatchEvent we) {
-        long known = cursor.getOrDefault(we.gid(), 0L);
+        long known = Math.max(cursor.getOrDefault(we.gid(), 0L), floors.getOrDefault(we.gid(), 0L));
         if (we.s() <= known) {
             return; // at-least-once dedup by (gid, S)
         }
@@ -678,11 +717,18 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
         if (seq < known) {
             return; // backward snapshot — never regress
         }
+        long floor = floors.getOrDefault(e.gid(), 0L);
+        if (seq < floor) {
+            failConnection(lagging("its base of shard " + Integer.toUnsignedString(e.gid()) + " is at S=" + seq
+                    + ", but this watch already held the shard at S=" + floor));
+            return;
+        }
         // The snapshot is prefix-filtered to the target, so it is the target's whole state within the shard: hand it
         // over as a base that replaces what the application held there, even when empty, so a key deleted while the
         // watch was behind (or across a restart) does not live on (W5-10a). Then resume tailing.
         List<ConfigChange> puts = new ArrayList<>();
         snapshot.data().forEach((key, vv) -> puts.add(ConfigChange.put(key, vv.valueUnsafe(), seq)));
+        floors.remove(e.gid());
         cursor.put(e.gid(), seq);
         emit(WatchEvent.base(e.gid(), seq, 0L, puts));
         sendAck();
@@ -819,6 +865,15 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
         components.forEach((gid, s) -> list.add(new WatchCursor.Component(gid, s)));
         list.sort(Comparator.comparingLong(c -> Integer.toUnsignedLong(c.gid())));
         return list.isEmpty() ? WatchCursor.fromNow(epoch) : new WatchCursor(epoch, list);
+    }
+
+    /**
+     * A serving node behind a position this watch already held (replication lag) is honest, so this is retryable,
+     * and it fails the connection rather than only this watch: another endpoint is what serves it.
+     */
+    private static UnavailableException lagging(String why) {
+        return new UnavailableException("the serving node is behind this watch: " + why
+                + "; it is not applied, so the application never moves back (W3-6), and the watch reconnects");
     }
 
     private void failConnection(ConfigdException error) {
