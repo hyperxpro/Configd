@@ -235,4 +235,28 @@ class VaultConfigTest {
         m.put("configd.kms.vault.bits", "300");
         assertThrows(ConfigException.class, () -> VaultConfig.parse(new MapConfig(m), CTX));
     }
+
+    @Test
+    void jdkHostnameVerificationSwitchRefusesTheProviderUnlessVaultIsLoopback() {
+        String prop = VaultConfig.JDK_DISABLE_HOSTNAME_VERIFICATION;
+        // The JDK's own reading: set and empty, or "true" in any case, disables hostname checks.
+        for (String value : new String[]{"", "true", "TRUE"}) {
+            Map<String, String> jvm = Map.of(prop, value);
+            String msg = assertThrows(ConfigException.class,
+                    () -> VaultConfig.parse(new MapConfig(minimal()), CTX, jvm::get)).getMessage();
+            assertTrue(msg.contains("-D" + prop) && msg.contains("https://vault.internal:8200"), msg);
+            assertFalse(msg.contains("secret-xyz"), msg);
+        }
+        for (String value : new String[]{"false", "no"}) {
+            Map<String, String> jvm = Map.of(prop, value);
+            VaultConfig.parse(new MapConfig(minimal()), CTX, jvm::get);
+        }
+        Map<String, String> on = Map.of(prop, "true");
+        for (String loopback : new String[]{"https://127.0.0.1:8200", "https://localhost:8200", "http://[::1]:8200"}) {
+            Map<String, String> m = minimal();
+            m.put("configd.kms.vault.address", loopback);
+            VaultConfig.parse(new MapConfig(m), CTX, on::get);
+        }
+        VaultConfig.parse(new MapConfig(minimal()), CTX, k -> null);
+    }
 }

@@ -217,6 +217,29 @@ class AzureKeyVaultConfigTest {
     }
 
     @Test
+    void jdkHostnameVerificationSwitchRefusesTheProviderUnlessTheVaultIsLoopback() {
+        String prop = AzureKeyVaultConfig.JDK_DISABLE_HOSTNAME_VERIFICATION;
+        for (String value : new String[]{"", "true", "TRUE", " true"}) {
+            boolean disables = value.isEmpty() || Boolean.parseBoolean(value);
+            Map<String, String> jvm = Map.of(prop, value);
+            if (disables) {
+                String msg = assertThrows(ConfigException.class,
+                        () -> AzureKeyVaultConfig.parse(new MapConfig(minimal()), CTX, jvm::get)).getMessage();
+                assertTrue(msg.contains("-D" + prop) && msg.contains("https://configd-prod.vault.azure.net"), msg);
+            } else {
+                AzureKeyVaultConfig.parse(new MapConfig(minimal()), CTX, jvm::get);
+            }
+        }
+        Map<String, String> off = Map.of(prop, "false");
+        AzureKeyVaultConfig.parse(new MapConfig(minimal()), CTX, off::get);
+        Map<String, String> on = Map.of(prop, "true");
+        Map<String, String> emulator = minimal();
+        emulator.put(P + "key.id", "https://localhost:8443/keys/configd-root");
+        AzureKeyVaultConfig.parse(new MapConfig(emulator), CTX, on::get);
+        AzureKeyVaultConfig.parse(new MapConfig(minimal()), CTX, k -> null);
+    }
+
+    @Test
     void keyIdentifiersCompareByVaultKeyAndVersion() {
         KeyVaultKeyId a = KeyVaultKeyId.parse("https://Vault.Example:443/keys/K1/" + VERSION.toUpperCase(Locale.ROOT));
         KeyVaultKeyId b = KeyVaultKeyId.parse("https://vault.example/keys/k1/" + VERSION);

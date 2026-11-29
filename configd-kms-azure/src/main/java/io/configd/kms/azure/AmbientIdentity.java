@@ -124,6 +124,11 @@ final class AmbientIdentity {
         if (problem != null) {
             throw new AzureKeyVaultException("the Entra ID authority host from " + origin + " " + problem);
         }
+        if (AzureKeyVaultConfig.hostnameVerificationDisabled(env::systemProperty)
+                && !isLoopbackHost(URI.create(authority.trim()).getHost())) {
+            throw new AzureKeyVaultException(AzureKeyVaultConfig.hostnameVerificationRefusal(
+                    "the Entra ID authority host from " + origin));
+        }
         return new WorkloadIdentity(tenant, client, tokenFile, authority, origin);
     }
 
@@ -178,6 +183,11 @@ final class AmbientIdentity {
                     + problem);
         }
         URI uri = URI.create(endpoint.trim());
+        if ("https".equalsIgnoreCase(uri.getScheme()) && !isLoopbackHost(uri.getHost())
+                && AzureKeyVaultConfig.hostnameVerificationDisabled(env::systemProperty)) {
+            throw new AzureKeyVaultException(AzureKeyVaultConfig.hostnameVerificationRefusal(
+                    "the " + source + " managed-identity endpoint from " + origin));
+        }
         if ("http".equalsIgnoreCase(uri.getScheme()) && !isLoopbackHost(uri.getHost())
                 && !IMDS_ADDRESS.equals(uri.getHost())) {
             LOG.log(Level.WARNING, "INSECURE: " + AzureKeyVaultConfig.PREFIX + AzureKeyVaultConfig.ALLOW_INSECURE_HTTP

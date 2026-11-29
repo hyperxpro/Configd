@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
 
 /**
@@ -54,6 +55,7 @@ record VaultConfig(
     static final String TOKEN = "auth.token";
     static final String TOKEN_FILE = "auth.token.file";
     static final String ALLOW_INSECURE_HTTP = "allow.insecure.http";
+    static final String JDK_DISABLE_HOSTNAME_VERIFICATION = "jdk.internal.httpclient.disableHostnameVerification";
 
     /** Every key suffix this config reads (under {@link #PREFIX}). */
     static final List<String> KEYS = List.of(ADDRESS, TRANSIT_MOUNT, TRANSIT_KEY_NAME, NAMESPACE, TLS_CA_FILE,
@@ -102,17 +104,43 @@ record VaultConfig(
      * cross the network in cleartext.
      */
     boolean cleartextToNonLoopback() {
-        URI uri = URI.create(address);
-        if (!"http".equalsIgnoreCase(uri.getScheme())) {
-            return false;
-        }
-        String host = uri.getHost().toLowerCase(Locale.ROOT);
-        return !(host.equals("localhost") || host.equals("[::1]") || IPV4_LOOPBACK.matcher(host).matches());
+        return "http".equalsIgnoreCase(URI.create(address).getScheme()) && !addressIsLoopback(address);
+    }
+
+    private static boolean addressIsLoopback(String address) {
+        String host = URI.create(address).getHost().toLowerCase(Locale.ROOT);
+        return host.equals("localhost") || host.equals("[::1]") || IPV4_LOOPBACK.matcher(host).matches();
+    }
+
+    /**
+     * Whether the JVM runs with {@value #JDK_DISABLE_HOSTNAME_VERIFICATION}, read as the JDK reads it
+     * ({@code jdk.internal.net.http.common.Utils}): set and empty, or {@code true} in any case. It turns off TLS
+     * hostname verification for every {@code java.net.http.HttpClient} in the JVM, this provider's included, and the
+     * JDK reads it once, so the provider cannot turn it back on for its own connections.
+     */
+    static boolean hostnameVerificationDisabled(UnaryOperator<String> jvmProperty) {
+        String v = jvmProperty.apply(JDK_DISABLE_HOSTNAME_VERIFICATION);
+        return v != null && (v.isEmpty() || Boolean.parseBoolean(v));
     }
 
     static VaultConfig parse(ConfigSource cfg, KmsBootContext ctx) {
+        return parse(cfg, ctx, System::getProperty);
+    }
+
+    /** @param jvmProperty the JVM system-property lookup; injectable so tests never set the real, read-once switch */
+    static VaultConfig parse(ConfigSource cfg, KmsBootContext ctx, UnaryOperator<String> jvmProperty) {
         Objects.requireNonNull(ctx, "ctx");
         String address = validateAddress(require(cfg, ADDRESS).replaceAll("/+$", ""));
+        if (hostnameVerificationDisabled(jvmProperty) && !addressIsLoopback(address)) {
+            URI uri = URI.create(address);
+            throw new ConfigException("the JVM runs with -D" + JDK_DISABLE_HOSTNAME_VERIFICATION + ", which turns"
+                    + " off TLS hostname verification for every JDK HttpClient: anyone on the network path to "
+                    + uri.getScheme().toLowerCase(Locale.ROOT) + "://" + uri.getHost()
+                    + (uri.getPort() < 0 ? "" : ":" + uri.getPort()) + " could impersonate Vault with any trusted"
+                    + " certificate and read the token, the secret id and the custody secret. Refusing to build the"
+                    + " Vault Transit provider; remove the property (it is accepted only for a loopback "
+                    + PREFIX + ADDRESS + ")");
+        }
         String transitMount = validateMount(optional(cfg, TRANSIT_MOUNT).orElse("transit"));
         String keyName = require(cfg, TRANSIT_KEY_NAME);
         if (!PATH_SEGMENT.matcher(keyName).matches()) {
