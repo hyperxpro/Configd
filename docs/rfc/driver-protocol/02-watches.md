@@ -900,10 +900,14 @@ watch **MUST**:
 3. set `signed_base` (bit3), `shard_bound` (bit4) and `signed_progress` (bit5), and choose its `watch_id` at random
    (it is the W8-4c client nonce) (W5-4a);
 4. reject — terminally (`ChainVerificationException` in the reference driver, the watch ends, **zero** events
-   emitted from the offending frame) — any `WATCH_EVENT`, any `WATCH_SNAPSHOT_*` / `SNAPSHOT_FIRST` without a
+   emitted from the offending delta or snapshot; the deltas of the same `NOTIFY` that precede the offending one
+   verified, so they are emitted and their progress persisted) — any `WATCH_EVENT`, any `WATCH_SNAPSHOT_*` /
+   `SNAPSHOT_FIRST` without a
    negotiated `signed_base`, any snapshot that breaks the W8-4b trailer rules or whose attestation is missing or invalid (a
    verified base below a W8-4b floor is not terminal: it is never applied and the watch re-bootstraps), any signed progress that
-   fails W8-4c, and any `NOTIFY` that arrives before `WATCH_CREATED` or for a `gid` the watch does not cover;
+   fails W8-4c, and any `NOTIFY` that arrives before `WATCH_CREATED` or for a `gid` the watch does not cover —
+   including, on a connection where the driver has not sent its `WATCH_CREATE` yet (its reader runs before it
+   authenticates), any watch-plane frame at all, since an honest server sends none there;
 5. for each delta in a `NOTIFY`, in this order: read the `gid` from the shard hint (below; a delta without one is
    rejected); **drop it, without verifying, iff `S ≤ cursor[gid]`** (a redelivery — W6-1; not terminal);
    verify the serving node's shard-bound signature for that `gid`; require `epoch > 0` and

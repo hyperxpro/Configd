@@ -53,7 +53,8 @@ import static org.junit.jupiter.api.Assertions.fail;
 /**
  * The full_chain_verify driver contract (RFC 02 W8-4a / W8-4b) against a hostile edge that does not hold the
  * signing key. Every rejection is terminal ({@link ChainVerificationException}, no reconnect) with zero events
- * emitted from the offending frame; every redelivery is dropped without being verified.
+ * emitted from the offending delta or snapshot (the verified deltas before it in the same NOTIFY are emitted); every
+ * redelivery is dropped without being verified.
  */
 @Timeout(60)
 class ClauseFullChainDriverTest {
