@@ -27,7 +27,8 @@ import java.util.function.Consumer;
 /**
  * Connection lifecycle: connect + auth + bounded reconnect. Each independent watch gets its own session
  * (single-shared-drain rule). Budget resets ONLY on confirmed-healthy positive frame, never on optimistic
- * connect+auth, so hostile server can't loop forever.
+ * connect+auth, so hostile server can't loop forever. The one exception is a {@code QUARANTINED} refusal: the session
+ * keeps retrying it, no faster than the policy's backoff allows, until the identity's cooldown ends (RFC 07 E3-1).
  */
 public final class EdgeSession implements AutoCloseable {
 
@@ -47,6 +48,8 @@ public final class EdgeSession implements AutoCloseable {
     private static final long MIN_STABLE_MILLIS = 1000;
     private volatile long connectedAtNanos;
     private final AtomicInteger rapidFailures = new AtomicInteger();
+    // Consecutive QUARANTINED refusals: they grow the backoff, but never spend the budgets above (see handleTerminal).
+    private final AtomicInteger quarantineRefusals = new AtomicInteger();
     private final CompletableFuture<Void> terminal = new CompletableFuture<>();
 
     private volatile InboundFrameHandler activeHandler;
@@ -212,6 +215,16 @@ public final class EdgeSession implements AutoCloseable {
         if (lc != null) {
             lc.cancel();
         }
+        if (error instanceof QuarantinedException) {
+            // A quarantine ends when the identity's cooldown does (60 s by default, an hour once UNHEALTHY), and the
+            // refusal carries no machine-readable remaining time (RFC 06 F10-4). Spending the reconnect budget on it
+            // would give up for good before a cooldown longer than the budget's total backoff ends (RFC 07 E3-1:
+            // recoverable after cooldown), so it backs off on its own count, at most the policy's maximum delay.
+            int refusal = quarantineRefusals.incrementAndGet();
+            scheduleAttempt(config.retryPolicy().backoff(Math.min(refusal, config.retryPolicy().maxAttempts()))
+                    .toMillis());
+            return;
+        }
         if (shouldReconnect(error)) {
             // A connection torn down before it reached stability counts toward a bound markHealthy cannot reset
             // (see rapidFailures): a healthy connection stays up >= MIN_STABLE_MILLIS and clears the counter,
@@ -256,7 +269,10 @@ public final class EdgeSession implements AutoCloseable {
                     "edge reconnect attempts exhausted (" + config.retryPolicy().maxAttempts() + ")", cause));
             return;
         }
-        long delayMs = config.retryPolicy().backoff(attempt).toMillis();
+        scheduleAttempt(config.retryPolicy().backoff(attempt).toMillis());
+    }
+
+    private void scheduleAttempt(long delayMs) {
         if (activeHandler instanceof SessionAwareHandler aware) {
             aware.onBackoffStarted(); // before scheduling, so it can never trail the expiry it announces
         }
@@ -293,6 +309,7 @@ public final class EdgeSession implements AutoCloseable {
 
     /** A positive server frame proves the connection is genuinely up: reset the reconnect budget (count it). */
     private void markHealthy() {
+        quarantineRefusals.set(0);
         if (reconnectAttempt.getAndSet(0) > 0) {
             reconnects.incrementAndGet();
         }

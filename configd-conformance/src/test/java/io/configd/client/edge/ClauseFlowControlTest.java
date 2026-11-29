@@ -260,18 +260,17 @@ class ClauseFlowControlTest {
     @Test
     @Tag("clause:F10-4")
     void quarantinedTriggersOwnBoundedBackoffNotAReconnectStorm() throws Exception {
-        // The deterministic, non-timing residue asserted here: on a QUARANTINED teardown the client reconnects
-        // through its own bounded RetryPolicy. It must not machine-parse the server's cooldown text (the
-        // diagnostic is untrusted and never interpreted) and must not instant-reconnect-storm. A server that
-        // quarantines on every connection with no positive frame never resets the budget, so the client makes
-        // exactly (initial + maxAttempts) attempts and then gives up -- bounded, not an unbounded loop, and the
-        // give-up's root cause is the QUARANTINED terminal. The identity-stateful cross-reconnect refusal and
-        // the cooldown duration are server-side / timing concerns and are deliberately not asserted here.
+        // On a QUARANTINED teardown the client reconnects through its own bounded backoff (F10-4) and keeps doing so
+        // until the identity's cooldown ends (E3-1: recoverable after cooldown). It must not machine-parse the
+        // server's cooldown text, must not reconnect-storm, and must not spend its reconnect budget on the refusals:
+        // a cooldown (60 s by default, an hour once UNHEALTHY) routinely outlasts the budget's total backoff, so a
+        // client that gave up would never recover. Here the server quarantines every connection: the client goes on
+        // well past initial + maxAttempts connections, at a rate its backoff bounds, and never gives up.
         try (MockEdgeServer server = MockEdgeServer.startPlaintext(conn -> {
             conn.readFrame();
             conn.send(new EdgeFrame.ErrorClose(ErrorCode.QUARANTINED, "quarantined; cooldown 30s"));
         })) {
-            RetryPolicy bounded = new RetryPolicy(Duration.ofMillis(5), Duration.ofMillis(20), 3);
+            RetryPolicy bounded = new RetryPolicy(Duration.ofMillis(50), Duration.ofMillis(200), 3);
             ConfigdClientConfig config = ConfigdClientConfig.builder()
                     .endpoint("127.0.0.1", server.port())
                     .allowPlaintext(true)
@@ -279,15 +278,18 @@ class ClauseFlowControlTest {
                     .retryPolicy(bounded)
                     .build();
             try (ConfigdEdgeClient client = ConfigdEdgeClient.open(config)) {
+                long start = System.nanoTime();
                 client.connectAndAuthenticate().get(10, TimeUnit.SECONDS);
-                ExecutionException terminal = assertThrows(ExecutionException.class,
-                        () -> client.terminalFuture().get(10, TimeUnit.SECONDS));
-                UnavailableException exhausted = assertInstanceOf(UnavailableException.class, terminal.getCause(),
-                        "after exhausting its bounded backoff the client gives up — no unbounded storm");
-                assertInstanceOf(QuarantinedException.class, exhausted.getCause(),
-                        "the give-up's root cause is the QUARANTINED terminal (F10-4, not a generic retryable)");
-                await("bounded: initial + maxAttempts(3) reconnects, then stop", () -> server.connectionCount() == 4);
-                assertEquals(4, server.connectionCount(), "the client did NOT reconnect-storm past its budget");
+                await("the client reconnected past its budget of initial + maxAttempts(3)",
+                        () -> server.connectionCount() > 6);
+                long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+                assertFalse(client.terminalFuture().isDone(), "a quarantine is recoverable: the client never gives "
+                        + "up on it (" + server.connectionCount() + " connections)");
+                assertTrue(elapsedMs >= 100, "six refusals took " + elapsedMs + " ms: the backoff is honoured");
+                Thread.sleep(1_000);
+                assertTrue(server.connectionCount() < 60, "a bounded rate, not a storm: " + server.connectionCount()
+                        + " connections in about " + (elapsedMs + 1_000) + " ms");
+                assertFalse(client.terminalFuture().isDone());
                 assertEquals(0, client.reconnectCount(), "no QUARANTINED attempt was ever confirmed healthy");
             }
         }
