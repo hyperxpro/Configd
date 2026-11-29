@@ -186,6 +186,16 @@ public final class ConfigdEdgeClient implements AutoCloseable {
                 "configd-watch-" + watchSeq.incrementAndGet(), ws);
         session.setOnAuthenticated(ws::onConnected);
         session.setOnGaveUp(ws::onClientGaveUp);
+        if (target.fullChainVerify()) {
+            // The watch can end on its own (W8-4c staleness, a verification failure) while its session sits in a
+            // reconnect backoff: the session exists only for this watch, so stop it rather than reconnect for a
+            // watch that will never be re-created. Off the completing thread: close() joins the reader.
+            ws.watchTerminal().whenComplete((v, ex) -> {
+                if (ex != null) {
+                    closeOffThread(session);
+                }
+            });
+        }
         watchSessions.add(session);
         Watch watch = new Watch(ws, session, null, options.isFromNow());
         session.connectAndAuthenticate().whenComplete((v, ex) -> {
@@ -246,6 +256,14 @@ public final class ConfigdEdgeClient implements AutoCloseable {
     /** Registers a per-watch session so {@link #close()} tears it down. */
     void trackWatchSession(EdgeSession session) {
         watchSessions.add(session);
+    }
+
+    private void closeOffThread(EdgeSession session) {
+        try {
+            scheduler.execute(session::close);
+        } catch (java.util.concurrent.RejectedExecutionException shuttingDown) {
+            session.close();
+        }
     }
 
     static ConfigdException toConfigdException(Throwable ex) {
