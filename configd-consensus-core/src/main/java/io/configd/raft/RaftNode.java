@@ -2016,6 +2016,9 @@ public final class RaftNode {
         }
         electionTicksElapsed = 0;
         leaderId = req.leaderId();
+        // Dissertation section 9.6: a pre-candidate that hears the leader returns to the follower
+        // state in the same term, so a late grant must not turn into an election against this leader.
+        preVoteInProgress = false;
         // appendEntries does the W-fsync + anchor head raise internally;
         // the matchIndex this follower is about to ACK is already anchor-covered (INV-ANCHOR-ACK).
         boolean[] appended = {false};
@@ -2218,6 +2221,12 @@ public final class RaftNode {
         role = RaftRole.FOLLOWER;
         leaderId = null;
         transferTarget = null;
+        // A PreVote round's grants approve currentTerm + 1 as of the term it started in. Once this
+        // node steps to a new term (it voted in someone else's election) those grants approve
+        // nothing, and completing the round would start an unapproved election one term further on,
+        // deposing the leader it just voted for. etcd likewise drops a pre-candidate's round when
+        // it becomes a follower (stepFollower ignores MsgPreVoteResp).
+        preVoteInProgress = false;
         readIndexState.clear();
         // Pending read callbacks will observe isReadReady==false since readIndexState was cleared;
         // fire them so the HTTP-side future completes promptly (as "not leader") rather than
@@ -2714,6 +2723,7 @@ public final class RaftNode {
         // Reset election timer - we heard from the leader
         electionTicksElapsed = 0;
         leaderId = req.leaderId();
+        preVoteInProgress = false; // as in handleAppendEntries: hearing the leader ends a PreVote round
 
         // If the snapshot is not more recent than our current state,
         // ignore. Echo max(snapshotIndex, lastApplied) - using
