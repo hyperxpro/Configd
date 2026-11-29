@@ -159,7 +159,9 @@ class FullChainWatchReshardTest {
 
         h.subscription.request(1);
         h.pump();
-        assertEquals("WatchEvent[gid=1, s=0, base, changes=0]", h.events.get(2).toString());
+        assertEquals("WatchEvent[gid=1, s=0, base, topologyEpoch=2, changes=0]", h.events.get(2).toString(),
+                "the empty base of a shard the new epoch drops is at the new epoch, so an application that ignores "
+                + "a base below what it holds still applies it");
         assertEquals(2L, store.load("w").orElseThrow().topologyEpoch(), "and once it has, the epoch-2 one is");
         assertEquals(List.of(new WatchCursor.Component(0, 0)), store.load("w").orElseThrow().components(),
                 "shard 0 owes its base and is persisted at 0, which a resume re-hydrates (W3-4a)");

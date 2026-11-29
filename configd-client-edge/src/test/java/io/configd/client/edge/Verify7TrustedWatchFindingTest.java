@@ -5,7 +5,6 @@ import io.configd.client.edge.session.SignedChainVerifier;
 import io.configd.client.edge.session.WatchSession;
 import io.configd.distribution.wire.EdgeFrame;
 import io.configd.distribution.wire.WatchCursor;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -42,8 +41,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * base later lands at or past 5). Fix direction: while a shard's base is owed on this connection, do not advance its
  * component on {@code WATCH_PROGRESS} (or exclude it from what is released), exactly as the full_chain_verify watch
  * ignores bookmarks; server side, skip shards whose base is owed when building a watch's progress vector.
+ *
+ * <p><b>Fixed (client half).</b> The trusted watch ignores a {@code WATCH_PROGRESS} component for a shard whose base
+ * is owed, and never publishes or persists a position above 0 for such a shard.
  */
-@Tag("verify7-finding")
 @Timeout(60)
 class Verify7TrustedWatchFindingTest {
 

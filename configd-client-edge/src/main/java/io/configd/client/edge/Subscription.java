@@ -58,12 +58,23 @@ import java.util.concurrent.atomic.AtomicReference;
  * An application whose state lives no longer than this subscription can ignore {@code BASE}: the {@code DELETE}s
  * remove exactly what disappeared, and a handler that acts on a deletion (revoking a credential, dropping an ACL
  * entry) sees each one. The view cannot name keys it never held, and a restarted process starts with an empty view,
- * so an application whose state outlives the subscription relies on {@code BASE} instead: at {@code BASE} with
- * version {@code s}, every key it holds whose latest change has a version below {@code s} is gone, because the base
- * has just PUT each key that exists at {@code s}. Such an application persists each key's version with the key. A
- * base replaces the whole subscription: the subscribe plane has one position and no shards, unlike a watch, whose
- * bases are per shard (RFC 06 F6-6b, RFC 02 W5-10a). A prefix subscription stores and streams only the keys under its
- * prefixes, whatever the server sends.
+ * so an application whose state outlives the subscription relies on {@code BASE} instead. A base replaces the whole
+ * subscription: the subscribe plane has one position and no shards, unlike a watch, whose bases are per shard (RFC 06
+ * F6-6b, RFC 02 W5-10a). A prefix subscription stores and streams only the keys under its prefixes, whatever the
+ * server sends.
+ *
+ * <p><b>Positions, and the rule for state that outlives the process.</b> Every change carries its position
+ * {@code (topologyEpoch, version)}, compared lexicographically, epoch first ({@link ConfigChange}): a reshard (a new
+ * topology epoch) restarts versions, so a position of a newer epoch is later whatever its version. A {@code BASE} at
+ * {@code (e, s)} replaces every key the application holds from an older epoch, or from epoch {@code e} at a version
+ * below {@code s}: the base has just PUT each key that exists at {@code (e, s)}, so every other key is gone. An
+ * application whose state outlives the process therefore persists each key with the position of its latest change,
+ * and the position of the last change it applied; it ignores a {@code PUT}, {@code DELETE} or {@code BASE} below that
+ * position. A restarted subscription re-hydrates from a snapshot, and its persisted cursor, the only floor it has
+ * after a restart, is not saved together with the application's state, so a serving node that lags behind the
+ * application can serve it an older snapshot; ignoring that older base and its changes keeps the application from
+ * moving back. Within one process the subscription itself never streams a snapshot below what its view holds within
+ * one epoch.
  *
  * <p><b>Resume and the persisted cursor.</b> The view lives only in memory, so a subscription whose view this process
  * has not yet hydrated sends its {@code SUBSCRIBE} at cursor 0, whatever cursor was persisted. A server that holds
@@ -79,7 +90,14 @@ import java.util.concurrent.atomic.AtomicReference;
  * {@code SUBSCRIBE} ({@link WatchCursor#INITIAL_TOPOLOGY_EPOCH} until the subscription learns another). A server at
  * another epoch refuses a positioned {@code SUBSCRIBE} with {@code STALE_TOPOLOGY}, after which the subscription
  * re-subscribes from 0; the server answers that with a snapshot naming its epoch, and the subscription adopts the
- * epoch and drops the floor, whose positions belong to the old one (RFC 06 F5-3).
+ * epoch and drops the floor, whose positions belong to the old one (RFC 06 F5-3). The stream carries the new epoch
+ * from that snapshot's base on.
+ *
+ * <p><b>Delivery bound.</b> What the subscription holds for a subscriber that has not taken it yet is bounded in
+ * changes (4096) and in bytes (the smaller of
+ * {@link io.configd.client.HostileServerLimits#maxSnapshotTotalBytes()} and 64 MiB). Past either bound the reader
+ * parks, the client stops acknowledging, and the server's slow-consumer ladder acts; nothing is dropped. A base is
+ * buffered whole, so a large snapshot can exceed the byte bound by itself; the reader parks after it.
  *
  * <p>Fail-closed on a crypto-verification failure ({@link ChainVerificationException}, tears the connection
  * down); re-bootstrap on a chain gap or a truncated snapshot ({@link GapUnrecoverableException} — the client
@@ -97,6 +115,10 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class Subscription implements InboundFrameHandler, Flow.Publisher<ConfigChange>, AutoCloseable {
 
     private static final int DEFAULT_DELIVERY_BUFFER = 4096;
+    /** The most bytes of changes held for the subscriber before the reader parks (the full_chain_verify bound). */
+    private static final long DELIVERY_BYTES_CEILING = 64L << 20;
+    /** About what one buffered change holds beyond its key and value. */
+    private static final long CHANGE_OVERHEAD = 48L;
 
     private final SubscribeOptions options;
     private final boolean fullStore;
@@ -125,6 +147,8 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
     private final Object deliverLock = new Object();
     private final ArrayDeque<Buffered> deliveryBuffer = new ArrayDeque<>();
     private final int deliveryBufferCap = DEFAULT_DELIVERY_BUFFER;
+    private final long deliveryBytesCap;
+    private long bufferedBytes;  // guarded by deliverLock: the bytes of the changes in deliveryBuffer
     private long demand;         // guarded by deliverLock
     private long deliveredSeq;   // highest notification seq fully delivered to the subscriber (guarded)
     private boolean cancelled;   // guarded by deliverLock
@@ -151,6 +175,7 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
         this.cursor = saved.map(Subscription::scalarOf).orElse(0L);
         this.topologyEpoch = saved.map(WatchCursor::topologyEpoch).orElse(WatchCursor.INITIAL_TOPOLOGY_EPOCH);
         this.demand = Long.MAX_VALUE; // unbounded until a reactive subscriber takes control
+        this.deliveryBytesCap = Math.min(reassembler.maxTotalBytes(), DELIVERY_BYTES_CEILING);
     }
 
     static Subscription create(SubscribeOptions options, boolean fullStore, List<String> prefixes,
@@ -333,7 +358,7 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
     @Override
     public boolean wantsMoreFrames() {
         synchronized (deliverLock) {
-            return deliveryBuffer.size() < deliveryBufferCap;
+            return deliveryBuffer.size() < deliveryBufferCap && bufferedBytes < deliveryBytesCap;
         }
     }
 
@@ -409,6 +434,7 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
      */
     private void bufferBase(ConfigSnapshot previous, ConfigSnapshot base) {
         long s = base.version();
+        long epoch = topologyEpoch;
         synchronized (deliverLock) {
             deliveredSeq = Math.max(deliveredSeq, s);
             if (subscriber.get() == null || cancelled) {
@@ -417,12 +443,12 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
             // Deletes first: a value that is gone (a revoked credential) stops being live as early as possible.
             previous.data().forEach((key, vv) -> {
                 if (!base.containsKey(key)) {
-                    deliveryBuffer.addLast(new Buffered(ConfigChange.delete(key, s), -1L));
+                    buffer(new Buffered(ConfigChange.delete(key, s, epoch), -1L));
                 }
             });
             base.data().forEach((key, vv) ->
-                    deliveryBuffer.addLast(new Buffered(ConfigChange.put(key, vv.valueUnsafe(), s), -1L)));
-            deliveryBuffer.addLast(new Buffered(ConfigChange.base(s), -1L));
+                    buffer(new Buffered(ConfigChange.put(key, vv.valueUnsafe(), s, epoch), -1L)));
+            buffer(new Buffered(ConfigChange.base(s, epoch), -1L));
         }
     }
 
@@ -469,19 +495,31 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
     }
 
     private void bufferChanges(ConfigDelta delta, long notifSeq) {
+        long epoch = topologyEpoch;
         synchronized (deliverLock) {
             for (ConfigMutation m : delta.mutations()) {
                 if (!view.covers(m.key())) {
                     continue;
                 }
                 ConfigChange change = switch (m) {
-                    case ConfigMutation.Put put -> ConfigChange.put(put.key(), put.valueUnsafe(), delta.toVersion());
-                    case ConfigMutation.Delete del -> ConfigChange.delete(del.key(), delta.toVersion());
+                    case ConfigMutation.Put put ->
+                            ConfigChange.put(put.key(), put.valueUnsafe(), delta.toVersion(), epoch);
+                    case ConfigMutation.Delete del -> ConfigChange.delete(del.key(), delta.toVersion(), epoch);
                 };
-                deliveryBuffer.addLast(new Buffered(change, -1L));
+                buffer(new Buffered(change, -1L));
             }
             ackThrough(notifSeq);
         }
+    }
+
+    /** Guarded by deliverLock: appends {@code b} to the delivery buffer and counts its bytes. */
+    private void buffer(Buffered b) {
+        deliveryBuffer.addLast(b);
+        bufferedBytes += bytesOf(b.change());
+    }
+
+    private static long bytesOf(ConfigChange c) {
+        return CHANGE_OVERHEAD + 2L * c.key().length() + c.valueLength();
     }
 
     /**
@@ -509,6 +547,7 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
         synchronized (deliverLock) {
             if (sub == null) {
                 deliveryBuffer.clear();
+                bufferedBytes = 0;
                 deliveredSeq = Math.max(deliveredSeq, cursor);
                 return cursor;
             }
@@ -519,6 +558,7 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
             try {
                 while (!cancelled && demand > 0 && !deliveryBuffer.isEmpty()) {
                     Buffered b = deliveryBuffer.pollFirst();
+                    bufferedBytes -= bytesOf(b.change());
                     demand--;
                     try {
                         sub.onNext(b.change());

@@ -6,7 +6,6 @@ import io.configd.client.RetryPolicy;
 import io.configd.distribution.wire.EdgeFrame;
 import io.configd.distribution.wire.EdgeFrameCodec;
 import io.configd.distribution.wire.WatchCursor;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -55,8 +54,10 @@ import static org.junit.jupiter.api.Assertions.fail;
  * <p><b>Fix direction.</b> On a reconnect of a shared connection, re-create every already-created shared watch with
  * {@code with_initial_snapshot} (keeping its positions as floors, as a dedicated re-bootstrap does), so each gets a
  * base that replaces its shards (W8-6a); or end such a watch visibly instead of resuming it from-now.
+ *
+ * <p><b>Fixed.</b> A shared watch asks for its bases again on every reconnect after it was created, keeping its
+ * positions as floors and its cursor until the bases land.
  */
-@Tag("verify7-finding")
 @Timeout(60)
 class Verify7SharedWatchReconnectFindingTest {
 
