@@ -271,7 +271,6 @@ final class FullChainWatch {
     private volatile long publishedWatchId;
     private volatile boolean ended;
     private volatile WatchLink readerLink;
-    private volatile ScheduledFuture<?> ticks;
     private final AtomicInteger queuedFrames = new AtomicInteger();
     private final CompletableFuture<Void> created = new CompletableFuture<>();
     private final CompletableFuture<Void> watchTerminal = new CompletableFuture<>();
@@ -340,7 +339,6 @@ final class FullChainWatch {
         post(new Arm(maxStalenessMs, wallClock));
         long period = Math.max(20L, Math.min(1_000L, maxStalenessMs / 4));
         ScheduledFuture<?> t = scheduler.scheduleAtFixedRate(() -> post(TICK), period, period, TimeUnit.MILLISECONDS);
-        this.ticks = t;
         watchTerminal.whenComplete((v, ex) -> t.cancel(false));
     }
 
