@@ -12,6 +12,7 @@ import io.configd.common.kms.KmsUnavailableException;
 import io.configd.common.kms.WrappedKey;
 
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
@@ -69,6 +70,22 @@ class AzureKeyVaultHardeningTest {
     private String currentKid;
     private final List<AutoCloseable> closeables = new ArrayList<>();
 
+    /**
+     * The timed cases measure the operation deadline, which starts after the client is built. The SDK warm-up that
+     * precedes it runs once per JVM and can take tens of seconds on a starved box, so it happens here, untimed.
+     */
+    @BeforeAll
+    static void warmTheSdk() throws Exception {
+        try (FakeKeyVault warm = new FakeKeyVault()) {
+            warm.createKey(KEY);
+            warm.accept(BEARER);
+            try (KmsProvider p = Providers.withBearer(Providers.settings(warm.keyUrl(KEY), "warm",
+                    Duration.ofMillis(BACKEND_TIMEOUT_MS * 4)), BEARER)) {
+                p.unwrap(p.generateRootKey().wrapped());
+            }
+        }
+    }
+
     @BeforeEach
     void start() throws IOException {
         kv = new FakeKeyVault();
@@ -125,11 +142,15 @@ class AzureKeyVaultHardeningTest {
 
     @Test
     void retriesShareOneDeadline() {
+        // The retry schedule (two retries, 5 s apart as Retry-After asks) outlasts the deadline: the first retry
+        // lands inside it even when a starved box spends seconds getting the first attempt out, and the deadline
+        // cuts the second.
+        long deadlineMs = 10_000;
         kv.script("getKey", new FakeKeyVault.Scripted(503, FakeKeyVault.error("ServiceUnavailable", "busy"),
-                Map.of("Retry-After", "1")));
-        AzureKeyVaultProvider p = Providers.withBearer(settings(kv.keyUrl(KEY), TIMEOUT_MS), BEARER);
+                Map.of("Retry-After", "5")));
+        AzureKeyVaultProvider p = Providers.withBearer(settings(kv.keyUrl(KEY), deadlineMs), BEARER);
         long ms = elapsedMs(p::generateRootKey);
-        assertTrue(ms <= TIMEOUT_MS + SLACK_MS, "retries must stay inside the one deadline, took " + ms + " ms");
+        assertTrue(ms <= deadlineMs + SLACK_MS, "retries must stay inside the one deadline, took " + ms + " ms");
         assertTrue(kv.calls("getKey") >= 2, "the 503 was retried: " + kv.calls("getKey"));
     }
 
