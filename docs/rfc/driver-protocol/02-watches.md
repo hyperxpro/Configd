@@ -197,9 +197,26 @@ as a cursor. A driver **MUST NOT** use a timestamp as a resume cursor.
 
 **W3-4 (the "from-now per shard" rule — the etcd footgun, closed).** A fresh watch starts with all
 components at **`0`** (equivalently, the component is **omitted** from the vector). A cursor component of
-`0` means **"start at this shard's current `S`, and deliver only mutations after it"** — it does **NOT**
+`0` on the wire means **"start at this shard's current `S`, and deliver only mutations after it"** — it does **NOT**
 mean "replay all history." A driver that wants the **existing** state **MUST** request a snapshot
 explicitly (it sets `with_initial_snapshot` and receives `SNAPSHOT_FIRST` for that shard, §5.2 / §5.8).
+
+**W3-4a (position `0` is not from-now).** A shard can also be **at** `0`: it has never been written, the watch was
+created there, or a signed statement put it there. That position and from-now share the wire value `0`, and the
+server reads a `0` as from-now, so resuming a shard held at `0` with a `0` component skips every commit that landed
+while the driver was away. A driver therefore keeps the two apart itself:
+
+- **from-now** is the **absence** of a position: the empty vector of a fresh watch that has not been created yet,
+  or of an application's explicit from-now request. It is never written to a durable cursor or reported as the
+  watch's cursor once the watch has been created;
+- once a watch has been created, every covered shard has a position, `0` included, and that is what the driver
+  persists and reports;
+- a `WATCH_CREATE` that would resume any shard held at `0` (on a reconnect, a restart from a persisted cursor, or an
+  explicit resume) **MUST** instead set `with_initial_snapshot` and send the from-now vector, so the shard's base
+  states its true position. `with_initial_snapshot` applies to every covered shard (W5-4b), so such a reconnect
+  re-fetches every shard's base; the cost ends with the shard's first observed commit.
+
+This needs no wire change: the server's reading of `0` is unchanged, and only the driver decides when to send it.
 *(This is etcd's `start_revision = 0` ⇒ "now" rule; `prior-art.md` §1.3. A driver that assumes `0` means
 "replay all history" silently gets "watch from now" instead and **misses the existing state** — which is
 exactly why existing state **MUST** be requested as an explicit snapshot.)*
@@ -221,12 +238,15 @@ topology generation that minted it** (the server's `ShardMap.epoch()`; §06 F5-3
 therefore **12 bytes** (`topologyEpoch:u64 + count:u32`), even for the `count == 0` from-now cursor. A driver
 **MUST**:
 
-- emit the server-supplied epoch verbatim (at **v1 static-N** it is always **`1`** — `INITIAL_TOPOLOGY_EPOCH`);
+- emit the server-supplied epoch verbatim; a driver with no epoch yet (a fresh watch) uses **`1`**
+  (`INITIAL_TOPOLOGY_EPOCH`) and learns the server's from a `STALE_TOPOLOGY` refusal, which names it (W5-9);
 - treat epoch **`0`** as **reserved-illegal** — encoding `0` produces a frame the server rejects as
   `FRAME_CORRUPT` (3), and a decoded `0` is `FRAME_CORRUPT`;
-- carry the epoch as part of the durable cursor and re-send it on resume — if the server's epoch has advanced,
-  it responds with **`STALE_TOPOLOGY`** (12, §07 E3-1): drop the whole cursor and re-hydrate (do **not** merely
-  resume from an earlier `S`). At v1 static-N the epoch never changes, so this never fires.
+- carry the epoch as part of the durable cursor and re-send it on resume — if the server's epoch differs, it
+  responds with **`STALE_TOPOLOGY`** (12, §07 E3-1): drop the whole cursor and re-hydrate (do **not** merely
+  resume from an earlier `S`) at the epoch the refusal names, with `with_initial_snapshot`. No position of one epoch
+  is ever sent at, or applied to the shards of, another: a reshard can renumber shards. A named epoch lower than
+  the one the driver already holds is a node behind the topology; the driver does not follow it.
 
 This is the **same type** as the `list` continuation cursor (§1
 [A4-4](01-paths-and-access.md#42-the-list-operation)) and is declared shared in §1
@@ -545,14 +565,20 @@ WATCH_CANCELED payload:
   [ watch_id:u64 ]
   [ code:u8 ]                      # an ErrorCode (W7-5 / W6-4)
   [ has_oldest:u8 ]                # 0 or 1
-  [ cursor_vector ]                # present iff has_oldest==1: per-shard oldestRetainedSeq (GAP case)
+  [ cursor_vector ]                # present iff has_oldest==1: per-shard oldestRetainedSeq (GAP case), or the
+                                   # server's current topology epoch (STALE_TOPOLOGY case)
   [ msg_len:u32 ][ msg:bytes ]     # diagnostic only
 ```
 
 **W5-9.** `WATCH_CANCELED` terminates **one** watch (not the connection). It carries an `ErrorCode` (the
 existing taxonomy plus the §2 addition, W7-5) and, for the `GAP_UNRECOVERABLE` case (W6-4), the per-shard
-`oldestRetainedSeq` vector so the driver knows where a re-list must land. The connection and other watches
-survive. *(A connection-level fatal error uses `ERROR_CLOSE`, W5-2.)*
+`oldestRetainedSeq` vector so the driver knows where a re-list must land. For `STALE_TOPOLOGY` the server sets
+`has_oldest = 1` with a `cursor_vector` whose `topologyEpoch` is its current epoch (and no components), so a driver
+that holds no cursor of that epoch learns where to re-hydrate (W3-5). A driver that predates this ignores the field,
+as W5-9a requires of every driver. The frame is unsigned: a `full_chain_verify` driver uses the named epoch only to
+choose the epoch of its next `WATCH_CREATE`, and moves to it only once that connection's signed coverage statement
+verifies at it (W8-4d). The connection and other watches survive. *(A connection-level fatal error uses
+`ERROR_CLOSE`, W5-2.)*
 
 **W5-9a (v1 deferral — the `oldest` vector is not yet populated).** In v1 the server emits
 `WATCH_CANCELED(GAP_UNRECOVERABLE)` with **`has_oldest = 0`** (no `oldest` vector) at **both** N = 1 and
@@ -584,7 +610,11 @@ in order, **MUST NOT** act on a partial snapshot before `END`, and on `END` **MU
 watch the snapshot is **not** prefix-filtered (the target is match-all; the driver filters locally), and the
 driver **MUST** first verify its base attestation — a missing or invalid attestation, or any
 `WATCH_SNAPSHOT_*` on a watch that did not negotiate `signed_base`, is a terminal verification failure with
-nothing applied. A driver **MUST** bound the bytes it holds for **all** of one connection's in-flight transfers
+nothing applied. A driver **MUST** also bound, in bytes as well as in count, what it holds for the application and
+what waits to be verified, and a replayed base cannot be counted against it (W8-4b discards a base that is not newer
+than the live position). What it sends is bounded the same way: only the latest `CURSOR_ACK` matters, so acks
+coalesce, and the reference driver fails a connection whose socket write stays blocked past the read-idle deadline
+(a peer that stopped reading). A driver **MUST** bound the bytes it holds for **all** of one connection's in-flight transfers
 together, not only per transfer, since one connection may run a transfer per covered shard; the reference driver
 holds them to its per-snapshot cap and treats a breach like the per-snapshot cap (a protocol violation that ends
 the watch).
@@ -602,7 +632,9 @@ newer snapshot simply omits the key and an upsert-only delivery leaves the delet
 shard (W2-3), so an application identifies the keys a base replaces by the `gid` of the events that delivered
 them. The reference driver emits a `WatchEvent` of kind `BASE`. On a `full_chain_verify` watch whose shard owes a
 base (W8-4a rule 10) but has no data (an empty shard is served `TAIL`, with no snapshot), the first verified delta
-from version `0` proves that the state at `0` was empty, so the driver delivers an empty base at `0` before it.
+from version `0` proves that the state at `0` was empty, so the driver delivers an empty base at `0` before it. On a
+trusted-edge watch a shard that `with_initial_snapshot` asked a base for is served `TAIL` only when it holds no data,
+so the driver delivers an empty base at `0` for it when `WATCH_CREATED` names it.
 
 ### 5.9 Wire version and negotiation
 
@@ -653,7 +685,7 @@ ordering contract (§1 [A4-2](01-paths-and-access.md#41-a-subtree-scatters-subtr
 | **Per-shard order** — one shard's events arrive in ascending `S`, gap-free within the window | ✅ | one Raft log per shard; `readSince` contiguity |
 | **Atomic per shard-commit** — all matching keys of one shard `BATCH` arrive together | ✅ | one Raft entry = one `CommitNotification` = one `WATCH_EVENT` (W5-6) |
 | **No silent gap within the window** — no committed change to a watched key is skipped while the component stays in-window | ✅ | `readSince` ⇒ `Ok` (contiguous) **or** `Gap` (W6-3); never a silent skip |
-| **At-least-once + `(gid, S)` dedup** — resume/failover MAY redeliver from the cursor | ✅ | a driver **MUST** dedup: **drop a `WATCH_EVENT` iff `S ≤ cursor[gid]`** (W4-2); in `full_chain_verify` mode **drop a `NOTIFY` delta iff `S ≤ cursor[gid]`, before verifying it** — a redelivery is never a verification failure (W8-4a) |
+| **At-least-once + `(gid, S)` dedup** — resume/failover MAY redeliver from the cursor | ✅ | a driver **MUST** dedup: **drop a `WATCH_EVENT` iff `S ≤ cursor[gid]`** (W4-2); in `full_chain_verify` mode **drop a `NOTIFY` delta iff `S ≤ cursor[gid]`, before verifying it** — a redelivery is never a verification failure (W8-4a). A driver **MUST** make a position durable, and report it as the watch's cursor, only once it has handed the application every event up to it (the subscriber's `onNext` returned, or a blocking poll took it); a position whose events were dropped (the subscriber cancelled or failed, the watch ended) is never made durable |
 | **Bounded-staleness freshness, per shard** | ✅ | exposed via the frontier (W8-3); a watch is **ordered, not linearizable** |
 | **Cross-shard / global total order** | ❌ | **no** cross-shard log/sequencer (§3, W3-2); driver **MUST NOT** assume it (W6-2) |
 | **Cross-shard atomicity** — a multi-shard change is all-or-nothing | ❌ | DISCLAIMed for writes; watches inherit it |
@@ -944,7 +976,9 @@ watch **MUST**:
    `epoch > epoch_hw[client, gid]`; rule 7); require `toVersion == S` (the unsigned `NOTIFY.seq`) and
    `fromVersion == cursor[gid]` — a component still at `0` on a watch that did **not** set
    `with_initial_snapshot` is **from-now** (W3-4) and is anchored by its first verified signed progress statement
-   (its `latestSeq` is the signed "now", W8-4c) or its first verified delta. A signed base
+   (its `latestSeq` is the signed "now", W8-4c) or its first verified delta. Such a component exists only on a
+   from-now watch's creating connection: after it, a shard at `0` is at position `0` (W3-4a), and every later
+   `WATCH_CREATE` asks for its base. A signed base
    (`with_initial_snapshot`) gives an **authenticated** start, **not** a **fresh** one: it proves the state was
    attested by a key holder, not that it is current — freshness comes only from signed progress (W8-4c). Once
    `with_initial_snapshot` was set
@@ -967,17 +1001,17 @@ watch **MUST**:
    `with_initial_snapshot`, i.e. a signed base) — never a silent from-now resume (W3-6, W6-1) — and treat a
    persisted per-watch epoch high-water that exists but cannot be read as terminal (never as `0`). The position of
    every shard is then unknown, so until every covered shard's base has been accepted the driver **MUST NOT**
-   persist the cursor (any value it could write is one it never held, and a `0` reads back as from-now) nor,
+   persist the cursor (any value it could write is one it never held) nor,
    by rule 8, the epoch high-water ahead of it: the unreadable record is what makes a restart re-bootstrap
    again;
 10. on **any** forced re-bootstrap (an unsigned `WATCH_CANCELED(GAP_UNRECOVERABLE | STALE_TOPOLOGY)`, a
    structurally broken snapshot, an unreadable cursor), keep `floor[gid] = max(live cursor, persisted cursor)` for
    every shard and enforce it in W8-4b: those triggers are unsigned, so they must never be a way to roll the watch
    back onto an older genuine base. While a shard's floor is pending (its base not yet accepted), the driver
-   **MUST** persist that shard at `max(cursor[gid], floor[gid])` and **never** as `0`. A persisted `0` reads back
-   as from-now, so after a restart the next signed "now" would anchor it and silently skip every commit since
-   its old position (W6-1). The driver also **MUST** ask for the base again (`with_initial_snapshot`) on any
-   reconnect while a re-bootstrap or a floor is pending. The owed re-bootstrap belongs to the **watch**, not to the
+   **MUST** persist that shard, and report it as the watch's cursor, at `max(cursor[gid], floor[gid])`: its
+   in-memory `0` is not its position, and a restart or resume from a `0` would start the shard over with a floor
+   of `0`, where any older genuine base could roll it back. The driver also **MUST** ask for the base again (`with_initial_snapshot`) on any reconnect while a
+   re-bootstrap or a floor is pending, or while any covered shard is at position `0` (W3-4a). The owed re-bootstrap belongs to the **watch**, not to the
    connection that decided it: it survives any number of connections that end before their base arrives (including
    one whose reader ends before authentication, on which the driver **MUST NOT** create the watch at all) and is
    discharged only by verified bases — once a connection that asked for them has a verified coverage statement,
@@ -1045,8 +1079,11 @@ signed progress (W8-4c). The cursor alone cannot catch a captured older base, be
 9, a `GAP_UNRECOVERABLE` / `STALE_TOPOLOGY` the relay can forge since `WATCH_CANCELED` is unsigned, a broken
 snapshot, a fresh watch) starts it at `0`. So:
 
-- an older base (`snapshotSeq < cursor[gid]`) on a live position, with no re-bootstrap pending, is discarded — never
-  a regression;
+- a base that is not newer than a live position (`snapshotSeq <= cursor[gid]`), with no re-bootstrap pending, is
+  discarded. An older one would be a regression; one at exactly the live position tells the application nothing
+  its verified chain did not, and since the attestation carries no nonce a relay could otherwise replay it at will
+  to fill the delivery buffer with copies of the shard. It is not terminal, because an honest node's W6-3 catch-up
+  of an idle shard can land exactly at the live position;
 - otherwise the driver **MUST** require `snapshotSeq >= floor[gid]`, where `floor[gid] = max(cursor[gid], the
   pre-re-bootstrap position of W8-4a rule 10)`, **and** `signingEpoch >= max(epoch_hw[watch, gid],
   epoch_hw[client, gid])`, re-reading the client-wide value from the shared store (another watch in the process
@@ -1087,7 +1124,8 @@ A driver **MUST**: verify the signature with its own nonce and topology epoch (a
 or connection never verifies); require `latestSeq` never to decrease and `serverNowMillis` to strictly increase
 per shard on a connection (else terminal: a replay); anchor a from-now shard at `latestSeq` (W8-4a rule 5); count
 the shard **fresh until `serverNowMillis + maxStaleness`** once its cursor has reached that statement's
-`latestSeq`; and **fail closed** — end the watch with a distinct, application-visible error
+`latestSeq` (each statement on its own: a cursor that reaches an older statement is fresh from it while a newer one
+is still ahead; the reference driver holds up to 16 such statements per shard and gives up the oldest beyond that); and **fail closed** — end the watch with a distinct, application-visible error
 (`StaleStreamException` in the reference driver; terminal, not retried) — as soon as any covered shard is past its
 deadline, checking on every frame **and** on a timer so a silent stream is caught. "Covered" means the signed
 coverage set (W8-4d), never the unsigned `WATCH_CREATED` list. Until the first verified coverage statement the
@@ -1131,11 +1169,21 @@ deadline ends it.
 (`STALE_TOPOLOGY`, W3-5), so a statement always describes the topology the driver asked about. Within one epoch the
 covered set is a deployment constant, which is why a changed set between connections is terminal. A shard split or
 merge is a new epoch, and its gids, positions and floors do not carry over from the old one: a driver must not apply
-one epoch's floors or cursor to another epoch's shards. The reference driver always sends the static v1 epoch
-(`INITIAL_TOPOLOGY_EPOCH`), so after a reshard every create is refused `STALE_TOPOLOGY`, the forced re-bootstraps
-never get a statement, and the watch ends visibly (the reconnect budget, or at the latest the W8-4c deadline): it is
-never silently narrowed to a subset of the new shards. (Static N in v1 never changes the epoch; following a reshard
-is the v2 work behind `STALE_TOPOLOGY`.)
+one epoch's floors or cursor to another epoch's shards. A driver follows a topology change like this:
+
+- a `STALE_TOPOLOGY` refusal names the serving node's epoch (W5-9). It is unsigned, so it changes only the epoch the
+  next `WATCH_CREATE` names, and only upward: an epoch at or below the one the watch holds is not followed;
+- a `WATCH_CREATE` at an epoch other than the watch's sends the from-now vector with `with_initial_snapshot`,
+  never a position of the old epoch;
+- only when that connection's coverage statement verifies at the new epoch (a key holder signed it) does the watch
+  move: it drops the old epoch's cursor, floors and covered set, takes the signed set as its new covered set, and
+  owes every shard of it a base with floor `0`. Until then the old epoch's positions stay as they were, so a forged
+  refusal that sends the driver to an epoch no node serves costs a reconnect and never loses a floor;
+- the signing-epoch high-waters (rule 7) are replay floors rather than positions and are kept;
+- until the new bases land, the cursor the driver reports and persists stays the old epoch's, so a resume from it is
+  refused `STALE_TOPOLOGY` again and re-hydrates, rather than resuming from-now.
+
+A watch is never silently narrowed to a subset of the new shards: the new set comes only from the signed statement.
 
 **W8-5 (leader-served is out of scope for v1).** A **leader-served** watch (a session on the shard owner
 thread, freshest, no extra hop) **MAY** be offered as a **v2** latency fast-path for latency-critical

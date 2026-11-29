@@ -260,14 +260,14 @@ decodes as **`FRAME_CORRUPT`** (`EdgeFrame.Subscribe`/`WatchCursor` ctors and `d
 generation that minted it** (the server's `ShardMap.epoch()`, sourced from the authenticated
 `topology-descriptor.dat`). A driver **MUST**:
 
-- **emit the server-supplied epoch verbatim.** At **v1 static-N** it is always **`1`**
-  (`WatchCursor.INITIAL_TOPOLOGY_EPOCH`); a fresh driver with no prior epoch uses `1`.
+- **emit the server-supplied epoch verbatim.** A fresh driver with no prior epoch uses `1`
+  (`WatchCursor.INITIAL_TOPOLOGY_EPOCH`); a watch learns the server's epoch from the `STALE_TOPOLOGY`
+  `WATCH_CANCELED` that refuses any other, which carries it in its `oldest` vector (§02 W5-9).
 - **never emit `0`** (nor a high-bit value) — either is `FRAME_CORRUPT`.
 - **persist the epoch with the cursor and re-send it on resume.** If the server's epoch has advanced past the
   token's, the server rejects the whole generation with **`STALE_TOPOLOGY`** (§07 code 12) — the driver
   **MUST** then **drop the cursor and fully re-hydrate from scratch** (not resume from an earlier `S`, which is
-  the `GAP_UNRECOVERABLE` reaction). At v1 static-N the epoch never changes, so `STALE_TOPOLOGY` never fires and
-  behavior is byte-identical.
+  the `GAP_UNRECOVERABLE` reaction), at the epoch the refusal names (§02 W3-5, W8-4d).
 
 ---
 
