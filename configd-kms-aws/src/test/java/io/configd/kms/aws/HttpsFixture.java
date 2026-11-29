@@ -67,6 +67,19 @@ final class HttpsFixture implements AutoCloseable {
         return requests.get();
     }
 
+    /** Writes the certificates as a PEM bundle, for {@code tls.ca.file}. */
+    static Path pemBundle(Path file, Certificate... certs) throws Exception {
+        StringBuilder pem = new StringBuilder();
+        for (Certificate c : certs) {
+            pem.append("-----BEGIN CERTIFICATE-----\n")
+                    .append(java.util.Base64.getMimeEncoder(64, "\n".getBytes(StandardCharsets.US_ASCII))
+                            .encodeToString(c.getEncoded()))
+                    .append("\n-----END CERTIFICATE-----\n");
+        }
+        Files.writeString(file, pem);
+        return file;
+    }
+
     /** A TLS context whose only trust anchors are the given certificates. */
     static SSLContext trusting(Certificate... certs) throws Exception {
         KeyStore trust = KeyStore.getInstance(KeyStore.getDefaultType());

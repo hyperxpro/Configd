@@ -40,12 +40,21 @@ final class TestTls {
     }
 
     private static TestTls create(Path dir) throws Exception {
+        return create(dir, "dns:localhost,ip:127.0.0.1");
+    }
+
+    /** A separate identity for {@code san} (keytool -ext SAN syntax), e.g. one that does not name the host. */
+    static TestTls forSan(Path dir, String san) throws Exception {
+        return create(dir, san);
+    }
+
+    private static TestTls create(Path dir, String san) throws Exception {
         dir.toFile().deleteOnExit();
         Path ks = dir.resolve("fixture.p12");
         Path pem = dir.resolve("fixture-ca.pem");
         String keytool = Path.of(System.getProperty("java.home"), "bin", "keytool").toString();
         run(keytool, "-genkeypair", "-alias", "fixture", "-keyalg", "EC", "-groupname", "secp256r1",
-                "-dname", "CN=localhost", "-ext", "SAN=dns:localhost,ip:127.0.0.1", "-validity", "2",
+                "-dname", "CN=fixture", "-ext", "SAN=" + san, "-validity", "2",
                 "-keystore", ks.toString(), "-storetype", "PKCS12", "-storepass", "changeit");
         run(keytool, "-exportcert", "-rfc", "-alias", "fixture", "-keystore", ks.toString(),
                 "-storepass", "changeit", "-file", pem.toString());
