@@ -4,6 +4,7 @@ import io.configd.common.kms.KmsProvider;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -45,6 +46,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *
  * <p>Runs in the {@code integration-test} phase (the {@code shaded-jar} surefire execution), after the jar exists.
  */
+@Tag("shaded-jar")
 class AwsKmsShadedJarTest {
 
     private static final String REGION = "eu-west-1";
