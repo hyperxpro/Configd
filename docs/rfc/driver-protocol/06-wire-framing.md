@@ -791,6 +791,21 @@ certificate at the handshake) sends **no** `AUTH` frame and is byte-identical to
 lifecycle — misuse ⇒ `PROTOCOL_VIOLATION`, `REFRESH_AUTH` renews the same identity, expiry-close ⇒
 `CREDENTIAL_EXPIRED` — is normative in §03 AU4/AU5.
 
+**F10-1f (a subscription's resume cursor and its view, normative).** A `SUBSCRIBE` resume cursor is only as good as
+the state it continues: a `TAIL` answer streams the deltas after the cursor and nothing before it. A driver that
+materializes the subscription as a view and does not persist that view **MUST** send `resumeCursor = 0` whenever its
+view holds no state this process applied, whatever cursor it persisted, and **MUST NOT** report the subscription
+hydrated before the view holds a complete state. The reference server answers a cursor-0 `SUBSCRIBE` with
+`SNAPSHOT_FIRST` whenever it holds data (`FanOutSessionCore.decideMode`), so the view is rebuilt from a snapshot,
+which the stream carries as a base (F6-6b). The driver still persists its cursor (F10-1a), and the persisted cursor
+is its **floor** across restarts: it **MUST NOT** hydrate from a snapshot below the floor, **MUST NOT** apply a
+`NOTIFY` to a view that has no base, and **MUST** treat a `TAIL` answer to a cursor-0 `SUBSCRIBE` as a hydration
+only when the floor is `0`, since a server that holds data at or above a non-zero floor answers with a snapshot. In
+each refused case the driver re-subscribes later (another attempt, or another endpoint) rather than expose a view
+older than one it already applied. A `TAIL` from `0` replays from genesis; the subscription is hydrated once its
+cursor reaches the `latestSeq` of that `SUBSCRIBE_OK`. Once the view is hydrated, a reconnect resumes at the cursor
+as F10-1 describes, and from `0` after a gap (F10-1c).
+
 **F10-2 (caps).** Deployed limits (`FanOutServer`, `FanOutConnectionDriver`):
 
 | Limit | Value | Constant | Refusal mechanism |
@@ -917,6 +932,8 @@ F6-1…F6-9; a watch driver additionally needs §02 + F7.
       identity cooldown to honor before reconnecting (F10-3, F10-4).
 - [ ] Hand **every applied hydration snapshot** to the application as a **replacement** of the subscription's
       state, with an explicit signal, even an empty one (F6-6b).
+- [ ] A view that is not persisted re-hydrates from **cursor 0** after a restart; the persisted cursor is a
+      **floor** (no snapshot below it, no `TAIL` answer to `0` above a zero floor), never the resume (F10-1f).
 - [ ] Respect caps (≤1024 sessions [tunable], ≤1024 live watches/conn, ≤16384 lifetime `watch_id`s/conn,
       ≤1024 B target); the **session-cap refusal is a silent pre-handshake TCP close ⇒ retry with backoff**
       (not a protocol error) (F10-2).

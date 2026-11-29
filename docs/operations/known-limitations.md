@@ -147,8 +147,17 @@ application that keeps its state in memory, for no longer than the subscription,
 latest change has a version below the base's version. A restarted client starts with an empty view, so it cannot
 emit a `DELETE` for a key deleted while it was down, and only the `BASE` removes it. Such an application persists
 each key's version with the key. A base covers the whole subscription, not one shard. A subscriber sees the changes
-applied after it subscribes, so subscribe before hydration to see the initial state on the stream. The stream of a
-prefix subscription can also carry changes to keys outside its prefixes, which `view()` does not store; ignore them.
+applied after it subscribes, so subscribe before hydration to see the initial state on the stream. A prefix
+subscription's view and stream hold only keys under its prefixes, whatever the server sends.
+
+**A restarted subscription always re-hydrates from a snapshot.** The view lives only in memory, so a subscription in a
+new process subscribes from cursor 0 even when its cursor was persisted (a `dataDir` or a custom `cursorStore`), and
+`awaitHydrated` returns only once the view holds the whole state. Every restart therefore transfers one snapshot of
+the subscription. The persisted cursor is a floor: the client never hydrates from a server whose state is older than
+what it applied before the restart, and keeps retrying (with backoff, across endpoints) until one has caught up. A
+server whose store was intentionally reset below that floor never qualifies. To accept it, delete the subscription's
+cursor record: with a `dataDir`, the file `cursor-<base64url of the key>.dat`, where the key is `sub:full` or
+`sub:` followed by the comma-joined prefixes.
 
 **Shard reach depends on target kind.** A KEY watch resolves to exactly one shard; a PREFIX, FULL, or
 whole-chain target scatters to all shards and is authorized over the whole target (it requires the
