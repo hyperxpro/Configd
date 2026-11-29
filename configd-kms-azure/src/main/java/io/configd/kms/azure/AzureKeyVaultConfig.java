@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
 
 /**
@@ -58,6 +59,7 @@ record AzureKeyVaultConfig(
     static final String MANAGED_IDENTITY_CLIENT_ID = "managed.identity.client.id";
     static final String CHALLENGE_RESOURCE_VERIFICATION = "challenge.resource.verification";
     static final String INSTANCE_DISCOVERY = "identity.instance.discovery";
+    static final String JDK_DISABLE_HOSTNAME_VERIFICATION = "jdk.internal.httpclient.disableHostnameVerification";
 
     /** Every key suffix this config reads (under {@link #PREFIX}). */
     static final List<String> KEYS = List.of(KEY_ID, AAD_CONTEXT, TIMEOUT_MS, ATTEMPT_TIMEOUT_MS, ALLOW_INSECURE_HTTP,
@@ -90,12 +92,20 @@ record AzureKeyVaultConfig(
     }
 
     static AzureKeyVaultConfig parse(ConfigSource cfg, KmsBootContext ctx) {
+        return parse(cfg, ctx, System::getProperty);
+    }
+
+    /** @param jvmProperty the JVM system-property lookup; injectable so tests never set the real, read-once switch */
+    static AzureKeyVaultConfig parse(ConfigSource cfg, KmsBootContext ctx, UnaryOperator<String> jvmProperty) {
         Objects.requireNonNull(ctx, "ctx");
         KeyVaultKeyId keyId;
         try {
             keyId = KeyVaultKeyId.parse(require(cfg, KEY_ID));
         } catch (IllegalArgumentException e) {
             throw new ConfigException(PREFIX + KEY_ID + " " + e.getMessage());
+        }
+        if (hostnameVerificationDisabled(jvmProperty) && !keyId.loopback()) {
+            throw new ConfigException(hostnameVerificationRefusal("Key Vault at " + keyId.vaultUrl()));
         }
         String aadContext = optional(cfg, AAD_CONTEXT).orElse(ctx.nodeId());
         if (aadContext.length() > MAX_AAD_CONTEXT_CHARS || aadContext.chars().anyMatch(Character::isISOControl)) {
@@ -133,6 +143,25 @@ record AzureKeyVaultConfig(
         boolean instanceDiscovery = cfg.getBoolean(PREFIX + INSTANCE_DISCOVERY, true);
         return new AzureKeyVaultConfig(keyId, aadContext, Duration.ofMillis(timeoutMs), Duration.ofMillis(attemptMs),
                 allowInsecureHttp, proxy, caFile, caCertificates, miClientId, verifyChallenge, instanceDiscovery);
+    }
+
+    /**
+     * Whether the JVM runs with {@value #JDK_DISABLE_HOSTNAME_VERIFICATION}, read as the JDK reads it
+     * ({@code jdk.internal.net.http.common.Utils}): set and empty, or {@code true} in any case. It turns off TLS
+     * hostname verification for every {@code java.net.http.HttpClient} in the JVM, and the JDK reads it once, so the
+     * provider cannot turn it back on for its own connections.
+     */
+    static boolean hostnameVerificationDisabled(UnaryOperator<String> jvmProperty) {
+        String v = jvmProperty.apply(JDK_DISABLE_HOSTNAME_VERIFICATION);
+        return v != null && (v.isEmpty() || Boolean.parseBoolean(v));
+    }
+
+    static String hostnameVerificationRefusal(String endpoint) {
+        return "the JVM runs with -D" + JDK_DISABLE_HOSTNAME_VERIFICATION + ", which turns off TLS hostname"
+                + " verification for every JDK HttpClient: anyone on the network path to " + endpoint + " could"
+                + " impersonate it with any trusted certificate and read the key material and tokens it is sent."
+                + " Refusing to build the Azure Key Vault provider; remove the property (it is accepted only when every"
+                + " https endpoint is a literal loopback host, as with an emulator)";
     }
 
     private static List<X509Certificate> loadCertificates(Path file) {
