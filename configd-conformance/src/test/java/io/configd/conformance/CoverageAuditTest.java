@@ -104,6 +104,10 @@ class CoverageAuditTest {
 
     private static void collect(TestPlan plan, Set<TestIdentifier> ids, Map<String, Set<String>> covered) {
         for (TestIdentifier id : ids) {
+            // A verification finding asserts a defect not fixed yet, so it fails on purpose and covers nothing.
+            if (id.getTags().stream().anyMatch(t -> t.getName().endsWith("-finding"))) {
+                continue;
+            }
             for (org.junit.platform.engine.TestTag tag : id.getTags()) {
                 String v = tag.getName();
                 if (v.startsWith("clause:")) {
