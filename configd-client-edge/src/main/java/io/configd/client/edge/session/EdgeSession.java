@@ -174,6 +174,13 @@ public final class EdgeSession implements AutoCloseable {
         conn.connect(); // throws AuthFailedException / UnavailableException
         this.connection = conn;
         this.lifecycle = lc;
+        if (closed.get()) {
+            // close() ran while this connect was in flight and saw the previous connection (or none), so this one
+            // is ours to close. Publishing it before re-reading the flag means close() or this check sees it.
+            lc.cancel();
+            conn.close();
+            throw new IllegalStateException("session is closed");
+        }
     }
 
     private void doAuthenticate() {
@@ -267,13 +274,20 @@ public final class EdgeSession implements AutoCloseable {
         if (activeHandler instanceof SessionAwareHandler aware) {
             aware.onBackoffExpired();
         }
+        EdgeConnection fresh = null;
         try {
             doConnect();
+            fresh = connection;
             doAuthenticate();
             // Do NOT reset the attempt budget on optimistic connect+auth success (the wire carries no AUTH-OK):
             // the budget resets only when a POSITIVE server frame (markHealthy) confirms the connection is up.
         } catch (ConfigdException reconnectFailure) {
+            if (fresh != null) {
+                fresh.close(); // connected but never authenticated: nothing will use or close it otherwise
+            }
             handleTerminal(reconnectFailure);
+        } catch (IllegalStateException closedMeanwhile) {
+            // close() won the race; doConnect already released what it opened
         }
     }
 
