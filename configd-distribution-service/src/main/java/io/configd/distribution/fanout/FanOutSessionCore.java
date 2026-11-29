@@ -252,10 +252,11 @@ public final class FanOutSessionCore {
         EdgeFrame.Mode mode = decideMode(cursor, latest);
 
         // horizonDistance = cursor - (oldest - 1): >= 0 means the cursor is at or above the
-        // replay-horizon edge (tail-recoverable); < 0 means it is beyond it. Empty ring
-        // (oldest < 0) means nothing evicted yet - report cursor + 1 (trivially recoverable).
+        // replay-horizon edge (tail-recoverable); < 0 means it is beyond it. An empty ring's edge is
+        // the newest seq it knows of (its history floor), or -1 when it knows none, which reports
+        // cursor + 1 (trivially recoverable).
         long oldest = source.oldestSeq();
-        long horizonDistance = (oldest < 0) ? cursor + 1 : cursor - (oldest - 1);
+        long horizonDistance = (oldest < 0) ? cursor - latest : cursor - (oldest - 1);
         metrics.onSubscribeMode(mode == EdgeFrame.Mode.SNAPSHOT_FIRST, horizonDistance);
 
         // The filtered confirm bit tells the edge to select the filtered-stream apply mode (a
@@ -289,8 +290,8 @@ public final class FanOutSessionCore {
             //     observe the subscriber's epoch floor; the snapshot (unsigned cumulative
             //     state, monotonic-version-guarded) is always epoch-safe.
             //  2. Ring genesis: after a server restart the ring retains only seqs > the
-            //     restored version V, so readSince(0) returns a run that does NOT start at
-            //     genesis - a TAIL would gap at the edge immediately.
+            //     restored version V (the buffer's history floor, which readSince(0) above
+            //     already answers GAP), so no TAIL can rebuild a cache-less subscriber.
             return EdgeFrame.Mode.SNAPSHOT_FIRST;
         }
         return EdgeFrame.Mode.TAIL;
