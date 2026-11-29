@@ -2,14 +2,9 @@ package io.configd.conformance;
 
 import io.configd.client.ConfigdClientConfig;
 import io.configd.client.CredentialSource;
-import io.configd.client.CursorStore;
 import io.configd.client.HostileServerLimits;
-import io.configd.client.InMemoryCursorStore;
 import io.configd.client.RetryPolicy;
-import io.configd.client.edge.ConfigChange;
 import io.configd.client.edge.ConfigdEdgeClient;
-import io.configd.client.edge.SubscribeOptions;
-import io.configd.client.edge.Subscription;
 import io.configd.client.edge.Watch;
 import io.configd.client.edge.WatchEvent;
 import io.configd.client.edge.WatchOptions;
@@ -35,10 +30,8 @@ import io.configd.store.ConfigDelta;
 import io.configd.store.ConfigMutation;
 import io.configd.store.ConfigSigner;
 import io.configd.store.ConfigSnapshot;
-import io.configd.store.HamtMap;
 import io.configd.store.VersionedValue;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -53,8 +46,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.TreeMap;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Flow;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -62,24 +53,18 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 /**
- * Verification round 6 findings against a live {@link FanOutServer}. Each test fails on purpose against b3cb9f1.
- *
- * <p>A <i>restarted</i> server is modelled exactly as {@code ConfigdServer} boots one: a new, empty
- * {@link FanOutBuffer} per shard (only commits applied after the boot reach it) over a store restored at version V.
- * {@code FanOutSessionCore.decideMode}'s own comment names the consequence for cursor 0 ("after a server restart
- * the ring retains only seqs > the restored version V"); these tests show what it does to the other cursors.
+ * A {@code full_chain_verify} watch closed by its application from inside {@code onNext}, against a live
+ * {@link FanOutServer}.
  */
-@Tag("verify6-finding")
 @Timeout(120)
-class Verify6RealServerFindingsTest {
+class RealServerFullChainCloseFromOnNextTest {
 
     private static final long T0 = 1_700_000_000_000L;
-    private static final String TOKEN = "s3cr3t-verify6-token";
+    private static final String TOKEN = "example-verify6-close";
     private static final ShardResolver SINGLE_SHARD = t -> new int[]{0};
     /** Grants every watch and the whole-store SUBSCRIBE (the lambda form denies SUBSCRIBE by default). */
     private static final WatchAuthorizer ROOT_GRANT = new WatchAuthorizer() {
@@ -108,24 +93,20 @@ class Verify6RealServerFindingsTest {
         }
     }
 
-    // ---- property 6: close() from inside onNext on a full_chain_verify watch -------------------------------
-
     /**
-     * Property 6: an application that closes its full_chain_verify watch from inside onNext. Watch.close() closes the
-     * EdgeSession, whose onSessionClosed runs FullChainWatch.awaitQuiescent(), which queues a task on the delivery
-     * lane and waits for it - from the delivery lane itself (awaitQuietly guards the loop, outbound and persistence
-     * lanes, not the delivery lane). It is saved only by the handshake-timeout bound, so the callback stalls for the
-     * whole handshakeTimeoutMs (6 s here, 2 s by default).
+     * Closing the watch closes its EdgeSession, whose close waits for the watch's delivery lane to go quiet. Called
+     * from {@code onNext}, that wait runs on the delivery lane itself, so it must not wait for it: bounded only by
+     * the handshake timeout (6 s here), the callback would stall for all of it.
      */
     @Test
     void closingAFullChainVerifyWatchFromOnNextReturnsPromptly() throws Exception {
-        startServer(1L, true);
+        startServer();
         HostileServerLimits d = HostileServerLimits.defaults();
         HostileServerLimits limits = new HostileServerLimits(d.maxFrameBytes(), d.connectTimeoutMs(), 6_000, 30_000,
                 d.maxSnapshotTotalBytes(), d.maxSnapshotChunks());
         AtomicLong closeMillis = new AtomicLong(-1);
         AtomicReference<WatchCursor> cursorInside = new AtomicReference<>();
-        try (ConfigdEdgeClient client = ConfigdEdgeClient.open(config(null, Duration.ofSeconds(30), limits))) {
+        try (ConfigdEdgeClient client = ConfigdEdgeClient.open(config(limits))) {
             Watch watch = client.watch(WatchTarget.prefix("/app/").with(WatchTarget.Flag.FULL_CHAIN_VERIFY),
                     WatchOptions.defaults());
             subscribe(watch, e -> {
@@ -144,28 +125,15 @@ class Verify6RealServerFindingsTest {
         }
     }
 
-    // ---------------------------------------------------------------------------------------------------
-
-    /** The store a restarted node comes back with: version {@code v} holding {@code data}; its ring is empty. */
-    private void restoredStore(long v, Map<String, String> data) {
-        HamtMap<String, VersionedValue> m = HamtMap.empty();
-        for (Map.Entry<String, String> e : data.entrySet()) {
-            m = m.put(e.getKey(), new VersionedValue(e.getValue().getBytes(StandardCharsets.UTF_8), v, T0));
-        }
-        state.set(new ConfigSnapshot(m, v, T0));
-    }
-
-    private void startServer(long topologyEpoch, boolean freshKey) throws Exception {
-        if (clusterKey == null || freshKey) {
-            clusterKey = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
-            signer = new ConfigSigner(clusterKey);
-        }
+    private void startServer() throws Exception {
+        clusterKey = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        signer = new ConfigSigner(clusterKey);
         MetricsRegistry registry = new MetricsRegistry();
         RegistryFanOutSessionMetrics metrics = new RegistryFanOutSessionMetrics(registry);
         buffer = new FanOutBuffer(10_000);
         SlowConsumerGovernor governor = new SlowConsumerGovernor(SlowConsumerPolicyConfig.defaults(), metrics);
         server = new FanOutServer(Map.of(0, buffer), Map.of(0, new SnapshotReplaySource(state::get)),
-                new int[]{0}, SINGLE_SHARD, topologyEpoch,
+                new int[]{0}, SINGLE_SHARD, 1L,
                 new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), null, FanOutConfig.defaults(),
                 FanOutServer.DEFAULT_TRANSPORT_QUEUE_FRAMES, FanOutServer.DEFAULT_MAX_SESSIONS, governor, metrics,
                 Clock.system(), ROOT_GRANT,
@@ -185,30 +153,21 @@ class Verify6RealServerFindingsTest {
         buffer.publish(new CommitNotification(seq, T0 + seq, delta));
     }
 
-    private ConfigdClientConfig config(CursorStore cursors, Duration maxStaleness) {
-        HostileServerLimits d = HostileServerLimits.defaults();
-        return config(cursors, maxStaleness, new HostileServerLimits(d.maxFrameBytes(), d.connectTimeoutMs(),
-                d.handshakeTimeoutMs(), 30_000, d.maxSnapshotTotalBytes(), d.maxSnapshotChunks()));
-    }
-
-    private ConfigdClientConfig config(CursorStore cursors, Duration maxStaleness, HostileServerLimits limits) {
-        ConfigdClientConfig.Builder b = ConfigdClientConfig.builder()
+    private ConfigdClientConfig config(HostileServerLimits limits) {
+        return ConfigdClientConfig.builder()
                 .endpoint("127.0.0.1", server.localPort())
                 .allowPlaintext(true)
                 .verifyWith(clusterKey.getPublic())
                 .credentialSource(CredentialSource.staticBearer(TOKEN))
                 .retryPolicy(new RetryPolicy(Duration.ofMillis(10), Duration.ofMillis(100), 8))
-                .fullChainMaxStaleness(maxStaleness)
-                .limits(limits);
-        if (cursors != null) {
-            b.cursorStore(cursors);
-        }
-        return b.build();
+                .fullChainMaxStaleness(Duration.ofSeconds(30))
+                .limits(limits)
+                .build();
     }
 
     private static AuthenticatorChain bearerChain() {
         Map<String, String> m = Map.of("configd.auth.bearer.token", TOKEN,
-                "configd.auth.bearer.principal", "edge-verify6-svc");
+                "configd.auth.bearer.principal", "edge-close-svc");
         return AuthenticatorChain.build(List.of("bearer"), new ConfigSource() {
             @Override
             public Optional<String> getString(String key) {
@@ -220,12 +179,6 @@ class Verify6RealServerFindingsTest {
                 return m.keySet().stream().filter(k -> k.startsWith(prefix)).collect(Collectors.toSet());
             }
         });
-    }
-
-    private static List<WatchEvent> collect(Watch watch) {
-        List<WatchEvent> events = new CopyOnWriteArrayList<>();
-        subscribe(watch, events::add);
-        return events;
     }
 
     private static void subscribe(Watch watch, Consumer<WatchEvent> onNext) {
@@ -248,36 +201,6 @@ class Verify6RealServerFindingsTest {
             public void onComplete() {
             }
         });
-    }
-
-    /** The application's rule on one shard: a BASE replaces, CHANGES apply in order. */
-    private static Map<String, String> applyOnto(Map<String, String> start, List<WatchEvent> events) {
-        Map<String, String> app = new TreeMap<>(start);
-        for (WatchEvent e : events) {
-            if (e.isBase()) {
-                app.clear();
-            }
-            for (ConfigChange c : e.changes()) {
-                if (c.isDelete()) {
-                    app.remove(c.key());
-                } else {
-                    app.put(c.key(), new String(c.value(), StandardCharsets.UTF_8));
-                }
-            }
-        }
-        return app;
-    }
-
-    private static Throwable endCause(Watch watch) {
-        if (!watch.terminalFuture().isDone()) {
-            return null;
-        }
-        try {
-            watch.terminalFuture().getNow(null);
-            return new IllegalStateException("closed");
-        } catch (java.util.concurrent.CompletionException e) {
-            return e.getCause();
-        }
     }
 
     private static void await(String description, BooleanSupplier condition) {
