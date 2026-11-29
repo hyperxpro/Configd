@@ -35,6 +35,11 @@ public final class SnapshotReassembler {
         return inProgress;
     }
 
+    /** The per-snapshot byte cap ({@link HostileServerLimits#maxSnapshotTotalBytes()}). */
+    public long maxTotalBytes() {
+        return maxTotalBytes;
+    }
+
     public long snapshotSeq() {
         return snapshotSeq;
     }

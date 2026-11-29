@@ -6,6 +6,9 @@ import io.configd.distribution.wire.EdgeFrameCodec;
  * Inbound bounds enforced on server frames: mirror of server's hostile-client hardening. Codec enforces
  * per-frame bounds; this adds policy bounds (deadlines, snapshot caps). All configurable; defaults are safe.
  * readIdleDeadlineMs is NOT armed before first business frame (fan-out subscriber idle by design until subscribe).
+ * maxSnapshotTotalBytes caps one snapshot transfer, and all of one connection's concurrent transfers together; capped
+ * further at 64 MiB, it also bounds the bytes of events a watch or subscription holds for an application that has
+ * not taken them, past which the client stops reading so the server's slow-consumer ladder acts (RFC 02 W5-10).
  */
 public record HostileServerLimits(
         int maxFrameBytes,

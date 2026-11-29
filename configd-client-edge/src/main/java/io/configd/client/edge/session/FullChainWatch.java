@@ -973,7 +973,7 @@ final class FullChainWatch {
         // empty base is offered ahead of the checkpoint below, so no position of the new epoch is persisted before
         // the application has it (a restart that lost it would re-hydrate from the old epoch and offer it again).
         for (int g : dropped) {
-            delivery.offer(WatchEvent.base(g, 0L, 0L, List.of()), EVENT_OVERHEAD);
+            delivery.offer(WatchEvent.base(g, 0L, 0L, List.of(), topologyEpoch), EVENT_OVERHEAD);
         }
         state = floors.isEmpty() ? new Streaming(link) : new AwaitBase(link);
         settleKnownPosition();
@@ -1097,7 +1097,7 @@ final class FullChainWatch {
             // be at version 0: the shard has never been written, so its base is the empty state at 0 (W5-10a). The
             // statement cannot be replayed, so it needs no signing-epoch floor the way an attestation does.
             floors.remove(gid);
-            delivery.offer(WatchEvent.base(gid, 0L, p.serverNowMillis(), List.of()), EVENT_OVERHEAD);
+            delivery.offer(WatchEvent.base(gid, 0L, p.serverNowMillis(), List.of(), topologyEpoch), EVENT_OVERHEAD);
             baseLanded();
             checkpoint(link);
         }
@@ -1178,8 +1178,8 @@ final class FullChainWatch {
                     // Owed a base, and the signed fromVersion 0 proves the shard's state there was empty: that is
                     // its base, so the application replaces what it held for the shard before applying the delta.
                     floors.remove(gid);
-                    delivery.offer(WatchEvent.base(gid, 0L, notification.commitTimestampMillis(), List.of()),
-                            EVENT_OVERHEAD);
+                    delivery.offer(WatchEvent.base(gid, 0L, notification.commitTimestampMillis(), List.of(),
+                            topologyEpoch), EVENT_OVERHEAD);
                     baseLanded();
                 }
                 cursor.put(gid, delta.toVersion());
@@ -1193,13 +1193,14 @@ final class FullChainWatch {
                     bytes += changeBytes(m.key(), m instanceof ConfigMutation.Put put ? put.valueUnsafe() : null);
                     matching.add(switch (m) {
                         case ConfigMutation.Put put ->
-                                ConfigChange.put(put.key(), put.valueUnsafe(), delta.toVersion());
-                        case ConfigMutation.Delete del -> ConfigChange.delete(del.key(), delta.toVersion());
+                                ConfigChange.put(put.key(), put.valueUnsafe(), delta.toVersion(), topologyEpoch);
+                        case ConfigMutation.Delete del ->
+                                ConfigChange.delete(del.key(), delta.toVersion(), topologyEpoch);
                     });
                 }
                 if (!matching.isEmpty()) {
                     delivery.offer(new WatchEvent(gid, delta.toVersion(), notification.commitTimestampMillis(),
-                            matching), bytes);
+                            matching, WatchEvent.Kind.CHANGES, topologyEpoch), bytes);
                 }
             }
         } finally {
@@ -1277,13 +1278,13 @@ final class FullChainWatch {
         long[] bytes = {EVENT_OVERHEAD};
         parsed.snapshot().data().forEach((key, vv) -> {
             if (target.matches(key)) {
-                puts.add(ConfigChange.put(key, vv.valueUnsafe(), seq));
+                puts.add(ConfigChange.put(key, vv.valueUnsafe(), seq, topologyEpoch));
                 bytes[0] += changeBytes(key, vv.valueUnsafe());
             }
         });
         // Emitted even when empty: a base replaces the target's state within the shard, so an empty one is how
         // the application learns that every key it held there is gone (W5-10a).
-        delivery.offer(WatchEvent.base(e.gid(), seq, a.commitTimestampMillis(), puts), bytes[0]);
+        delivery.offer(WatchEvent.base(e.gid(), seq, a.commitTimestampMillis(), puts, topologyEpoch), bytes[0]);
         baseLanded();
         checkpoint(link);
         settleProgress(link, e.gid());
@@ -1516,9 +1517,10 @@ final class FullChainWatch {
         return new WatchCursor(topologyEpoch, list);
     }
 
-    private static final long EVENT_OVERHEAD = 64;
+    static final long EVENT_OVERHEAD = 64;
 
-    private static long changeBytes(String key, byte[] value) {
+    /** About what one change holds in memory: its key and value, and a little more. */
+    static long changeBytes(String key, byte[] value) {
         return 48L + 2L * key.length() + (value == null ? 0 : value.length);
     }
 
