@@ -32,9 +32,9 @@ import java.util.function.Predicate;
  *
  * <p><b>Shared-drain boundary.</b> The connection has ONE shared drain, so the filter is the
  * <b>drain-owning (first) watch's</b> target. A connection-level re-snapshot (demotion) is
- * therefore filtered to the drain-owner - a sibling watch with a different target does not receive
- * a tailored re-snapshot (it must reconnect). This is a correctness boundary, not a leak: the
- * snapshot never exposes a key beyond the drain-owner's authorized target.
+ * therefore filtered to the drain-owner; every sibling watch on the shard is sent a base of its own,
+ * filtered to its own target ({@link WatchMultiplexSink#flushBases}). The snapshot never exposes a key
+ * beyond the authorized target of the watch it is tagged with.
  *
  * <p><b>Threading.</b> {@link #setTarget} (driver, in {@code handleWatchCreate} before the first
  * {@code onSubscribe}) and {@link #replayFromSnapshot} (the core, inside {@code tick}) both run on
