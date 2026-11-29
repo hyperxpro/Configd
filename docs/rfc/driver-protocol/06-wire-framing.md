@@ -1134,6 +1134,16 @@ fixed-shape decoder is **strict-end** (trailing bytes ⇒ `IllegalArgumentExcept
   payload + header/trailer **MUST** fit `16 MiB` (`checkInstallSnapshotFitsFrame`). The `configData` blob is
   **optional-trailing** (absent ⇒ decode consumes nothing after `data`); any bytes past it are strict-end
   rejected. Snapshots larger than one chunk are split into ordered chunks each ≤ this bound.
+
+  Receive rules (Raft paper §7, dissertation §5.3). A snapshot at or below the follower's own snapshot index
+  is acknowledged and ignored. If the follower's log holds the snapshot's last included entry, at the same index
+  and term, the follower installs nothing: it keeps its log and state machine, treats that index as committed,
+  applies its own entries up to it, and replies with its applied position. A follower never restores a snapshot
+  at or below its `lastApplied`, so its state machine and signing epoch only move forward and no entry is applied
+  or signed twice. If the log holds an entry at `lastIncludedIndex` from another term, that entry never committed
+  there, and the follower discards its whole log before it installs. A leader can send a snapshot below a
+  follower's applied index without any fault: `APPEND_ENTRIES_RESPONSE` does not say which probe it rejects, so
+  several in-flight probes that are each rejected lower the leader's `nextIndex` below its compaction point.
 - **F13-5f `INSTALL_SNAPSHOT_RESPONSE` (`0x0F`).** `[1 u8] success  [4 u32] from  [8 u64] lastIncludedIndex`
   then an **optional-trailing** `[4 u32] nextExpectedOffset` (absent decodes to `0`). `lastIncludedIndex` and
   `nextExpectedOffset` are rejected if negative. (This is the **sole** deliberately optional-trailing Raft
