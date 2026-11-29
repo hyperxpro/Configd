@@ -308,6 +308,11 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
 
     /** (Re)creates the watch on a freshly authenticated connection (fresh watch_id, saved cursor). */
     public void onConnected(EdgeConnection conn) {
+        if (closed.get()) {
+            // The watch already ended (e.g. failed closed on staleness, W8-4c). Do NOT re-create it on a
+            // background reconnect: that would resurrect a watch the application was already told is dead.
+            return;
+        }
         this.connection = conn;
         conn.pinVersion(WIRE);
         catchUp.clear();
@@ -385,9 +390,29 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
                     // trusted-edge watch plane; ignore benignly.
                 }
             }
+        } catch (io.configd.client.StaleStreamException stale) {
+            failStaleClosed(stale);
         } catch (ConfigdException fatal) {
             onWatchTerminal.accept(fatal);
         }
+    }
+
+    /**
+     * Fails the watch closed on a W8-4c staleness terminal, <b>unconditionally</b>. {@link #onWatchTerminal}
+     * alone is not enough for a dedicated watch: it routes to {@link #failConnection}, whose
+     * {@link EdgeConnection#fail} is a no-op when that connection already delivered a terminal - exactly the
+     * state during a relay-forced re-bootstrap's reconnect gap. The staleness would then be swallowed while
+     * {@code staleFired} stayed latched, so the watch neither failed closed nor ever retried: the relay could
+     * withhold or freeze the stream forever with the application still believing its last state current. So the
+     * app-visible terminal is delivered directly through {@link #errorStream} (which never depends on a live
+     * connection), and the live connection, when present, is still failed to stop the session promptly.
+     */
+    private void failStaleClosed(ConfigdException stale) {
+        EdgeConnection c = connection;
+        if (c != null) {
+            c.fail(stale); // stop the session when the connection is live (the common, non-gap case)
+        }
+        errorStream(stale); // unconditional: completes watchTerminal and errors the subscriber, gap or not
     }
 
     /** The full_chain_verify dispatch (W8-4a): everything not provably from the key holder is refused. */
@@ -457,7 +482,7 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
             try {
                 checkFreshness();
             } catch (ConfigdException stale) {
-                onWatchTerminal.accept(stale);
+                failStaleClosed(stale);
             }
         }, period, period, java.util.concurrent.TimeUnit.MILLISECONDS);
         watchTerminal.whenComplete((v, ex) -> freshnessTask.cancel(false));

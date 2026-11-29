@@ -190,6 +190,37 @@ client-side over the same wire, more connections); per-watch flow control; the `
 leader-served / long-poll-gateway named extensions; moving the reserved-prefix rule into the shared ACL
 service.
 
+### A damaged client replay floor fails closed
+
+A `full_chain_verify` watch and a VERIFY-mode `subscribe` persist a per-shard **signing-epoch high-water** -
+the replay floor a signed base or delta must clear (RFC 02 W8-4a/W8-4b) - in small CRC-checked files under the
+client data directory: `epoch.lock` and `epoch-<gid>.lock` (the **client-wide** floor, shared by every verifying
+stream) and `epoch-w-<base64url(cursorKey)>-<gid>.lock` (one **persisted watch's** own floor). A file that is
+**present but unreadable** (wrong size, CRC mismatch, or a negative value) throws `IllegalStateException` naming
+the file, and the client **refuses to start that watch and the subscribe plane** rather than read a lost floor as
+`0` - which would silently reopen the replay window a keyless relay exploits. The writes are crash-atomic
+(fsynced temp + `ATOMIC_MOVE` + directory fsync, `DurableFiles`), so a process or host crash never produces a
+damaged file; damage means **out-of-band tampering, media/bit-rot, or a tool that rewrote or truncated the file
+non-atomically** (an un-careful backup/restore, `rsync --inplace`, a disk-full partial write by another process).
+
+**This is a deliberate fail-closed, not a bug** - but there is no automatic recovery, so a damaged file is a hard
+outage for the affected stream until an operator acts. Recovery, cheapest-and-safest first:
+
+- **A persisted-watch file** (`epoch-w-...-<gid>.lock`): delete it. The watch re-bootstraps from a signed base and
+  rebuilds its own floor from the client-wide floor; nothing else is weakened. Safe.
+- **A client-wide file** (`epoch.lock` / `epoch-<gid>.lock`): **do not simply delete it.** Deleting resets that
+  shard's floor to `0` and reopens the replay window for *every* verifying stream, so a relay that captured an
+  older genuine base/delta could roll a fresh watch back onto it until live traffic lifts the floor again. Prefer,
+  in order: (1) restore the file from a known-good backup; (2) if the true high-water is known (e.g. from another
+  healthy client on the same shard, or the shard's current signing epoch), write a fresh valid file carrying **at
+  least** that value; (3) only if neither is possible, and only after confirming no stale signed base/delta for the
+  shard can still be presented (rotate the shard's signing epoch, or re-hydrate from a trusted node first), delete
+  the file to re-anchor trust and accept the transient replay exposure.
+
+Do **not** run a client data directory that is shared with an edge cache's `DeltaApplier`: the client claims
+`epoch.lock` with an owner tag and fails loudly (`configd-client` vs the edge owner) rather than letting the two
+overwrite each other's floor.
+
 ## Sharding and leadership
 
 The default is a single, region-local Raft group (N=1; ADR-0030, ADR-0023). The multi-Raft sharding

@@ -127,8 +127,11 @@ public final class FileEpochStore implements EpochStore {
         }
         long v = read(path);
         if (v == 0L && !isValidZero(path)) {
-            throw new IllegalStateException("epoch high-water " + path + " exists but cannot be read; refusing to"
-                    + " treat it as 0 (remove it deliberately to re-bootstrap this watch)");
+            throw new IllegalStateException("epoch high-water file " + path + " exists but is unreadable (wrong"
+                    + " size, CRC mismatch, or a negative value): refusing to read it as 0, which would silently"
+                    + " reopen the replay window (RFC 02 W8-4b). Writes are crash-atomic, so this is tampering or"
+                    + " media failure, not a crash. Recovery (and its security cost): see"
+                    + " docs/operations/known-limitations.md#a-damaged-client-replay-floor-fails-closed.");
         }
         return v;
     }
