@@ -262,12 +262,20 @@ generation that minted it** (the server's `ShardMap.epoch()`, sourced from the a
 
 - **emit the server-supplied epoch verbatim.** A fresh driver with no prior epoch uses `1`
   (`WatchCursor.INITIAL_TOPOLOGY_EPOCH`); a watch learns the server's epoch from the `STALE_TOPOLOGY`
-  `WATCH_CANCELED` that refuses any other, which carries it in its `oldest` vector (§02 W5-9).
+  `WATCH_CANCELED` that refuses any other, which carries it in its `oldest` vector (§02 W5-9). A subscription
+  learns it from its hydration snapshot: `ERROR_CLOSE` and `SUBSCRIBE_OK` are fixed-layout and cannot carry it, so
+  a server **MUST** serve a `SUBSCRIBE` whose effective resume cursor is `0` (it holds no position of any epoch)
+  whatever epoch it names, answer it `SNAPSHOT_FIRST` even when the store is empty, and, when the named epoch is not
+  its own, append TLV `0x0003` (F7-2) naming its epoch to every snapshot of that session. A driver that receives a
+  snapshot naming an epoch other than its own **MUST** adopt that epoch and drop every position of the old one
+  (its persisted floor included) before applying the snapshot. The TLV is unsigned, like the rest of the
+  subscription's snapshot.
 - **never emit `0`** (nor a high-bit value) — either is `FRAME_CORRUPT`.
 - **persist the epoch with the cursor and re-send it on resume.** If the server's epoch has advanced past the
   token's, the server rejects the whole generation with **`STALE_TOPOLOGY`** (§07 code 12) — the driver
   **MUST** then **drop the cursor and fully re-hydrate from scratch** (not resume from an earlier `S`, which is
-  the `GAP_UNRECOVERABLE` reaction), at the epoch the refusal names (§02 W3-5, W8-4d).
+  the `GAP_UNRECOVERABLE` reaction), at the epoch the refusal names (§02 W3-5, W8-4d), or, on the subscribe plane,
+  with a `SUBSCRIBE` at cursor `0`, whose snapshot names the epoch.
 
 ---
 
@@ -633,7 +641,9 @@ length is a **signed `i32`** bounded to `[0, 1 MiB]`.
             each TLV record: [2 u16 tag][4 u32 valueLen][value]
             defined: tag 0x0001 = signing_epoch (8-byte BE long)  [durable state-machine snapshot]
                      tag 0x0002 = base attestation (100 bytes, §02 W8-4b)  [edge serializer, signed_base only]
-            a reader MUST SKIP unknown tags (≥ 0x0003)
+                     tag 0x0003 = topology epoch (8-byte BE u64, [1, 2^63); F5-3)  [subscription served at
+                                  an epoch other than the one its SUBSCRIBE named]
+            a reader MUST SKIP unknown tags (≥ 0x0004)
     else if EXACTLY 8 bytes remain (no magic):
         a legacy raw [8-byte BE long] signing_epoch (ADR-0028 iter-1 form)
     else (no bytes remain):
@@ -652,6 +662,12 @@ length is a **signed `i32`** bounded to `[0, 1 MiB]`.
 > `full_chain_verify` base the trailer rules are stricter (§02 W8-4b): the TLV form is mandatory (no trailer and the
 > legacy 8-byte form are terminal), `payloadLen` must equal the remaining bytes, tag `0x0002` must appear exactly
 > once with `valueLen == 100`, and no unsigned TLV may affect state.
+>
+> **TLV `0x0003` — the topology epoch (F5-3).** Value: `[8 u64 topologyEpoch]`, in `[1, 2^63)`. The edge serializer
+> emits it only on a `SUBSCRIBE` session whose `SUBSCRIBE` named another epoch at cursor `0`, as
+> `[magic][payloadLen = 14][tag 0x0003][valueLen = 8][value]`; every other subscription snapshot stays trailer-less.
+> A driver **MUST** refuse a body whose tag `0x0003` repeats, has `valueLen != 8`, or holds a value outside
+> `[1, 2^63)`. A reader that predates the tag skips it, and decodes the same entries.
 >
 > **Three-way trailer detection (ADR-0028 backward-compat):** `magic ⇒ TLV` / `exactly 8 bytes, no magic ⇒
 > raw epoch long` / `else ⇒ none`. The edge typically serves **freshly-produced** snapshots (TLV or none); a
@@ -797,14 +813,21 @@ materializes the subscription as a view and does not persist that view **MUST** 
 view holds no state this process applied, whatever cursor it persisted, and **MUST NOT** report the subscription
 hydrated before the view holds a complete state. The reference server answers a cursor-0 `SUBSCRIBE` with
 `SNAPSHOT_FIRST` whenever it holds data (`FanOutSessionCore.decideMode`), so the view is rebuilt from a snapshot,
-which the stream carries as a base (F6-6b). The driver still persists its cursor (F10-1a), and the persisted cursor
-is its **floor** across restarts: it **MUST NOT** hydrate from a snapshot below the floor, **MUST NOT** apply a
-`NOTIFY` to a view that has no base, and **MUST** treat a `TAIL` answer to a cursor-0 `SUBSCRIBE` as a hydration
-only when the floor is `0`, since a server that holds data at or above a non-zero floor answers with a snapshot. In
-each refused case the driver re-subscribes later (another attempt, or another endpoint) rather than expose a view
-older than one it already applied. A `TAIL` from `0` replays from genesis; the subscription is hydrated once its
-cursor reaches the `latestSeq` of that `SUBSCRIBE_OK`. Once the view is hydrated, a reconnect resumes at the cursor
-as F10-1 describes, and from `0` after a gap (F10-1c).
+which the stream carries as a base (F6-6b). "Holds data" is the store's state, not its replay buffer's: a node that
+restarted with its store at `V` holds data at `V` before it commits again, and its buffer, which records only the
+commits after `V`, answers every cursor below `V` with a gap, so a resume below `V` also gets a snapshot (§02 W6-1,
+W6-3). The same holds after a node installs a snapshot that moves its store past its buffer. The driver still
+persists its cursor (F10-1a), and the persisted cursor is its **floor** across restarts: it **MUST NOT** hydrate
+from a snapshot below the floor, **MUST NOT** apply a `NOTIFY` to a view that has no base, and **MUST** treat a
+`TAIL` answer to a cursor-0 `SUBSCRIBE` as a hydration only when the floor is `0`, since a server that holds data at
+or above a non-zero floor answers with a snapshot. In each refused case the driver re-subscribes later (another
+attempt, or another endpoint) rather than expose a view older than one it already applied. A driver whose view holds
+no state refuses a snapshot below its floor by re-subscribing at once, since that server may never send anything it
+can use; a driver whose view is hydrated at the floor keeps the connection and drops each `NOTIFY` delta whose
+`toVersion` it already holds before verifying it (a redelivery is never a verification failure, §02 W6-1), so the
+lagging server's tail links to the view once it passes it. A `TAIL` from `0` replays from genesis; the subscription
+is hydrated once its cursor reaches the `latestSeq` of that `SUBSCRIBE_OK`. Once the view is hydrated, a reconnect
+resumes at the cursor as F10-1 describes, and from `0` after a gap (F10-1c).
 
 **F10-2 (caps).** Deployed limits (`FanOutServer`, `FanOutConnectionDriver`):
 
@@ -844,8 +867,11 @@ identity (DN)** and persists **across** connections: a reconnect by a quarantine
 `QUARANTINED`. The terminal message MAY carry a human-readable remaining cooldown, but that text is **advisory
 diagnostic only** — a driver **MUST NOT** machine-parse it (§07 E6, the untrusted-message rule). Instead, after
 a `QUARANTINED` teardown a driver **MUST** back off with its **own bounded backoff** **before** reconnecting/re-
-`CREATE`ing — an immediate reconnect-storm is refused regardless of the advisory value. ("No resumption token"
-(F10-1) does **not** mean reconnect is stateless: the quarantine state is.)
+`CREATE`ing — an immediate reconnect-storm is refused regardless of the advisory value. The quarantine is
+recoverable after its cooldown (§07 E3-1), which can outlast any reconnect budget (an UNHEALTHY identity's lasts an
+hour), so a driver **MUST** keep retrying a `QUARANTINED` refusal at its backoff, capped at its maximum delay, and
+**MUST NOT** count these refusals toward giving up. ("No resumption token" (F10-1) does **not** mean reconnect is
+stateless: the quarantine state is.)
 
 ---
 
@@ -929,11 +955,15 @@ F6-1…F6-9; a watch driver additionally needs §02 + F7.
 - [ ] **Send `CURSOR_ACK` periodically and drain promptly — flow-control is mandatory** (transport outbound
       queue 64 = drain your socket; session in-flight queue 256 = overflow-demotion bound);
       `DEMOTED_TO_CATCHUP` is a non-fatal mode to handle, not a close; continued lag ⇒ `QUARANTINED` with an
-      identity cooldown to honor before reconnecting (F10-3, F10-4).
+      identity cooldown to honor before reconnecting, retried at your backoff until it ends, never given up on
+      (F10-3, F10-4).
 - [ ] Hand **every applied hydration snapshot** to the application as a **replacement** of the subscription's
       state, with an explicit signal, even an empty one (F6-6b).
 - [ ] A view that is not persisted re-hydrates from **cursor 0** after a restart; the persisted cursor is a
       **floor** (no snapshot below it, no `TAIL` answer to `0` above a zero floor), never the resume (F10-1f).
+- [ ] Persist the subscription's **topology epoch** with its cursor and send it in every `SUBSCRIBE`; after a
+      `STALE_TOPOLOGY` re-subscribe from `0`, and adopt the epoch a snapshot's TLV `0x0003` names, dropping the
+      old epoch's floor (F5-3).
 - [ ] Respect caps (≤1024 sessions [tunable], ≤1024 live watches/conn, ≤16384 lifetime `watch_id`s/conn,
       ≤1024 B target); the **session-cap refusal is a silent pre-handshake TCP close ⇒ retry with backoff**
       (not a protocol error) (F10-2).
