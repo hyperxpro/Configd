@@ -936,7 +936,11 @@ watch **MUST**:
 10. on **any** forced re-bootstrap (an unsigned `WATCH_CANCELED(GAP_UNRECOVERABLE | STALE_TOPOLOGY)`, a
    structurally broken snapshot, an unreadable cursor), keep `floor[gid] = max(live cursor, persisted cursor)` for
    every shard and enforce it in W8-4b: those triggers are unsigned, so they must never be a way to roll the watch
-   back onto an older genuine base.
+   back onto an older genuine base. While a shard's floor is pending (its base not yet accepted), the driver
+   **MUST** persist that shard at `max(cursor[gid], floor[gid])` and **never** as `0`. A persisted `0` reads back
+   as from-now, so after a restart the next signed "now" would anchor it and silently skip every commit since
+   its old position (W6-1). The driver also **MUST** ask for the base again (`with_initial_snapshot`) on any
+   reconnect while a floor is pending.
 
 **The shard-bound delta (bit4).** The leader's delta signature (§06 F6-3) does not cover the shard, and one key
 signs every shard, so a verbatim leader-signed delta proves nothing about **which** shard it belongs to — and

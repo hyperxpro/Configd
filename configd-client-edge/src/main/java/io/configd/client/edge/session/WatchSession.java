@@ -339,6 +339,12 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
             progressLatestSeq.clear();
             progressServerNow.clear();
             pendingProgress.clear();
+            if (!rebootstrapFloor.isEmpty()) {
+                // A re-bootstrap is still waiting for a base: a reconnect asks for it again. Resuming would send
+                // the pending shard at 0 without with_initial_snapshot, where no delta and no anchoring progress
+                // may be accepted for it, so an honest server could never bring it back (W8-4a rule 10).
+                forceRebootstrap = true;
+            }
         }
         WatchCursor resume;
         if (forceRebootstrap) {
@@ -902,11 +908,30 @@ public final class WatchSession implements InboundFrameHandler, Flow.Publisher<W
         }
         if (cursorKey != null) {
             try {
-                cursorStore.save(cursorKey, buildCursor());
+                cursorStore.save(cursorKey, persistableCursor());
             } catch (RuntimeException e) {
                 throw new UnavailableException("failed to persist the watch cursor: " + e.getMessage(), e);
             }
         }
+    }
+
+    /**
+     * The cursor to persist. A shard waiting for the base of a forced re-bootstrap sits at 0 in memory, and a
+     * persisted 0 reads back as a from-now component. After a restart it would then be anchored at the next signed
+     * "now", skipping silently everything after its old position (W6-1, W8-4a rule 10). Such a shard is therefore
+     * persisted at its floor (its last verified position), from which a restart resumes, or re-bootstraps if the
+     * server still cannot serve it.
+     */
+    private WatchCursor persistableCursor() {
+        if (!fullChain || rebootstrapFloor.isEmpty()) {
+            return buildCursor();
+        }
+        Map<Integer, Long> merged = new java.util.HashMap<>(cursor);
+        rebootstrapFloor.forEach((g, floor) -> merged.merge(g, floor, Math::max));
+        List<WatchCursor.Component> components = new ArrayList<>(merged.size());
+        merged.forEach((gid, s) -> components.add(new WatchCursor.Component(gid, s)));
+        components.sort(Comparator.comparingLong(c -> Integer.toUnsignedLong(c.gid())));
+        return new WatchCursor(components);
     }
 
     /** Builds the wire cursor: components sorted by UNSIGNED gid ascending; empty ⇒ from-now. */
