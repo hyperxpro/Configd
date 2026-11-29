@@ -1253,7 +1253,17 @@ keep this tractable:
   watch (the aggregating endpoint scatter-gathers; the driver UNION-merges the `(gid, S)`-tagged events, W4-2),
   so it is **not** the footgun;
 - watches that share a single **live tail** with **no** independent backfill (all from-now, empty cursor) **MAY**
-  share a connection — **except** a `full_chain_verify` watch, which never shares one (W8-4a rule 2).
+  share a connection — **except** a `full_chain_verify` watch, which never shares one (W8-4a rule 2);
+- a base is not a resume, so a subsequent watch that sets `with_initial_snapshot` still gets one: its
+  `WATCH_CREATED` names every covered shard that holds data `SNAPSHOT_FIRST` (a shard never written is `TAIL` at
+  `0`, its empty base), and the serving node sends it a `WATCH_SNAPSHOT_*` substream of its own per such shard,
+  filtered to its target. The node does not drain that shard while the base is on its way and takes it at or past
+  the shard's drained position, so the watch then gets exactly the shard's commits past the base. The same holds
+  when a shard's drain re-snapshots for the watch that positioned it (W6-3): every other watch covering the shard
+  is sent a base of its own, since the drain jumps past the commits the re-snapshot folds in. A from-now watch that
+  its driver re-bootstraps on its shared connection after `GAP_UNRECOVERABLE` or `STALE_TOPOLOGY` (W6-4 path (a))
+  therefore gets the base W5-10a requires. While a base is on its way the other watches on the connection wait for
+  that shard too: the shared backpressure fate of W8-6.
 
 A conforming driver **MUST NOT** silently place a second **cursored** (non-from-now) watch on a drain-positioned
 connection; it either opens a fresh connection or **refuses the share loudly** (a clean error, never a silent
