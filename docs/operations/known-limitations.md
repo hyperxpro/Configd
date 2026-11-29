@@ -144,10 +144,23 @@ it holds under that `gid` converges, though a key that moved can be absent betwe
 client's own cursor record cannot be read, it no longer knows which shards the old epoch had; an application whose
 state outlives the process should then discard its state for any `gid` that the new bases do not cover.
 
+**Every event carries its topology epoch: compare positions as (epoch, sequence).** `WatchEvent.topologyEpoch()` and
+`ConfigChange.topologyEpoch()` name the topology epoch an event was served at. A reshard restarts sequences, so a
+position of a newer epoch is later whatever its sequence (`comparePosition` compares them). The empty bases a reshard
+sends for dropped shards are at the new epoch. An application whose state outlives the process persists, per shard,
+the (epoch, sequence) of the last event it applied, ignores a base of that shard below it, and drops a change event
+at or below it. The client saves its cursor only after the application has the events before it, so after a crash in
+between, the restarted watch resumes from an older cursor, and a serving node that lags behind the application can
+serve an older base; without that rule the application would move back until a caught-up node streams the newer
+commits again. Passing the application's own persisted position as `WatchOptions.resume` makes it the client's
+floor as well.
+
 **A re-hydration never moves the application back.** A watch that asks for its bases again (after a gap, a corrupt
-cursor file, or a reconnect while a shard has never been written) keeps every shard's position as a floor. A base
-from a serving node that lags behind that position is not applied, and the client reconnects until a serving node
-has caught up, so neither the application's state nor `Watch.cursor()` regresses.
+cursor file, a reconnect of a shared connection, or a reconnect while a shard has never been written) keeps every
+shard's position as a floor. A base from a serving node that lags behind that position is not applied, and the
+client reconnects until a serving node has caught up, so neither the application's state nor `Watch.cursor()`
+regresses within a process. Across a restart the client's floor is its persisted cursor, which can trail the
+application; the epoch rule above covers that window.
 
 **A subscription's change stream carries every snapshot as a base too.** When a `subscribeFullStore` or
 `subscribePrefixes` subscription loads a snapshot (its initial hydration, a catch-up, a re-bootstrap after a gap, a
@@ -155,10 +168,13 @@ reconnect the server answers with a snapshot, or the first hydration after a res
 carries a `DELETE` for each key the subscription's view held and the snapshot does not, a `PUT` for every key in the
 snapshot, and then one change of kind `BASE`, all at the snapshot's sequence, even when the snapshot is empty. An
 application that keeps its state in memory, for no longer than the subscription, converges to `view()` by applying
-`PUT` and `DELETE`. An application whose state outlives the process must also handle `BASE`: drop every key whose
-latest change has a version below the base's version. A restarted client starts with an empty view, so it cannot
-emit a `DELETE` for a key deleted while it was down, and only the `BASE` removes it. Such an application persists
-each key's version with the key. A base covers the whole subscription, not one shard. A subscriber sees the changes
+`PUT` and `DELETE`. An application whose state outlives the process must also handle `BASE`: at a `BASE` at (epoch
+`e`, version `s`), drop every key whose latest change is from an older epoch, or from epoch `e` at a version below
+`s`. A restarted client starts with an empty view, so it cannot emit a `DELETE` for a key deleted while it was down,
+and only the `BASE` removes it. A topology change restarts versions, so a version rule without the epoch keeps a key
+the new epoch deleted. Such an application persists each key with the (epoch, version) of its latest change, and the
+position of the last change it applied, and ignores a change (a base's own changes and its `BASE` included) below
+that position, so a lagging serving node cannot move it back after a restart. A base covers the whole subscription, not one shard. A subscriber sees the changes
 applied after it subscribes, so subscribe before hydration to see the initial state on the stream. A prefix
 subscription's view and stream hold only keys under its prefixes, whatever the server sends.
 
@@ -228,7 +244,16 @@ system-boundary and deployment conditions):
 fate - a slow watch can demote its siblings; per-watch fairness is not built. A connection-level catch-up
 snapshot maps to the first (drain-owning) watch on that connection, and every other watch on the shard then gets a
 base of its own. So does a watch that joins the connection asking for the existing state, including one the client
-re-creates there after a gap. While such a base is sent, the shard's other watches on that connection wait for it.
+re-creates there after a gap, and every watch the client re-creates when the shared connection reconnects: a shared
+watch has no resume of its own, so it asks for its bases again, and a commit made while the connection was down (a
+delete included) reaches it through them. While such a base is sent, the shard's other watches on that connection
+wait for it.
+
+**What a client holds for a slow application is bounded in bytes too.** A watch (both modes) or a subscription stops
+reading once 4096 events or changes, or the smaller of `HostileServerLimits.maxSnapshotTotalBytes` (default 512 MiB)
+and 64 MiB of them, wait for the application. It then stops acknowledging, and the server's slow-consumer ladder
+demotes the connection; nothing is dropped, and reading resumes once the application takes events again. A single
+base larger than that bound is still delivered whole. Lowering `maxSnapshotTotalBytes` lowers both bounds.
 
 **Not built:** the disjoint sharded-edge topology (edges serving shard subsets, with the driver merging
 client-side over the same wire, more connections); per-watch flow control; the `prev_value` /

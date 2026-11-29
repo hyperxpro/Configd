@@ -215,6 +215,10 @@ while the driver was away. A driver therefore keeps the two apart itself:
   explicit resume) **MUST** instead set `with_initial_snapshot` and send the from-now vector, so the shard's base
   states its true position. `with_initial_snapshot` applies to every covered shard (W5-4b), so such a reconnect
   re-fetches every shard's base; the cost ends with the shard's first observed commit;
+- a watch that shares its connection cannot resume any position, since the drain's first watch positions it
+  (W8-6a), so every re-create of such a watch once it has been created **MUST** likewise set
+  `with_initial_snapshot` and send the from-now vector, whatever its positions; it is never re-sent as a plain
+  from-now watch, which would skip every commit made while its connection was down;
 - a re-fetched base can come from a serving node that lags behind the position the driver already held (replication
   lag). So in both modes, before it drops its cursor to ask for the bases, the driver keeps every shard's position
   as that shard's floor, and it never applies a base below the floor, nor treats a shard served `TAIL` at `0` as empty
@@ -620,8 +624,11 @@ driver **MUST** first verify its base attestation — a missing or invalid attes
 `WATCH_SNAPSHOT_*` on a watch that did not negotiate `signed_base`, is a terminal verification failure with
 nothing applied. A driver **MUST** also bound, in bytes as well as in count, what it holds for the application and
 what waits to be verified, and a replayed base cannot be counted against it (W8-4b discards a base that is not newer
-than the live position). What it sends is bounded the same way: only the latest `CURSOR_ACK` matters, so acks
-coalesce, and the reference driver fails a connection whose socket write stays blocked past the read-idle deadline
+than the live position). It applies the bound as backpressure, never by dropping an event: past it the driver stops
+reading, so its acks stop and the server's slow-consumer ladder acts (W8-6). The reference driver, in both modes,
+stops reading once 4096 events, or the smaller of its per-snapshot cap and 64 MiB of them, wait for the application;
+a single event larger than that (a large base) is still delivered, and the driver stops reading after it. What it
+sends is bounded the same way: only the latest `CURSOR_ACK` matters, so acks coalesce, and the reference driver fails a connection whose socket write stays blocked past the read-idle deadline
 (a peer that stopped reading). A driver **MUST** bound the bytes it holds for **all** of one connection's in-flight transfers
 together, not only per transfer, since one connection may run a transfer per covered shard; the reference driver
 holds them to its per-snapshot cap and treats a breach like the per-snapshot cap (a protocol violation that ends
@@ -642,6 +649,29 @@ the events that delivered them. The reference driver emits a `WatchEvent` of kin
 `SUBSCRIBE` plane (W5-12) follows the same rule for the whole subscription
 ([`06-wire-framing.md`](06-wire-framing.md) F6-6b).
 
+A driver **MUST** hand every event, a base included, to the application with its position `(topologyEpoch, S)`: the
+topology epoch the watch was served at (W3-5; a `STALE_TOPOLOGY` refusal or, in `full_chain_verify` mode, the
+signed coverage names it) and the shard's sequence within it. Positions of one shard compare lexicographically,
+epoch first: a reshard restarts every shard's sequence, so a position of a newer epoch is later whatever its `S`.
+A driver persists its cursor only once the application has every event before it (W6-1), so the durable cursor
+trails the application, and after a crash between the two the restarted watch resumes from the older cursor, the
+only floor the driver has (W3-4a). A serving node that lags behind the application, and that no longer holds that
+cursor in its buffer, then serves an older base; applying it moves the application back until a caught-up node
+streams the newer commits again. An application whose state outlives the process therefore:
+
+- persists, with that state, the position of the last event it applied for each shard;
+- applies a base of shard `gid` at `(e, S)` by replacing every key it holds from shard `gid`, unless the base's
+  position is below the one it holds for `gid`, in which case it ignores the base: the commits that follow the base
+  on the stream are then at or below its own position until the stream passes it, and it drops those as
+  redeliveries;
+- drops a change event at or below the position it holds for its shard (the at-least-once dedup, W6-1).
+
+The driver cannot apply this rule for the application across a restart: what it persists is behind what the
+application applied, by design, and it cannot persist a position before the application has its events without
+breaking W6-1. Within one process the driver never delivers a base below a position it has handed over (the
+floors of W3-4a). An application may also pass its own persisted position back as the watch's resume cursor, which
+makes it the driver's floor.
+
 A shard with no data has no snapshot to send: asked for its base, it is served `TAIL` at `latest_seq = 0`, and its
 base is the empty state at `0`. A trusted-edge driver delivers that empty base when `WATCH_CREATED` names the shard,
 whenever its `WATCH_CREATE` set `with_initial_snapshot` (the application's initial-state request or the driver's own
@@ -653,9 +683,11 @@ replay to another connection. A shard whose floor is above `0` never takes an em
 it (W3-4a).
 
 A topology change (W8-4d) can renumber shards and move a key to another `gid`. When the driver moves to a new epoch,
-it delivers an empty base for every shard it held in the old epoch that the new epoch does not have, and it delivers
-these before it persists or reports any position of the new epoch, so a restart that loses them re-hydrates from the
-old epoch and delivers them again. Every shard of the new epoch then gets its own base. An application that applies
+it delivers an empty base for every shard it held in the old epoch that the new epoch does not have, at the new
+epoch (so it is above any position of the old one and an application that ignores an older base still applies it),
+and it delivers these before it persists or reports any position of the new epoch, so a restart that loses them
+re-hydrates from the old epoch and delivers them again.
+Every shard of the new epoch then gets its own base. An application that applies
 each base to the keys it holds under that `gid`, and records a key's `gid` anew whenever an event delivers the key,
 converges; a key that moved can be absent between the base that removes it from its old `gid` and the one that adds
 it under its new `gid`.
@@ -709,7 +741,7 @@ ordering contract (§1 [A4-2](01-paths-and-access.md#41-a-subtree-scatters-subtr
 | **Per-shard order** — one shard's events arrive in ascending `S`, gap-free within the window | ✅ | one Raft log per shard; `readSince` contiguity |
 | **Atomic per shard-commit** — all matching keys of one shard `BATCH` arrive together | ✅ | one Raft entry = one `CommitNotification` = one `WATCH_EVENT` (W5-6) |
 | **No silent gap within the window** — no committed change to a watched key is skipped while the component stays in-window | ✅ | `readSince` ⇒ `Ok` (contiguous) **or** `Gap` (W6-3); never a silent skip. A shard's buffer holds only what it recorded: after a restart (its store restored at `V`, its buffer empty) or a snapshot install that moved its store past it, it answers every cursor below that version with `Gap` |
-| **At-least-once + `(gid, S)` dedup** — resume/failover MAY redeliver from the cursor | ✅ | a driver **MUST** dedup: **drop a `WATCH_EVENT` iff `S ≤ cursor[gid]`** (W4-2); in `full_chain_verify` mode **drop a `NOTIFY` delta iff `S ≤ cursor[gid]`, before verifying it** — a redelivery is never a verification failure (W8-4a). A driver **MUST** make a position durable, and report it as the watch's cursor, only once it has handed the application every event up to it (the subscriber's `onNext` returned, or a blocking poll took it); a position whose events were dropped (the subscriber cancelled or failed, the watch ended) is never made durable |
+| **At-least-once + `(gid, S)` dedup** — resume/failover MAY redeliver from the cursor | ✅ | a driver **MUST** dedup: **drop a `WATCH_EVENT` iff `S ≤ cursor[gid]`** (W4-2); in `full_chain_verify` mode **drop a `NOTIFY` delta iff `S ≤ cursor[gid]`, before verifying it** — a redelivery is never a verification failure (W8-4a). A driver **MUST** make a position durable, and report it as the watch's cursor, only once it has handed the application every event up to it (the subscriber's `onNext` returned, or a blocking poll took it); a position whose events were dropped (the subscriber cancelled or failed, the watch ended) is never made durable. A shard whose base is owed (`SNAPSHOT_FIRST`) gains no position from the connection until the application has that base: the driver ignores a `WATCH_PROGRESS` component for it, and persists and reports only the position it held before it asked for the base (`0` for an initial-state request) |
 | **Bounded-staleness freshness, per shard** | ✅ | exposed via the frontier (W8-3); a watch is **ordered, not linearizable** |
 | **Cross-shard / global total order** | ❌ | **no** cross-shard log/sequencer (§3, W3-2); driver **MUST NOT** assume it (W6-2) |
 | **Cross-shard atomicity** — a multi-shard change is all-or-nothing | ❌ | DISCLAIMed for writes; watches inherit it |
@@ -723,8 +755,9 @@ surface **per-key** and **per-shard** order only, and **SHOULD** document this e
 authors do not encode a false global-order assumption.
 
 **W6-2a (the orderedness predicate — how a client reads the tags).** Two delivered events e1, e2 are
-**ORDERED** iff they carry the same `gid`, and then their order is ascending `S` (e1 before e2 iff
-`e1.S < e2.S`); this relation is transitive and is the **only** order the stream asserts. Two events for
+**ORDERED** iff they carry the same `gid`, and then their order is ascending position `(topologyEpoch, S)`,
+compared epoch first (e1 before e2 iff `e1.topologyEpoch < e2.topologyEpoch`, or the epochs are equal and
+`e1.S < e2.S`, W5-10a); this relation is transitive and is the **only** order the stream asserts. Two events for
 the same key within one topology epoch are always same-`gid` (a key maps to one shard until a reshard, which is a
 new epoch the watch re-hydrates at, W2-3 / INV-PATH / W3-5) and hence always ordered — this **is** per-key order. Two events with different `gid` are **CONCURRENT**:
 no order in either direction, ever. A driver **MUST NOT** infer order from arrival sequence, from `S`
@@ -1264,8 +1297,11 @@ keep this tractable:
   when a shard's drain re-snapshots for the watch that positioned it (W6-3): every other watch covering the shard
   is sent a base of its own, since the drain jumps past the commits the re-snapshot folds in. A from-now watch that
   its driver re-bootstraps on its shared connection after `GAP_UNRECOVERABLE` or `STALE_TOPOLOGY` (W6-4 path (a))
-  therefore gets the base W5-10a requires. While a base is on its way the other watches on the connection wait for
-  that shard too: the shared backpressure fate of W8-6.
+  therefore gets the base W5-10a requires. So does every shared watch when its connection reconnects: a driver
+  **MUST** re-create each watch it had already created on that connection with `with_initial_snapshot`, keeping its
+  positions as floors (W3-4a), and **MUST NOT** re-create it from-now without one, which would silently skip every
+  commit, a delete included, made while the connection was down. While a base is on its way the other watches on
+  the connection wait for that shard too: the shared backpressure fate of W8-6.
 
 A conforming driver **MUST NOT** silently place a second **cursored** (non-from-now) watch on a drain-positioned
 connection; it either opens a fresh connection or **refuses the share loudly** (a clean error, never a silent
