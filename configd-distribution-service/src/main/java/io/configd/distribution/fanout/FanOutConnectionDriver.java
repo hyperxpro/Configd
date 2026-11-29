@@ -6,6 +6,7 @@ import io.configd.distribution.CommitNotificationSource;
 import io.configd.distribution.ReplaySource;
 import io.configd.distribution.wire.ChainAttestation;
 import io.configd.distribution.wire.EdgeFrame;
+import io.configd.distribution.wire.EdgeFrameCodec;
 import io.configd.distribution.wire.EdgeSnapshotCodec;
 import io.configd.distribution.wire.ErrorCode;
 import io.configd.distribution.wire.WatchCursor;
@@ -235,6 +236,9 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
      */
     private boolean progressEmittedThisSweep;
 
+    /** Session-thread-only: an owed base put a frame on the wire since the loop last looked (loop progress). */
+    private boolean basesProgressed;
+
     /**
      * The governor identity (cert principal over mTLS; wire edgeId over plaintext). Set by the
      * reader at SUBSCRIBE, read by the session thread - {@code null} until subscribed, and a
@@ -382,7 +386,7 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
         FilteringReplaySource frs = new FilteringReplaySource(replaySources.get(g));
         WatchMultiplexSink sink = new WatchMultiplexSink(transportSink, watchRegistry, g, this);
         FanOutSessionCore core = new FanOutSessionCore(sources.get(g), frs, sink, config, metrics,
-                clock, this::onDemotionEvent);
+                clock, event -> onDemotionEvent(g, event));
         cores.put(g, core);
         sinks.put(g, sink);
         filteringReplaySources.put(g, frs);
@@ -724,7 +728,7 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
             // A subsequent watch rides the shared per-shard drains: acknowledge immediately,
             // TAIL from the current per-shard frontier over its covered shards. Independent resume
             // positions need a separate connection (the single-shared-drain boundary).
-            emitSubsequentWatchCreated(watchId, coveredGids);
+            emitSubsequentWatchCreated(create, coveredGids);
         }
     }
 
@@ -906,17 +910,32 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
     }
 
     /**
-     * Emits the {@code WATCH_CREATED} ack for a subsequent watch: TAIL from the current per-shard
-     * frontier over its covered shards (the shared drains are already positioned). At {@code N = 1}
-     * this is one {@code ShardMode(0, latest, TAIL)} - byte-identical to the single-shard path.
+     * Emits the {@code WATCH_CREATED} ack for a subsequent watch. The shared drains are already positioned, so a
+     * watch that does not ask for the existing state is TAIL from each covered shard's current frontier (at
+     * {@code N = 1} one {@code ShardMode(0, latest, TAIL)}, byte-identical to the single-shard path). One that sets
+     * {@code with_initial_snapshot} (an application's initial-state request, or a driver re-bootstrapping a watch on
+     * its shared connection after a gap) is owed a base of every covered shard that holds data: SNAPSHOT_FIRST, and
+     * the shard's decorator sends it its own filtered base before it gets any of that shard's commits (W5-10, W5-10a).
+     * A shard that has never been written is TAIL at 0, which is its empty base.
      */
-    private void emitSubsequentWatchCreated(long watchId, int[] coveredGids) {
+    private void emitSubsequentWatchCreated(EdgeFrame.WatchCreate create, int[] coveredGids) {
+        WatchRegistry.WatchEntry entry = watchRegistry.get(create.watchId());
         List<EdgeFrame.ShardMode> shards = new ArrayList<>(coveredGids.length);
         for (int g : coveredGids) {
+            if (create.withInitialSnapshot()) {
+                long held = Math.max(replaySources.get(g).replayFromSnapshot().seq(), cores.get(g).cursor());
+                if (held > 0L) {
+                    shards.add(new EdgeFrame.ShardMode(g, held, EdgeFrame.Mode.SNAPSHOT_FIRST));
+                    sinks.get(g).oweBase(entry);
+                } else {
+                    shards.add(new EdgeFrame.ShardMode(g, 0L, EdgeFrame.Mode.TAIL));
+                }
+                continue;
+            }
             long latest = Math.max(0L, sources.get(g).latestSeq());
             shards.add(new EdgeFrame.ShardMode(g, latest, EdgeFrame.Mode.TAIL));
         }
-        transportSink.offer(new EdgeFrame.WatchCreated(watchId, shards));
+        transportSink.offer(new EdgeFrame.WatchCreated(create.watchId(), shards));
     }
 
     /**
@@ -1120,7 +1139,18 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
 
     // Demotion listener (session thread, inside a core's demote callback).
 
-    private void onDemotionEvent(DemotionEvent event) {
+    private void onDemotionEvent(int g, DemotionEvent event) {
+        WatchMultiplexSink sink = sinks.get(g);
+        if (sink != null && sink.isWatchConnection()) {
+            // The re-snapshot that follows is the drain owner's: it is filtered to that watch's target and tagged with
+            // its id, and the drain then jumps past every commit it folds in. Every other watch on this shard is owed
+            // its own base, or it would silently miss those commits (W6-3, W5-10a).
+            for (WatchRegistry.WatchEntry e : watchRegistry.liveEntries()) {
+                if (e.watchId() != sink.snapshotOwner() && contains(e.coveredGids(), g)) {
+                    sink.oweBase(e);
+                }
+            }
+        }
         String id = governorIdentity;
         if (id == null) {
             return; // defensive: governorIdentity is set on the first SUBSCRIBE / WATCH_CREATE, both
@@ -1155,6 +1185,7 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
 
                 int beforeDepth = aggregateInFlight();
                 long beforeCursor = aggregateCursor();
+                basesProgressed = false;
                 long nowMillis = clock.currentTimeMillis();
                 sweep(nowMillis);
                 if (anyCoreClosed()) {
@@ -1185,7 +1216,7 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
 
                 maybeReauthorizeWatches();
 
-                boolean madeProgress = drainedCommand
+                boolean madeProgress = drainedCommand || basesProgressed
                         || aggregateCursor() != beforeCursor
                         || aggregateInFlight() != beforeDepth;
                 if (madeProgress) {
@@ -1218,6 +1249,18 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
             FanOutSessionCore core = cores.get(g);
             if (core == null) {
                 continue; // not materialized (a legacy connection drives only the primary core)
+            }
+            WatchMultiplexSink sink = sinks.get(g);
+            // A base owed to a watch is sent while the drain is between catch-ups, and the shard is not drained
+            // until it is on the wire: it is taken at or past the drained cursor, so nothing falls between the
+            // base and the commits that follow it. A core mid catch-up finishes first, as its cutover jumps.
+            if (sink.basesOwed() && core.state() == FanOutSessionCore.SessionState.STREAMING) {
+                WatchMultiplexSink.BaseFlush f = sink.flushBases(core.cursor(), replaySources.get(g),
+                        Math.min(config.snapshotChunkBytes(), EdgeFrameCodec.MAX_SNAPSHOT_CHUNK_BYTES));
+                basesProgressed |= f != WatchMultiplexSink.BaseFlush.BLOCKED;
+                if (f != WatchMultiplexSink.BaseFlush.DONE) {
+                    continue;
+                }
             }
             core.tick(nowMillis);
             if (core.state() == FanOutSessionCore.SessionState.CLOSED) {
