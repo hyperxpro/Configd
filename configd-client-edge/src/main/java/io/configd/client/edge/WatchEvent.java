@@ -17,9 +17,13 @@ import java.util.Objects;
  *       exists there: replace, do not merge. Every key of the target that the application holds from shard
  *       {@code gid} and that is not in {@code changes} has been deleted, even when {@code changes} is empty. A
  *       watch emits one whenever it (re)starts a shard from a snapshot: an initial-state request, a catch-up, and
- *       every re-bootstrap after a gap, including one after a process restart. A key always maps to the same
- *       shard, so an application identifies the keys a base replaces by the {@code gid} of the events that
- *       delivered them; for a single-key watch it is simply the whole target.</li>
+ *       every re-bootstrap after a gap, including one after a process restart. A shard that holds no data gets an
+ *       empty one at {@code s = 0}. Within one topology epoch a key always maps to the same shard, so an
+ *       application identifies the keys a base replaces by the {@code gid} of the events that delivered them; for
+ *       a single-key watch it is simply the whole target. A reshard (a new topology epoch) can renumber shards and
+ *       move a key to another {@code gid}: the watch then emits an empty base for every shard of the old epoch that
+ *       the new one does not have, and a base for every shard of the new one, so an application that records each
+ *       key's {@code gid} from the latest event that delivered it converges.</li>
  * </ul>
  */
 public record WatchEvent(int gid, long s, long commitTs, List<ConfigChange> changes, Kind kind) {
