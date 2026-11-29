@@ -92,6 +92,7 @@ public final class FanOutSessionCore {
 
     private SessionState state = SessionState.STREAMING;
     private boolean subscribed;
+    private boolean snapshotFirstRequired;
 
     /** Last applied-mutation seq S the session has STREAMED to the edge (the cursor). */
     private long cursor;
@@ -273,7 +274,7 @@ public final class FanOutSessionCore {
 
     private EdgeFrame.Mode decideMode(long cursor, long latest) {
         if (latest < 0) {
-            return EdgeFrame.Mode.TAIL;
+            return snapshotFirstRequired ? EdgeFrame.Mode.SNAPSHOT_FIRST : EdgeFrame.Mode.TAIL;
         }
         Result probe = source.readSince(cursor);
         if (probe.isGap()) {
@@ -294,7 +295,16 @@ public final class FanOutSessionCore {
             //     already answers GAP), so no TAIL can rebuild a cache-less subscriber.
             return EdgeFrame.Mode.SNAPSHOT_FIRST;
         }
-        return EdgeFrame.Mode.TAIL;
+        return snapshotFirstRequired ? EdgeFrame.Mode.SNAPSHOT_FIRST : EdgeFrame.Mode.TAIL;
+    }
+
+    /**
+     * Makes the next {@link #onSubscribe} answer SNAPSHOT_FIRST even when the source holds no data, so the subscriber
+     * receives a base (and whatever the snapshot decorator adds to it) rather than an empty TAIL. Session thread,
+     * before {@code onSubscribe}.
+     */
+    void requireSnapshotFirst() {
+        this.snapshotFirstRequired = true;
     }
 
 

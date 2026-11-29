@@ -20,10 +20,11 @@ import java.util.List;
  * Key/value each capped at MAX_ENTRY_FIELD_BYTES (1 MiB, matching CommandCodec.MAX_VALUE_SIZE
  * and state machine snapshot caps). Body carries no format version; versioned by enclosing
  * edge frame version. Leading u64 is DATA sequence (which snapshot), not format version.
- * Trailer-less by default. The one exception is a {@code signed_base} watch (W8-4b): the serving node appends
- * the F7-2 magic-TLV trailer carrying a {@link ChainAttestation.BaseAttestation} via
- * {@link #appendBaseAttestation}, and the driver parses it with {@link #deserializeWithTrailer}. The legacy
- * {@link #deserialize} still ignores anything after the entries, so a body without bit3 decodes exactly as before.
+ * Trailer-less by default. Two exceptions append the F7-2 magic-TLV trailer: a {@code signed_base} watch (W8-4b)
+ * carries a {@link ChainAttestation.BaseAttestation} ({@link #appendBaseAttestation}), and a subscription served at
+ * a topology epoch other than the one its {@code SUBSCRIBE} named carries that epoch ({@link #appendTopologyEpoch},
+ * RFC 06 F5-3). The driver parses either with {@link #deserializeWithTrailer}. The legacy {@link #deserialize}
+ * ignores anything after the entries, so a reader that predates a tag decodes the body exactly as before.
  */
 public final class EdgeSnapshotCodec {
 
@@ -34,6 +35,9 @@ public final class EdgeSnapshotCodec {
 
     /** F7-2 TLV tag 0x0001: the signing epoch (8-byte BE long). */
     public static final int SIGNING_EPOCH_TLV_TAG = 0x0001;
+
+    /** F7-2 TLV tag 0x0003: the topology epoch the subscription is served at (8-byte BE u64, in [1, 2^63)). */
+    public static final int TOPOLOGY_EPOCH_TLV_TAG = 0x0003;
 
     /** Which of the three F7-2 trailer forms a body carried. */
     public enum TrailerForm {
@@ -48,9 +52,10 @@ public final class EdgeSnapshotCodec {
      * @param trailerStart    offset of the first byte after the entries (the attested prefix is {@code [0, it)})
      * @param form            the trailer form found
      * @param baseAttestation the TLV {@link ChainAttestation#BASE_ATTEST_TLV_TAG} attestation, or {@code null}
+     * @param topologyEpoch   the TLV {@link #TOPOLOGY_EPOCH_TLV_TAG} epoch, or {@code 0} when the body names none
      */
     public record Parsed(ConfigSnapshot snapshot, int trailerStart, TrailerForm form,
-                         ChainAttestation.BaseAttestation baseAttestation) {
+                         ChainAttestation.BaseAttestation baseAttestation, long topologyEpoch) {
     }
 
     private EdgeSnapshotCodec() {
@@ -213,10 +218,36 @@ public final class EdgeSnapshotCodec {
     }
 
     /**
+     * Appends the F7-2 trailer {@code [magic u32][payloadLen u32 = 14][tag u16 = 0x0003][valueLen u32 = 8]
+     * [topologyEpoch u64]} to a trailer-less {@link #serialize} body.
+     */
+    public static byte[] appendTopologyEpoch(byte[] body, long topologyEpoch) {
+        if (body == null) {
+            throw new IllegalArgumentException("body must not be null");
+        }
+        if (topologyEpoch <= 0) {
+            throw new IllegalArgumentException("topologyEpoch must be in [1, 2^63): " + topologyEpoch);
+        }
+        int tlvLen = 2 + 4 + 8;
+        long total = (long) body.length + 4 + 4 + tlvLen;
+        if (total > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("snapshot too large to carry a topology epoch: " + total + " bytes");
+        }
+        return ByteBuffer.allocate((int) total)
+                .put(body)
+                .putInt(SNAPSHOT_TRAILER_MAGIC)
+                .putInt(tlvLen)
+                .putShort((short) TOPOLOGY_EPOCH_TLV_TAG)
+                .putInt(8)
+                .putLong(topologyEpoch)
+                .array();
+    }
+
+    /**
      * Decodes a body and its F7-2 trailer, using the three-way detection {@code magic => TLV} /
      * {@code exactly 8 bytes => legacy raw signing epoch} / {@code nothing => no trailer}. Unknown TLV tags are
      * skipped (F11-2). Any other trailing shape, a TLV that overruns its payload, a payload that does not end the
-     * body, or a duplicated or malformed tag 0x0002 throws {@link IllegalArgumentException}.
+     * body, or a duplicated or malformed tag 0x0002 or 0x0003 throws {@link IllegalArgumentException}.
      */
     public static Parsed deserializeWithTrailer(byte[] body) {
         if (body == null) {
@@ -227,7 +258,7 @@ public final class EdgeSnapshotCodec {
         int trailerStart = buf.position();
         int remaining = buf.remaining();
         if (remaining == 0) {
-            return new Parsed(snapshot, trailerStart, TrailerForm.NONE, null);
+            return new Parsed(snapshot, trailerStart, TrailerForm.NONE, null, 0L);
         }
         if (remaining >= 8 && buf.getInt(trailerStart) == SNAPSHOT_TRAILER_MAGIC) {
             buf.getInt(); // magic
@@ -236,16 +267,17 @@ public final class EdgeSnapshotCodec {
                 throw new IllegalArgumentException("snapshot trailer payloadLen " + payloadLen
                         + " does not match the " + buf.remaining() + " trailing bytes");
             }
-            return new Parsed(snapshot, trailerStart, TrailerForm.TLV, decodeTlvs(buf));
+            return decodeTlvs(buf, snapshot, trailerStart);
         }
         if (remaining == 8) {
-            return new Parsed(snapshot, trailerStart, TrailerForm.LEGACY_EPOCH, null); // ADR-0028 iter-1
+            return new Parsed(snapshot, trailerStart, TrailerForm.LEGACY_EPOCH, null, 0L); // ADR-0028 iter-1
         }
         throw new IllegalArgumentException("unrecognized snapshot trailer: " + remaining + " trailing bytes");
     }
 
-    private static ChainAttestation.BaseAttestation decodeTlvs(ByteBuffer buf) {
+    private static Parsed decodeTlvs(ByteBuffer buf, ConfigSnapshot snapshot, int trailerStart) {
         ChainAttestation.BaseAttestation attestation = null;
+        long topologyEpoch = 0L;
         while (buf.hasRemaining()) {
             if (buf.remaining() < 6) {
                 throw new IllegalArgumentException("truncated snapshot trailer TLV header");
@@ -263,11 +295,22 @@ public final class EdgeSnapshotCodec {
                 byte[] value = new byte[(int) len];
                 buf.get(value);
                 attestation = ChainAttestation.BaseAttestation.decodeValue(value);
+            } else if (tag == TOPOLOGY_EPOCH_TLV_TAG) {
+                if (topologyEpoch != 0L) {
+                    throw new IllegalArgumentException("duplicate topology epoch TLV");
+                }
+                if (len != 8) {
+                    throw new IllegalArgumentException("topology epoch TLV length " + len + " (expected 8)");
+                }
+                topologyEpoch = buf.getLong();
+                if (topologyEpoch <= 0) {
+                    throw new IllegalArgumentException("topology epoch TLV value out of [1, 2^63): " + topologyEpoch);
+                }
             } else {
                 buf.position(buf.position() + (int) len); // 0x0001 signing_epoch and unknown tags: skip
             }
         }
-        return attestation;
+        return new Parsed(snapshot, trailerStart, TrailerForm.TLV, attestation, topologyEpoch);
     }
 
     private static ConfigSnapshot decodeEntries(ByteBuffer buf) {
