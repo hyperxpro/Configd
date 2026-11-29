@@ -214,12 +214,20 @@ while the driver was away. A driver therefore keeps the two apart itself:
 - a `WATCH_CREATE` that would resume any shard held at `0` (on a reconnect, a restart from a persisted cursor, or an
   explicit resume) **MUST** instead set `with_initial_snapshot` and send the from-now vector, so the shard's base
   states its true position. `with_initial_snapshot` applies to every covered shard (W5-4b), so such a reconnect
-  re-fetches every shard's base; the cost ends with the shard's first observed commit.
+  re-fetches every shard's base; the cost ends with the shard's first observed commit;
+- a re-fetched base can come from a serving node that lags behind the position the driver already held (replication
+  lag). So in both modes, before it drops its cursor to ask for the bases, the driver keeps every shard's position
+  as that shard's floor, and it never applies a base below the floor, nor treats a shard served `TAIL` at `0` as empty
+  when its floor is above `0`. It reconnects instead, keeping the floors, so neither the application's state nor the
+  reported cursor ever moves back (W3-6, W6-5). A `full_chain_verify` driver does this under W8-4a rule 10 and W8-4b.
 
 This needs no wire change: the server's reading of `0` is unchanged, and only the driver decides when to send it.
 *(This is etcd's `start_revision = 0` ⇒ "now" rule; `prior-art.md` §1.3. A driver that assumes `0` means
 "replay all history" silently gets "watch from now" instead and **misses the existing state** — which is
-exactly why existing state **MUST** be requested as an explicit snapshot.)*
+exactly why existing state **MUST** be requested as an explicit snapshot.)* The re-fetch itself cannot be narrowed to
+the shards at `0` without a wire change: `with_initial_snapshot` belongs to the whole `WATCH_CREATE`, and a server
+answers it for every covered shard whatever the cursor says, so the only way to ask one shard for its base is to ask
+all of them. A per-shard request would need a new flag bit under the upgrade contract.
 
 ### 3.1 Wire encoding (shared with §1's list cursor)
 
@@ -628,15 +636,29 @@ deleted), and **MUST NOT** depend on remembering which keys it delivered before,
 can outlive the driver (a process restart resumes from a persisted cursor, then re-bootstraps). This covers every
 snapshot: an initial-state request, a W6-3 catch-up, and every re-bootstrap after `GAP_UNRECOVERABLE`,
 `STALE_TOPOLOGY`, a broken snapshot or an unreadable cursor. Without it a deletion that falls in a gap is lost: the
-newer snapshot simply omits the key and an upsert-only delivery leaves the deleted value in place. A key maps to one
-shard (W2-3), so an application identifies the keys a base replaces by the `gid` of the events that delivered
-them. The reference driver emits a `WatchEvent` of kind `BASE`. The connection-level `SUBSCRIBE` plane (W5-12)
-follows the same rule for the whole subscription ([`06-wire-framing.md`](06-wire-framing.md) F6-6b). On a
-`full_chain_verify` watch whose shard owes a
-base (W8-4a rule 10) but has no data (an empty shard is served `TAIL`, with no snapshot), the first verified delta
-from version `0` proves that the state at `0` was empty, so the driver delivers an empty base at `0` before it. On a
-trusted-edge watch a shard that `with_initial_snapshot` asked a base for is served `TAIL` only when it holds no data,
-so the driver delivers an empty base at `0` for it when `WATCH_CREATED` names it.
+newer snapshot simply omits the key and an upsert-only delivery leaves the deleted value in place. Within one
+topology epoch a key maps to one shard (W2-3), so an application identifies the keys a base replaces by the `gid` of
+the events that delivered them. The reference driver emits a `WatchEvent` of kind `BASE`. The connection-level
+`SUBSCRIBE` plane (W5-12) follows the same rule for the whole subscription
+([`06-wire-framing.md`](06-wire-framing.md) F6-6b).
+
+A shard with no data has no snapshot to send: asked for its base, it is served `TAIL` at `latest_seq = 0`, and its
+base is the empty state at `0`. A trusted-edge driver delivers that empty base when `WATCH_CREATED` names the shard,
+whenever its `WATCH_CREATE` set `with_initial_snapshot` (the application's initial-state request or the driver's own
+re-bootstrap). A `full_chain_verify` driver cannot take an unsigned `TAIL` as proof, so a shard that owes a base with
+floor `0` (W8-4a rule 10) has it from the first verifying proof that its state at `0` was empty: a verified delta
+from version `0` (the empty base is delivered before the delta), or a verified signed progress statement at
+`latestSeq = 0` (W8-4c), which a serving node signs only for a shard it holds at version `0` and which no one can
+replay to another connection. A shard whose floor is above `0` never takes an empty base: its serving node is behind
+it (W3-4a).
+
+A topology change (W8-4d) can renumber shards and move a key to another `gid`. When the driver moves to a new epoch,
+it delivers an empty base for every shard it held in the old epoch that the new epoch does not have, and it delivers
+these before it persists or reports any position of the new epoch, so a restart that loses them re-hydrates from the
+old epoch and delivers them again. Every shard of the new epoch then gets its own base. An application that applies
+each base to the keys it holds under that `gid`, and records a key's `gid` anew whenever an event delivers the key,
+converges; a key that moved can be absent between the base that removes it from its old `gid` and the one that adds
+it under its new `gid`.
 
 ### 5.9 Wire version and negotiation
 
@@ -703,8 +725,8 @@ authors do not encode a false global-order assumption.
 **W6-2a (the orderedness predicate — how a client reads the tags).** Two delivered events e1, e2 are
 **ORDERED** iff they carry the same `gid`, and then their order is ascending `S` (e1 before e2 iff
 `e1.S < e2.S`); this relation is transitive and is the **only** order the stream asserts. Two events for
-the same key are always same-`gid` (a key maps to one shard for the cluster's lifetime, W2-3 / INV-PATH)
-and hence always ordered — this **is** per-key order. Two events with different `gid` are **CONCURRENT**:
+the same key within one topology epoch are always same-`gid` (a key maps to one shard until a reshard, which is a
+new epoch the watch re-hydrates at, W2-3 / INV-PATH / W3-5) and hence always ordered — this **is** per-key order. Two events with different `gid` are **CONCURRENT**:
 no order in either direction, ever. A driver **MUST NOT** infer order from arrival sequence, from `S`
 magnitude across gids, or from `commit_ts` (a per-leader wall clock, W3-3). A driver **MUST** surface
 exactly this to the application: per-gid / per-key order only; the cross-gid interleaving it presents is
@@ -1017,8 +1039,10 @@ watch **MUST**:
    connection that decided it: it survives any number of connections that end before their base arrives (including
    one whose reader ends before authentication, on which the driver **MUST NOT** create the watch at all) and is
    discharged only by verified bases — once a connection that asked for them has a verified coverage statement,
-   every covered shard without a known position owes its base with floor `0`. An owed shard whose first verified
-   delta starts at version `0` has its base in that proof (W5-10a).
+   every covered shard without a known position owes its base with floor `0`. So does every such shard on a
+   connection whose `WATCH_CREATE` set `with_initial_snapshot` for the application's own initial-state request. An
+   owed shard with floor `0` whose first verified delta starts at version `0`, or that a verified signed progress
+   statement puts at `latestSeq = 0`, has its empty base in that proof (W5-10a).
 
 **The shard-bound delta (bit4).** The leader's delta signature (§06 F6-3) does not cover the shard, and one key
 signs every shard, so a verbatim leader-signed delta proves nothing about **which** shard it belongs to — and
@@ -1178,12 +1202,16 @@ one epoch's floors or cursor to another epoch's shards. A driver follows a topol
 - a `WATCH_CREATE` at an epoch other than the watch's sends the from-now vector with `with_initial_snapshot`,
   never a position of the old epoch;
 - only when that connection's coverage statement verifies at the new epoch (a key holder signed it) does the watch
-  move: it drops the old epoch's cursor, floors and covered set, takes the signed set as its new covered set, and
-  owes every shard of it a base with floor `0`. Until then the old epoch's positions stay as they were, so a forged
-  refusal that sends the driver to an epoch no node serves costs a reconnect and never loses a floor;
+  move: it delivers an empty base for every shard it held in the old epoch (a position, a floor, or the old signed
+  covered set) that the signed set does not include (W5-10a), drops the old epoch's cursor, floors and covered set,
+  takes the signed set as its new covered set, and owes every shard of it a base with floor `0`. Until then the old
+  epoch's positions stay as they were, so a forged refusal that sends the driver to an epoch no node serves costs a
+  reconnect and never loses a floor;
 - the signing-epoch high-waters (rule 7) are replay floors rather than positions and are kept;
-- until the new bases land, the cursor the driver reports and persists stays the old epoch's, so a resume from it is
-  refused `STALE_TOPOLOGY` again and re-hydrates, rather than resuming from-now.
+- until the new coverage verifies, the cursor the driver reports and persists stays the old epoch's, so a resume from
+  it is refused `STALE_TOPOLOGY` again and re-hydrates, rather than resuming from-now. From then on it is the new
+  epoch's, with every shard that still owes its base at `0`, which a resume re-hydrates too (W3-4a); the empty bases
+  of the dropped shards are delivered before it.
 
 A watch is never silently narrowed to a subset of the new shards: the new set comes only from the signed statement.
 
