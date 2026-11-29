@@ -11,6 +11,7 @@ import io.configd.client.edge.session.SnapshotReassembler;
 import io.configd.distribution.CommitNotification;
 import io.configd.distribution.wire.EdgeFrame;
 import io.configd.distribution.wire.EdgeFrameCodec;
+import io.configd.distribution.wire.EdgeSnapshotCodec;
 import io.configd.distribution.wire.WatchCursor;
 import io.configd.store.ConfigDelta;
 import io.configd.store.ConfigMutation;
@@ -74,6 +75,12 @@ import java.util.concurrent.atomic.AtomicReference;
  * once the view holds a complete state: a snapshot is applied, a hydrated view resumed {@code TAIL}, or a
  * {@code TAIL} from 0 has reached the frontier its {@code SUBSCRIBE_OK} reported (RFC 06 F10-1f).
  *
+ * <p><b>Topology epoch.</b> The cursor belongs to a topology epoch, persisted with it and named in every
+ * {@code SUBSCRIBE} ({@link WatchCursor#INITIAL_TOPOLOGY_EPOCH} until the subscription learns another). A server at
+ * another epoch refuses a positioned {@code SUBSCRIBE} with {@code STALE_TOPOLOGY}, after which the subscription
+ * re-subscribes from 0; the server answers that with a snapshot naming its epoch, and the subscription adopts the
+ * epoch and drops the floor, whose positions belong to the old one (RFC 06 F5-3).
+ *
  * <p>Fail-closed on a crypto-verification failure ({@link ChainVerificationException}, tears the connection
  * down); re-bootstrap on a chain gap or a truncated snapshot ({@link GapUnrecoverableException} — the client
  * reconnects and re-{@code SUBSCRIBE}s from scratch). Reconnect/resume are driven by {@link ConfigdEdgeClient}
@@ -103,6 +110,7 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
 
     private volatile EdgeConnection connection;
     private volatile long cursor;               // highest applied notification seq S (resume position, and floor)
+    private volatile long topologyEpoch;        // the topology epoch cursor positions belong to
     private volatile boolean viewHydrated;      // the view holds a state this process applied (a base, or TAIL from 0)
     private long hydrateTarget = -1;            // reader thread: the frontier a TAIL from 0 must reach to hydrate
     private volatile long latestServerSeq;      // server frontier, from SUBSCRIBE_OK/HEARTBEAT (staleness)
@@ -138,7 +146,9 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
         this.view = view;
         this.cursorStore = cursorStore;
         this.cursorKey = "sub:" + (fullStore ? "full" : String.join(",", this.prefixes));
-        this.cursor = cursorStore.load(cursorKey).map(Subscription::scalarOf).orElse(0L);
+        Optional<WatchCursor> saved = cursorStore.load(cursorKey);
+        this.cursor = saved.map(Subscription::scalarOf).orElse(0L);
+        this.topologyEpoch = saved.map(WatchCursor::topologyEpoch).orElse(WatchCursor.INITIAL_TOPOLOGY_EPOCH);
         this.demand = Long.MAX_VALUE; // unbounded until a reactive subscriber takes control
     }
 
@@ -168,6 +178,11 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
     /** The highest applied notification seq; before this process hydrates the view, the persisted floor. */
     public long cursor() {
         return cursor;
+    }
+
+    /** The topology epoch the cursor belongs to (RFC 06 F5-3). */
+    public long topologyEpoch() {
+        return topologyEpoch;
     }
 
     /** The server's latest known seq (frontier), for a staleness estimate. */
@@ -250,7 +265,7 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
         long resume = (forceRebootstrap || !viewHydrated) ? 0L : cursor;
         forceRebootstrap = false;
         EdgeFrame.Subscribe subscribe = new EdgeFrame.Subscribe(
-                fullStore, prefixes, WatchCursor.INITIAL_TOPOLOGY_EPOCH, resume, -1L,
+                fullStore, prefixes, topologyEpoch, resume, -1L,
                 options.edgeId(), options.acceptFiltered() && !fullStore);
         try {
             conn.send(subscribe, wireVersion);
@@ -345,8 +360,29 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
     }
 
     private void handleSnapshotEnd(EdgeFrame.SnapshotEnd end) {
-        ConfigSnapshot snapshot = reassembler.end(end);
+        byte[] body = reassembler.endBody(end);
+        EdgeSnapshotCodec.Parsed parsed;
+        try {
+            parsed = EdgeSnapshotCodec.deserializeWithTrailer(body);
+        } catch (RuntimeException decodeFailure) {
+            throw new GapUnrecoverableException("snapshot body failed to decode — discarding, will re-bootstrap: "
+                    + decodeFailure.getMessage());
+        }
+        ConfigSnapshot snapshot = parsed.snapshot();
+        long servedEpoch = parsed.topologyEpoch();
+        if (servedEpoch != 0L && servedEpoch != topologyEpoch) {
+            topologyEpoch = servedEpoch;
+            cursor = 0L; // the floor is a position of the old epoch
+        }
         if (snapshot.version() < cursor) {
+            if (!viewHydrated) {
+                // Nothing to keep here (a lagging replica): ask again, possibly of another endpoint.
+                forceRebootstrap = true;
+                throw new GapUnrecoverableException("snapshot at " + snapshot.version()
+                        + " is below this subscription's floor " + cursor + "; re-subscribing");
+            }
+            // The view holds a complete state at the floor; this server's tail links to it once it passes it, and
+            // the deltas up to it are redeliveries.
             sendCursorAck(cursor);
             return;
         }
@@ -397,12 +433,11 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
         }
         for (CommitNotification notification : notify.notifications()) {
             ConfigDelta delta = notification.delta();
-            verifier.verify(delta);
-
             long currentVersion = view.currentVersion();
             if (delta.toVersion() <= currentVersion) {
-                continue;
+                continue; // a redelivery (RFC 02 W6-1): dropped before verification, never a verification failure
             }
+            verifier.verify(delta);
             // Classic (0x01/0x02): gap if fromVersion != applied. Filtered (0x03): forward jump is OK
             // (out-of-prefix deltas dropped), only regression below applied is a gap. Forward-applied deltas
             // apply cleanly via applyDelta stamps to toVersion regardless of fromVersion.
@@ -499,7 +534,7 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
     }
 
     private void persistCursor() {
-        cursorStore.save(cursorKey, WatchCursor.of(0, cursor));
+        cursorStore.save(cursorKey, WatchCursor.of(topologyEpoch, 0, cursor));
     }
 
     private void failConnection(ConfigdException error) {
