@@ -43,6 +43,27 @@ import java.util.concurrent.atomic.AtomicReference;
  *       reference / conformance driver.</li>
  * </ul>
  *
+ * <p><b>The stream converges to the view.</b> A subscriber that subscribes before the subscription hydrates
+ * reproduces {@link #view()} by applying the stream in order. One that subscribes later receives only the changes
+ * applied after it subscribed, and holds the view from the next base on. Whenever the subscription loads a snapshot (the initial hydration, a catch-up after
+ * a demotion, a re-bootstrap after a gap or a broken snapshot, a reconnect the server answers with a snapshot, the
+ * first hydration after a process restart), the stream carries it as one contiguous <i>base</i>, every change at
+ * the snapshot's sequence {@code s}:
+ * <ol>
+ *   <li>a {@code DELETE} for every key the view held before the snapshot and the snapshot does not hold;</li>
+ *   <li>a {@code PUT} for every key the snapshot holds, changed or not;</li>
+ *   <li>one {@link ConfigChange.Kind#BASE BASE} change, delivered even when the snapshot is empty.</li>
+ * </ol>
+ * An application whose state lives no longer than this subscription can ignore {@code BASE}: the {@code DELETE}s
+ * remove exactly what disappeared, and a handler that acts on a deletion (revoking a credential, dropping an ACL
+ * entry) sees each one. The view cannot name keys it never held, and a restarted process starts with an empty view,
+ * so an application whose state outlives the subscription relies on {@code BASE} instead: at {@code BASE} with
+ * version {@code s}, every key it holds whose latest change has a version below {@code s} is gone, because the base
+ * has just PUT each key that exists at {@code s}. Such an application persists each key's version with the key. A
+ * base replaces the whole subscription: the subscribe plane has one position and no shards, unlike a watch, whose
+ * bases are per shard (RFC 06 F6-6b, RFC 02 W5-10a). For a prefix subscription the stream can also carry changes to
+ * keys outside its prefixes, which the view does not store; an application ignores them.
+ *
  * <p>Fail-closed on a crypto-verification failure ({@link ChainVerificationException}, tears the connection
  * down); re-bootstrap on a chain gap or a truncated snapshot ({@link GapUnrecoverableException} — the client
  * reconnects and re-{@code SUBSCRIBE}s from scratch). Reconnect/resume are driven by {@link ConfigdEdgeClient}:
@@ -307,15 +328,42 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
             sendCursorAck(cursor);
             return;
         }
+        ConfigSnapshot previous = view.snapshot();
         view.loadSnapshot(snapshot);
         cursor = snapshot.version();
-        deliveredSeq = Math.max(deliveredSeq, cursor);
+        bufferBase(previous, snapshot);
         snapshotExpected = false;
         persistCursor();
         if (!hydrated.isDone()) {
             hydrated.complete(cursor);
         }
+        drainToSubscriber();
         sendCursorAck(cursor);
+    }
+
+    /**
+     * Hands {@code base} to the subscriber as a replacement of {@code previous}. The deletes make a subscriber that
+     * only applies PUT and DELETE converge; the closing BASE covers state the previous view never held (a restart).
+     * The snapshot is acknowledged when it is applied, not when its base is delivered, so none of these changes
+     * carries an ack position.
+     */
+    private void bufferBase(ConfigSnapshot previous, ConfigSnapshot base) {
+        long s = base.version();
+        synchronized (deliverLock) {
+            deliveredSeq = Math.max(deliveredSeq, s);
+            if (subscriber.get() == null || cancelled) {
+                return;
+            }
+            // Deletes first: a value that is gone (a revoked credential) stops being live as early as possible.
+            previous.data().forEach((key, vv) -> {
+                if (!base.containsKey(key)) {
+                    deliveryBuffer.addLast(new Buffered(ConfigChange.delete(key, s), -1L));
+                }
+            });
+            base.data().forEach((key, vv) ->
+                    deliveryBuffer.addLast(new Buffered(ConfigChange.put(key, vv.valueUnsafe(), s), -1L)));
+            deliveryBuffer.addLast(new Buffered(ConfigChange.base(s), -1L));
+        }
     }
 
     private void handleNotify(EdgeFrame.Notify notify) {

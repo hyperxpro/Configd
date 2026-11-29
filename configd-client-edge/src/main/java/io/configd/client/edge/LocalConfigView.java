@@ -49,6 +49,11 @@ public final class LocalConfigView {
         this.state = snapshot;
     }
 
+    /** The whole current state, as one immutable value. */
+    ConfigSnapshot snapshot() {
+        return state;
+    }
+
     public long currentVersion() {
         return state.version();
     }

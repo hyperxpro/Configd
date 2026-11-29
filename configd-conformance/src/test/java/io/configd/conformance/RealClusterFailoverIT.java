@@ -74,7 +74,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *       not a re-hydrate).</li>
  *   <li><b>Edge subscribe ON THE NODE TO BE KILLED.</b> The reference {@link ConfigdEdgeClient} is configured
  *       with ALL THREE edge endpoints, <b>leader first</b>, so its full-store subscription's connection lands
- *       on the leader; it hydrates the pre-failover state (via the snapshot, not as change events) and records
+ *       on the leader; it hydrates the pre-failover state (via the snapshot, which reaches the stream as one
+ *       base) and records
  *       its resume cursor. A pre-kill assertion confirms the connection was stable on the leader (zero
  *       reconnects).</li>
  *   <li><b>KILL the leader.</b> {@code shutdown()} the leader -- the crash equivalent (edge + HTTP + Raft
@@ -208,8 +209,8 @@ class RealClusterFailoverIT {
                                     .map(v -> value(kk).equals(new String(v, UTF_8))).orElse(false)),
                             "the leader's edge hydrate must carry pre-failover key " + key(k));
                 }
-                assertEquals(0, countPrefix(changes, "cfg/k"),
-                        "pre-failover keys hydrate via the snapshot, not as change events");
+                assertTrue(await(DELIVER_MS, () -> countPrefix(changes, "cfg/k") == KEY_COUNT && bases(changes) == 1),
+                        "pre-failover keys hydrate via the snapshot, which reaches the stream as one base: " + changes);
                 assertEquals(0, edge.reconnectCount(),
                         "the subscription connected to the leader and stayed stable (no pre-kill reconnect)");
                 long cursorBefore = sub.cursor();
@@ -240,9 +241,10 @@ class RealClusterFailoverIT {
                 assertEquals(1, count(changes, POST_KEY),
                         "the post-failover write must be delivered EXACTLY ONCE across the cross-endpoint "
                                 + "failover-resume — no duplicate");
-                assertEquals(0, countPrefix(changes, "cfg/k"),
+                assertEquals(KEY_COUNT, countPrefix(changes, "cfg/k"),
                         "the resume must NOT re-deliver an already-hydrated key — it TAIL-resumed from the cursor, "
                                 + "it did not re-bootstrap");
+                assertEquals(1, bases(changes), "the TAIL resume delivers no second base: " + changes);
                 assertTrue(sub.cursor() > cursorBefore,
                         "the subscription cursor must advance monotonically across the failover-resume (before="
                                 + cursorBefore + ", after=" + sub.cursor() + ") — no gap, no rewind");
@@ -483,6 +485,10 @@ class RealClusterFailoverIT {
             }
         }
         return n;
+    }
+
+    private static long bases(List<ConfigChange> changes) {
+        return changes.stream().filter(ConfigChange::isBase).count();
     }
 
     private static boolean await(long budgetMs, BooleanSupplier cond) throws InterruptedException {

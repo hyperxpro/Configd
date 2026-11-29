@@ -216,6 +216,7 @@ F6-1a|edge|both|CODEC
 F6-2_F6-2a|edge|both|CODEC
 F6-3|edge|both|CODEC
 F6-4..F6-6|edge|both|CODEC
+F6-6b|edge|C|LIVE
 F6-7|edge|C|CODEC
 F6-8_F6-8a|edge|C|CODEC
 F6-9|edge|C|CODEC

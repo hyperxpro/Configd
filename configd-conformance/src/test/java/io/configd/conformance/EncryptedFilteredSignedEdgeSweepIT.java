@@ -170,14 +170,17 @@ class EncryptedFilteredSignedEdgeSweepIT {
                 // consequence of the filter, per ADR-0045 carve-out 2, not a bug). `tier` must therefore arrive
                 // as exactly one live change event, forward-applied over that jump, not re-hydrated by a
                 // re-bootstrap. A client that misread the forward jump as a chain gap would re-subscribe at 0
-                // and re-hydrate `tier` through the prefix snapshot, which emits no change event: this exact
-                // count is what fails if that re-bootstrap regression ever returns. It is what turns the leg
-                // from "tier eventually visible" (a snapshot re-hydrate also satisfies that) into "tier arrived
-                // live over the filtered tail".
+                // and re-hydrate `tier` through the prefix snapshot, which reaches the stream as a base (a PUT of
+                // every key closed by a BASE change). The store was empty at subscribe, so this leg never sees a
+                // snapshot: any BASE on the stream is that re-bootstrap. Together with the exact count, it is what
+                // turns the leg from "tier eventually visible" (a snapshot re-hydrate also satisfies that) into
+                // "tier arrived live over the filtered tail".
                 assertTrue(await(DELIVER_MS, () -> count(changes, PREFIX + "tier") == 1),
                         "tier must arrive as exactly one live change event over the filtered tail (forward-applied "
-                                + "over the dropped out-of-prefix delta) — a re-bootstrap re-hydration would deliver "
-                                + "it via the snapshot with no change event, failing this");
+                                + "over the dropped out-of-prefix delta)");
+                assertTrue(changes.stream().noneMatch(ConfigChange::isBase),
+                        "a re-bootstrap re-hydration delivers its snapshot as a base; the filtered tail never needs one: "
+                                + changes);
                 // The change-event stream is NOT client-filtered (only the view is), so an out-of-prefix key
                 // in it would mean the server sent it. Its absence == the server dropped the whole signed
                 // delta before the wire: the 0x03 server-side prefix filter is genuinely engaged.

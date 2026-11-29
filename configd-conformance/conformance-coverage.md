@@ -1,11 +1,11 @@
 # Configd Driver-Protocol Conformance Coverage
 
-**Generated + asserted by `CoverageAuditTest`** against `catalog-clauses.txt` (the 249 normative clauses transcribed from the requirements catalog). Do not hand-edit — a change here must come from adding a covering case or an honest SKIP, then regenerating.
+**Generated + asserted by `CoverageAuditTest`** against `catalog-clauses.txt` (the 250 normative clauses transcribed from the requirements catalog). Do not hand-edit — a change here must come from adding a covering case or an honest SKIP, then regenerating.
 
 ## Tally
 
-- Total clauses: 249
-- **Covered** (a `@Tag("clause:…")` conformance case asserts it): 201
+- Total clauses: 250
+- **Covered** (a `@Tag("clause:…")` conformance case asserts it): 202
 - **Skipped** (explicit, reasoned): 48
   - SKIP:guidance: 2
   - SKIP:model: 33
@@ -230,6 +230,7 @@
 | F6-2_F6-2a | edge | both | CODEC | COVERED — WireConformanceRatchetTest, everyWireCaseMatchesTheManifest() |
 | F6-3 | edge | both | CODEC | COVERED — WireConformanceRatchetTest, everyWireCaseMatchesTheManifest() |
 | F6-4..F6-6 | edge | both | CODEC | COVERED — WireConformanceRatchetTest, everyWireCaseMatchesTheManifest() |
+| F6-6b | edge | C | LIVE | COVERED — aReBootstrapToAnEmptySnapshotDeletesEveryKeyAndClosesWithBase(), aRestartedSubscriberDropsAKeyDeletedWhileItWasDown() |
 | F6-7 | edge | C | CODEC | COVERED — WireConformanceRatchetTest, everyWireCaseMatchesTheManifest() |
 | F6-8_F6-8a | edge | C | CODEC | COVERED — WireConformanceRatchetTest, everyWireCaseMatchesTheManifest() |
 | F6-9 | edge | C | CODEC | COVERED — WireConformanceRatchetTest, everyWireCaseMatchesTheManifest() |

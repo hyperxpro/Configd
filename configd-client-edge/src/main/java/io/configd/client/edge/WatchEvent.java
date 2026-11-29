@@ -36,6 +36,10 @@ public record WatchEvent(int gid, long s, long commitTs, List<ConfigChange> chan
         Objects.requireNonNull(changes, "changes");
         Objects.requireNonNull(kind, "kind");
         changes = List.copyOf(changes);
+        if (changes.stream().anyMatch(ConfigChange::isBase)) {
+            throw new IllegalArgumentException("a BASE change belongs to a Subscription stream; a watch delivers its "
+                    + "base as an event of kind BASE");
+        }
         if (kind == Kind.BASE && changes.stream().anyMatch(ConfigChange::isDelete)) {
             throw new IllegalArgumentException("a base lists the keys that exist: PUTs only");
         }
