@@ -13,6 +13,15 @@ public final class ErrorClassifier {
     }
 
     public static Reaction classify(ErrorCode code, Carrier carrier, String rawServerMessage) {
+        return classify(code, carrier, rawServerMessage, 0L);
+    }
+
+    /**
+     * As {@link #classify(ErrorCode, Carrier, String)}, with the topology epoch a {@code WATCH_CANCELED} named in
+     * its {@code oldest} vector ({@code 0}: none), which a {@code STALE_TOPOLOGY} reaction carries to the driver.
+     */
+    public static Reaction classify(ErrorCode code, Carrier carrier, String rawServerMessage,
+                                    long serverTopologyEpoch) {
         String msg = Sanitize.message(rawServerMessage);
 
         // DEMOTED_TO_CATCHUP is the sole non-fatal code: rides ERROR_CLOSE but does NOT close. Mode switch, not exception.
@@ -29,7 +38,9 @@ public final class ErrorClassifier {
                             "server closed the connection (SERVER_SHUTDOWN)", code, msg));
         }
 
-        ConfigdException ex = exceptionFor(code, msg);
+        ConfigdException ex = code == ErrorCode.STALE_TOPOLOGY
+                ? new StaleTopologyException(reason(code, msg), code, msg, serverTopologyEpoch)
+                : exceptionFor(code, msg);
         return carrier == Carrier.WATCH_CANCELED ? new Reaction.PerWatch(ex) : new Reaction.Fatal(ex);
     }
 
