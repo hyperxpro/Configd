@@ -497,12 +497,14 @@ jobs:
         run: |
           set -euo pipefail
           # One list feeds both the selector and the assertion, so an IT added to one cannot be missing
-          # from the other.
-          ITS='VaultTransitKmsIT,VaultTransitKmsContractIT,AwsKmsContractIT,AzureKeyVaultContractIT,KeycloakOidcIT,EncryptedClusterVaultKmsIT,EncryptedClusterAwsKmsIT,EncryptedClusterAzureKeyVaultIT'
-          mvn test --no-transfer-progress \
+          # from the other. verify, not test: the shaded-jar packaging tests (AzureKeyVaultShadedJarTest
+          # has a Lowkey case) run in the integration-test phase, after package builds the shaded jar.
+          ITS='VaultTransitKmsIT,VaultTransitKmsContractIT,AwsKmsContractIT,AzureKeyVaultContractIT,AzureKeyVaultShadedJarTest,KeycloakOidcIT,EncryptedClusterVaultKmsIT,EncryptedClusterAwsKmsIT,EncryptedClusterAzureKeyVaultIT'
+          mvn verify --no-transfer-progress \
             -pl configd-kms-vault,configd-kms-aws,configd-kms-azure,configd-authn-oidc,configd-server \
             -Dtest="$ITS" \
             -Dconfigd.it.containers=true \
+            -Dspotbugs.skip=true \
             -Dsurefire.failIfNoSpecifiedTests=false 2>&1 | tee "$RUNNER_TEMP/container-it.log"
           . gates/lib/assert-tests-ran.sh
           # shellcheck disable=SC2046  # word-splitting the class list is intended

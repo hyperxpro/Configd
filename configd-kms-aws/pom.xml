@@ -104,13 +104,16 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
-                <configuration>
-                    <!-- Needs the shaded jar, which exists only after package: run by the execution below. -->
-                    <excludes>
-                        <exclude>**/AwsKmsShadedJarTest.java</exclude>
-                    </excludes>
-                </configuration>
                 <executions>
+                    <execution>
+                        <!-- The packaging test needs the shaded jar, which exists only after package. It is excluded
+                             by its JUnit tag rather than by file name, because -Dtest overrides includes and excludes
+                             but not tag filters: a -Dtest selector naming it still cannot run it here. -->
+                        <id>default-test</id>
+                        <configuration>
+                            <excludedGroups>shaded-jar</excludedGroups>
+                        </configuration>
+                    </execution>
                     <execution>
                         <id>shaded-jar</id>
                         <phase>integration-test</phase>
@@ -118,10 +121,9 @@
                             <goal>test</goal>
                         </goals>
                         <configuration>
-                            <excludes combine.self="override"/>
-                            <includes>
-                                <include>**/AwsKmsShadedJarTest.java</include>
-                            </includes>
+                            <!-- Named here, not by includes: POM configuration wins over -Dtest, so this execution
+                                 runs the packaging test whatever selector a CI step passes. -->
+                            <test>AwsKmsShadedJarTest</test>
                             <systemPropertyVariables>
                                 <configd.kms.aws.shadedJar>${project.build.directory}/${project.build.finalName}.jar</configd.kms.aws.shadedJar>
                             </systemPropertyVariables>
