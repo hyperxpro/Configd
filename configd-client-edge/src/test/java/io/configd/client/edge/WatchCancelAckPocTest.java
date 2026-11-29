@@ -116,12 +116,16 @@ class WatchCancelAckPocTest {
             Watch watch = client.watch(WatchTarget.key(KEY), WatchOptions.defaults());
             subscribe(watch, events);
             long deadline = System.nanoTime() + Duration.ofSeconds(4).toNanos();
-            while (System.nanoTime() < deadline && events.isEmpty() && !watch.terminalFuture().isDone()) {
+            while (System.nanoTime() < deadline && events.stream().allMatch(WatchEvent::isBase)
+                    && !watch.terminalFuture().isDone()) {
                 Thread.sleep(10);
             }
             assertFalse(watch.terminalFuture().isDone(), "a server-ended watch on a dedicated connection retries");
             assertEquals(2, creates.size(), "the watch is re-created on the next connection");
-            assertEquals(1, events.size(), "and keeps streaming");
+            assertTrue(creates.get(1).withInitialSnapshot(), "shard 0 was at position 0, so it asks for the base");
+            assertEquals(1, events.stream().filter(e -> !e.isBase()).count(), "and keeps streaming");
+            assertTrue(events.stream().filter(WatchEvent::isBase).allMatch(e -> e.s() == 0L && e.changes().isEmpty()),
+                    "the shard served TAIL holds no data, so its base is the empty state at 0: " + events);
         }
     }
 
