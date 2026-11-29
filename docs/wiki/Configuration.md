@@ -246,6 +246,17 @@ property names any of those categories it logs `WARNING: INSECURE: jdk.httpclien
 construction. Use `errors,requests` instead, and treat any log already written with headers as holding
 a credential (rotate the token or secret id).
 
+**`jdk.internal.httpclient.disableHostnameVerification`.** This JDK switch, set empty or to `true`, turns off
+TLS hostname verification for every `java.net.http.HttpClient` in the JVM. Anyone on the network path could
+then present any trusted certificate and read the token, the secret id and the custody material. The JDK reads it
+once, so a provider cannot turn verification back on for its own connections. The Vault Transit and Azure Key
+Vault providers, which use that client, therefore **refuse to build** while it is set. The only exception is
+when every https endpoint they would contact is a literal loopback host, as with an emulator. The AWS KMS provider
+uses `HttpsURLConnection`, which this switch does not affect. Its JVM-wide equivalents are the programmatic
+`HttpsURLConnection.setDefaultHostnameVerifier` and `setDefaultSSLSocketFactory`. A permissive default verifier is
+consulted whenever a certificate does not match the host. So the AWS provider pins, on every connection, a verifier
+that accepts nothing beyond the standard check, and the JVM's default TLS context.
+
 Failure messages from this provider carry the request path, the HTTP status and a fixed explanation
 only; Vault's response body is never quoted, because a proxy in the path can echo the request (and
 with it the secret id, token or plaintext) back into it.
