@@ -296,6 +296,8 @@ final class FullChainWatch {
     private final SerialLane loop;
     private final SerialLane outbound;
     private final SerialLane persistence;
+    /** Runs every application callback, so an application call made from one ({@code onNext}) is on this lane. */
+    private final SerialLane deliveryLane;
     private final WatchDelivery delivery;
 
     // Loop-confined.
@@ -377,8 +379,8 @@ final class FullChainWatch {
         this.loop = new SerialLane("fcv-loop", backing);
         this.outbound = new SerialLane("fcv-outbound", backing);
         this.persistence = new SerialLane("fcv-persistence", backing);
-        this.delivery = new WatchDelivery(new SerialLane("fcv-delivery", backing), this::wakeReader,
-                c -> released((PersistPoint) c));
+        this.deliveryLane = new SerialLane("fcv-delivery", backing);
+        this.delivery = new WatchDelivery(deliveryLane, this::wakeReader, c -> released((PersistPoint) c));
         this.backlogBytesCap = Math.min(limits.maxSnapshotTotalBytes(), BACKLOG_BYTES_CEILING);
 
         // Seed: an explicit resume, else the persisted cursor, else from-now. A persisted cursor that exists but
@@ -454,7 +456,7 @@ final class FullChainWatch {
     }
 
     private boolean awaitQuietly(CompletableFuture<Void> f) {
-        if (loop.inLane() || outbound.inLane() || persistence.inLane()) {
+        if (loop.inLane() || outbound.inLane() || persistence.inLane() || deliveryLane.inLane()) {
             return false; // a lane must never wait for itself or a sibling
         }
         try {
