@@ -42,7 +42,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * property applies to the version current code writes; older version directories keep only the first.
  *
  * <p>The blob's {@code data} and {@code clusterConfigData} are opaque at this layer; their own formats
- * belong to the state machine and the config-change codec.
+ * are pinned by {@code StateMachineSnapshotWireCompatTest} (config-store) and
+ * {@link ConfigChangeWireCompatTest}.
  */
 class SnapshotWireCompatTest {
 

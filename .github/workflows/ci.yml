@@ -356,10 +356,10 @@ jobs:
             echo "No fixture changes in $DIFF_RANGE — wire-compat clean."
           fi
 
-      - name: Refuse changes to the frozen at-rest fixtures
-        # wal-fixtures/v<N>/ and snapshot-fixtures/v<N>/ are what a released version writes; every later
-        # release must replay them unchanged. Adding a new version directory is fine; modifying, renaming
-        # or deleting an existing file never is.
+      - name: Refuse changes to the frozen format fixtures
+        # Each <format>-fixtures/v<N>/ directory is what a released version writes; every later release
+        # must read it unchanged. Adding a new version directory is fine; modifying, renaming or deleting
+        # an existing file never is.
         run: |
           set -euo pipefail
           if [[ -n "${{ github.base_ref }}" ]]; then
@@ -377,14 +377,16 @@ jobs:
 
           TOUCHED="$(git diff --name-only --diff-filter=MDRT "$DIFF_RANGE" -- \
             configd-consensus-core/src/test/resources/wal-fixtures \
-            configd-consensus-core/src/test/resources/snapshot-fixtures)"
+            configd-consensus-core/src/test/resources/snapshot-fixtures \
+            configd-consensus-core/src/test/resources/config-change-fixtures \
+            configd-config-store/src/test/resources/state-machine-snapshot-fixtures)"
           if [[ -n "$TOUCHED" ]]; then
-            echo "::error::Frozen at-rest fixtures were modified, renamed or deleted in $DIFF_RANGE:" >&2
+            echo "::error::Frozen format fixtures were modified, renamed or deleted in $DIFF_RANGE:" >&2
             printf '%s\n' "$TOUCHED" >&2
             echo "::error::They must never change. A format change adds a new version directory beside them." >&2
             exit 1
           fi
-          echo "Frozen at-rest fixtures untouched in $DIFF_RANGE."
+          echo "Frozen format fixtures untouched in $DIFF_RANGE."
 
   linearizability-under-fault:
     # Needs a privileged runner: the fault injector shells out to `sudo -n iptables`, and the

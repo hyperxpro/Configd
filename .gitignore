@@ -2,6 +2,9 @@
 target/
 build/
 *.bin
+# ...except the frozen format fixtures, which are binary by nature and must be tracked.
+!configd-consensus-core/src/test/resources/config-change-fixtures/**/*.bin
+!configd-config-store/src/test/resources/state-machine-snapshot-fixtures/**/*.bin
 # Gate tooling cache (gate-6 alerts downloads ~124 MB promtool here); regenerated, never committed
 .gate-tools/
 # jcstress drops a results dump in CWD by default; never commit it

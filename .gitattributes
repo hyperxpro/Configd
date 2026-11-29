@@ -1,3 +1,5 @@
-# Frozen at-rest fixtures: exact bytes, never line-ending converted or diffed as text.
+# Frozen format fixtures: exact bytes, never line-ending converted or diffed as text.
 configd-consensus-core/src/test/resources/wal-fixtures/**/raft-* binary
 configd-consensus-core/src/test/resources/snapshot-fixtures/**/raft-* binary
+configd-consensus-core/src/test/resources/config-change-fixtures/**/*.bin binary
+configd-config-store/src/test/resources/state-machine-snapshot-fixtures/**/*.bin binary
