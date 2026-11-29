@@ -107,6 +107,45 @@ class FullChainWatchTerminalTest {
     }
 
     /**
+     * {@code Watch.close()} from inside {@code onNext}: the watch's close and then the session's close, which waits
+     * for the watch to quiesce. Every application callback runs on the delivery lane, so a wait for that lane from
+     * {@code onNext} can only time out: both return at once, the watch ends normally and the cancel goes out.
+     */
+    @Test
+    void closeAndSessionCloseFromOnNextReturnAtOnce() throws Exception {
+        KeyPair key = FcvHarness.ed25519();
+        AtomicLong now = new AtomicLong(FcvHarness.T0);
+        HostileServerLimits slow = new HostileServerLimits(HostileServerLimits.defaults().maxFrameBytes(), 2_000,
+                10_000, 2_000, 512L * 1024 * 1024, 65_536);
+        FullChainWatch watch = new FullChainWatch(WatchTarget.key(FcvHarness.KEY)
+                .with(WatchTarget.Flag.FULL_CHAIN_VERIFY), SignedChainVerifier.verifying(key.getPublic(),
+                new InMemoryEpochStore()), slow, new InMemoryCursorStore(), null, Optional.empty(),
+                SerialLane.VIRTUAL_THREADS);
+        AtomicLong closeMs = new AtomicLong(-1);
+        CountDownLatch returned = new CountDownLatch(1);
+        watch.subscribe(subscriber(() -> {
+            long t = System.nanoTime();
+            watch.close();
+            watch.awaitQuiescent();
+            closeMs.compareAndSet(-1, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t));
+            returned.countDown();
+        }));
+        watch.post(new FullChainWatch.Arm(FcvHarness.MAX_STALE_MS, now::get));
+        FakeLink link = streaming(watch, key);
+        FcvHarness signer = new FcvHarness(key);
+        watch.post(new FullChainWatch.Frame(link, FcvHarness.notifyOf(signer.delta(0, 0, 1, 1, "v1"))));
+        assertTrue(returned.await(30, TimeUnit.SECONDS), "onNext returned");
+        assertTrue(closeMs.get() < 5_000, "close() and the session's close from onNext took " + closeMs.get()
+                + " ms: they waited for the lane they were called on (handshake timeout 10 000 ms)");
+        assertNull(watch.watchTerminal().get(10, TimeUnit.SECONDS), "the watch ended normally");
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (link.sent.stream().noneMatch(f -> f instanceof EdgeFrame.WatchCancel) && System.nanoTime() < deadline) {
+            Thread.sleep(5);
+        }
+        assertTrue(link.sent.stream().anyMatch(f -> f instanceof EdgeFrame.WatchCancel), "the cancel went out");
+    }
+
+    /**
      * Staleness cannot be held back by the application: with {@code onNext} blocked for good, the loop still
      * decides the W8-4c terminal, fails the connection, and the futures complete after the handoff grace.
      */
