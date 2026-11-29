@@ -50,8 +50,10 @@ public interface CommitNotificationSource {
     Result readSince(long cursor);
 
     /**
-     * The highest applied-mutation sequence S currently retained, or {@code -1}
-     * if the buffer is empty. A consumer is caught up when its cursor equals this.
+     * The highest applied-mutation sequence S this source knows of: the newest
+     * retained notification, or the version the fronted store already held when the
+     * source started recording if that is higher ({@link FanOutBuffer#startAfter}), or
+     * {@code -1} if it knows of none. A consumer is caught up when its cursor equals this.
      */
     long latestSeq();
 
@@ -84,9 +86,11 @@ public interface CommitNotificationSource {
          * {@link ReplaySource}, then resume tailing.
          *
          * @param oldestRetainedSeq the lowest seq still in the buffer (the cache
-         *                          floor); the consumer's replay must land at or
-         *                          below this so tailing resumes without a hole.
-         *                          {@code -1} when the buffer is empty.
+         *                          floor), or, for a cursor below the buffer's history
+         *                          floor, at least that floor + 1; the consumer's replay
+         *                          must land at or below this so tailing resumes without
+         *                          a hole. {@code -1} when the buffer is empty and the
+         *                          GAP is a read race.
          */
         record Gap(long oldestRetainedSeq) implements Result {}
 

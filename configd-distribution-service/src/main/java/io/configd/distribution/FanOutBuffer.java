@@ -55,6 +55,14 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
  * </ol>
  * The append path remains allocation-free (it wraps the incoming
  * {@link CommitNotification} reference into the ring; no per-append allocation).
+ *
+ * <h2>History floor</h2>
+ * A ring only holds what was published to it. The store it fronts can already hold state the ring never saw: a
+ * node restarts with its store restored at version V and an empty ring, or a follower installs a snapshot that
+ * jumps its store past the ring. {@link #startAfter} records that version as the ring's <b>history floor</b>:
+ * {@link #readSince} answers GAP for every cursor below it (the commits between the cursor and the floor are in the
+ * store, not here), and {@link #latestSeq} reports at least the floor, so a node that holds data says so before it
+ * commits again. The floor only rises.
  */
 public final class FanOutBuffer implements CommitNotificationSource {
 
@@ -74,6 +82,9 @@ public final class FanOutBuffer implements CommitNotificationSource {
     private final AtomicLong lastEvictedSeq = new AtomicLong(-1L);
 
     private final AtomicLong droppedTotal = new AtomicLong(0L);
+
+    /** See "History floor" above; 0 for a buffer that has recorded since genesis. */
+    private final AtomicLong historyFloor = new AtomicLong(0L);
 
     public FanOutBuffer(int maxEntries) {
         this(maxEntries, FanOutMetrics.NOOP);
@@ -119,6 +130,24 @@ public final class FanOutBuffer implements CommitNotificationSource {
     }
 
     /**
+     * Declares that the store this buffer fronts held the state at {@code seq} before the ring recorded it (a
+     * restored store at boot, an installed snapshot), so no cursor below {@code seq} can be served from the ring.
+     * Call it after the publishing listener is registered, with the store's version read afterwards, so every commit
+     * above the floor reaches the ring. Monotonic: a {@code seq} below the current floor changes nothing.
+     */
+    public void startAfter(long seq) {
+        if (seq < 0) {
+            throw new IllegalArgumentException("seq must be non-negative: " + seq);
+        }
+        historyFloor.accumulateAndGet(seq, Math::max);
+    }
+
+    /** The seq this buffer's history starts after (see {@link #startAfter}). */
+    public long historyFloor() {
+        return historyFloor.get();
+    }
+
+    /**
      * Legacy producer path: appends a raw {@link ConfigDelta},
      * wrapping it in a {@link CommitNotification} whose seq is the delta's
      * {@code toVersion} and whose commit timestamp is 0 (unknown via this path).
@@ -134,6 +163,10 @@ public final class FanOutBuffer implements CommitNotificationSource {
     public Result readSince(long cursor) {
         if (cursor < 0) {
             throw new IllegalArgumentException("cursor must be non-negative: " + cursor);
+        }
+        long floor = historyFloor.get();
+        if (cursor < floor) {
+            return floorGap(floor);
         }
         // Fast-path GAP: if a notification with seq > cursor has already been
         // evicted, the watermark (published before tail advances) tells us the
@@ -180,16 +213,34 @@ public final class FanOutBuffer implements CommitNotificationSource {
         if (t2 != t1) {
             return Result.gap(oldestSeqInternal());
         }
+        // The writer raises the floor (a snapshot install) before it publishes anything above it, so a copy that may
+        // hold such a notification must not be served across the jump it skips.
+        long floorAfter = historyFloor.get();
+        if (floorAfter != floor) {
+            return floorGap(floorAfter);
+        }
         return Result.ok(out);
+    }
+
+    /**
+     * A GAP against the floor. Its oldest seq is never below {@code floor + 1}, the first seq the ring can hold, so
+     * a consumer behind the floor reads it as a genuine fall-behind even while the ring is empty.
+     */
+    private Result floorGap(long floor) {
+        return Result.gap(Math.max(oldestSeqInternal(), floor + 1));
     }
 
     @Override
     public long latestSeq() {
+        long floor = historyFloor.get();
+        long retained = -1;
         long h = head;
         long t = tail;
-        if (h == t) return -1;
-        CommitNotification n = ring.get((int) ((h - 1) % capacity));
-        return (n != null) ? n.seq() : -1;
+        if (h != t) {
+            CommitNotification n = ring.get((int) ((h - 1) % capacity));
+            retained = (n != null) ? n.seq() : -1;
+        }
+        return floor > 0 ? Math.max(retained, floor) : retained;
     }
 
     @Override

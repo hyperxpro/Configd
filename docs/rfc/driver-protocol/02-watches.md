@@ -708,7 +708,7 @@ ordering contract (§1 [A4-2](01-paths-and-access.md#41-a-subtree-scatters-subtr
 | **Per-key order** — one key's PUT/DELETE events arrive in commit order | ✅ | a key → one shard → one monotonic `S` |
 | **Per-shard order** — one shard's events arrive in ascending `S`, gap-free within the window | ✅ | one Raft log per shard; `readSince` contiguity |
 | **Atomic per shard-commit** — all matching keys of one shard `BATCH` arrive together | ✅ | one Raft entry = one `CommitNotification` = one `WATCH_EVENT` (W5-6) |
-| **No silent gap within the window** — no committed change to a watched key is skipped while the component stays in-window | ✅ | `readSince` ⇒ `Ok` (contiguous) **or** `Gap` (W6-3); never a silent skip |
+| **No silent gap within the window** — no committed change to a watched key is skipped while the component stays in-window | ✅ | `readSince` ⇒ `Ok` (contiguous) **or** `Gap` (W6-3); never a silent skip. A shard's buffer holds only what it recorded: after a restart (its store restored at `V`, its buffer empty) or a snapshot install that moved its store past it, it answers every cursor below that version with `Gap` |
 | **At-least-once + `(gid, S)` dedup** — resume/failover MAY redeliver from the cursor | ✅ | a driver **MUST** dedup: **drop a `WATCH_EVENT` iff `S ≤ cursor[gid]`** (W4-2); in `full_chain_verify` mode **drop a `NOTIFY` delta iff `S ≤ cursor[gid]`, before verifying it** — a redelivery is never a verification failure (W8-4a). A driver **MUST** make a position durable, and report it as the watch's cursor, only once it has handed the application every event up to it (the subscriber's `onNext` returned, or a blocking poll took it); a position whose events were dropped (the subscriber cancelled or failed, the watch ended) is never made durable |
 | **Bounded-staleness freshness, per shard** | ✅ | exposed via the frontier (W8-3); a watch is **ordered, not linearizable** |
 | **Cross-shard / global total order** | ❌ | **no** cross-shard log/sequencer (§3, W3-2); driver **MUST NOT** assume it (W6-2) |
@@ -734,7 +734,9 @@ an arbitrary, non-normative merge (W4-2).
 
 **W6-3 (compaction / too-old ⇒ inline per-shard snapshot resync, not whole-watch cancel).** When a
 component `S_i` has fallen behind shard `i`'s retained window, the buffer's `readSince(S_i)` returns
-`Gap(oldestRetainedSeq)`. The server **MUST** then put **only that shard's** substream into
+`Gap(oldestRetainedSeq)`. The window starts no lower than the version the shard's store held when the buffer began
+recording, so a component from before a serving node's restart is behind the window even though nothing was
+evicted. The server **MUST** then put **only that shard's** substream into
 `SNAPSHOT_FIRST` and perform an **inline per-shard catch-up snapshot** (§5.8), then resume tailing. That the
 **other shards' substreams continue uninterrupted** is a **v1 obligation delivered by the coordinator**:
 each shard has its own core + buffer + `FilteringReplaySource`, so only the lagging shard goes

@@ -674,6 +674,45 @@ abstract class AbstractFanOutServerContract {
         }
     }
 
+    /**
+     * RFC 02 W6-1 / W6-3 and RFC 06 F10-1f over the wire, on this transport: a node restarted with its store at 5 and
+     * an empty ring (its history floor at 5) serves a SUBSCRIBE resuming at 3, and a fresh one at 0, with a snapshot
+     * at 5, never a TAIL that skips commits 4 and 5; a resume at 5 tails.
+     */
+    @Test
+    @Timeout(120)
+    void aRestartedNodeAnswersACursorBelowItsRestoredVersionWithASnapshot() throws Exception {
+        HamtMap<String, VersionedValue> data = HamtMap.<String, VersionedValue>empty()
+                .put("svc/k", new VersionedValue("v5".getBytes(StandardCharsets.UTF_8), 5, T0));
+        replayState.set(new ConfigSnapshot(data, 5, T0));
+        buffer = new FanOutBuffer(64);
+        buffer.startAfter(5);
+        MetricsRegistry registry = new MetricsRegistry();
+        RegistryFanOutSessionMetrics metrics = new RegistryFanOutSessionMetrics(registry);
+        server = newServer(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), null, buffer,
+                new SnapshotReplaySource(replayState::get), FanOutConfig.defaults(),
+                FanOutServer.DEFAULT_TRANSPORT_QUEUE_FRAMES, FanOutServer.DEFAULT_MAX_SESSIONS,
+                new SlowConsumerGovernor(SlowConsumerPolicyConfig.defaults(), metrics), metrics, Clock.system());
+        server.start();
+        int port = server.localPort();
+
+        for (long cursor : new long[]{3L, 0L}) {
+            try (EdgeProtocolClient edge = EdgeProtocolClient.connectPlaintext(port, 15_000)) {
+                edge.subscribeFullStore("edge-restart-" + cursor, cursor);
+                EdgeFrame.SubscribeOk ok = (EdgeFrame.SubscribeOk) readUntil(edge, EdgeFrame.SubscribeOk.class);
+                assertEquals(EdgeFrame.Mode.SNAPSHOT_FIRST, ok.mode(), "cursor " + cursor + " below the floor");
+                assertEquals(5L, ok.latestSeq());
+                EdgeFrame.SnapshotEnd end = (EdgeFrame.SnapshotEnd) readUntil(edge, EdgeFrame.SnapshotEnd.class);
+                assertEquals(5L, end.snapshotSeq());
+            }
+        }
+        try (EdgeProtocolClient edge = EdgeProtocolClient.connectPlaintext(port, 15_000)) {
+            edge.subscribeFullStore("edge-restart-5", 5L);
+            EdgeFrame.SubscribeOk ok = (EdgeFrame.SubscribeOk) readUntil(edge, EdgeFrame.SubscribeOk.class);
+            assertEquals(EdgeFrame.Mode.TAIL, ok.mode(), "a resume at the restored version tails");
+        }
+    }
+
     @Test
     void garbageFirstFrameClosesWithoutCrashing() throws Exception {
         int port = startPlaintextServer();
