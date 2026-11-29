@@ -73,8 +73,8 @@ import static org.junit.jupiter.api.Assertions.fail;
  * across the change. A trusted-edge and a full_chain_verify watch both follow the STALE_TOPOLOGY refusal, re-hydrate
  * at epoch 2, and the application ends holding exactly the new node's state, with Watch.cursor() at epoch 2.
  *
- * <p>The restarted node's ring holds its post-boot commit, so these tests isolate the epoch change from the
- * empty-ring restart defect {@code Verify6RealServerFindingsTest} reports.
+ * <p>The restarted node's ring holds its post-boot commit, so these tests isolate the epoch change from a restart
+ * over an empty ring, which {@code RealServerRestartAndTopologyTest} covers.
  */
 @Timeout(120)
 class Verify6RealServerTopologyTest {
