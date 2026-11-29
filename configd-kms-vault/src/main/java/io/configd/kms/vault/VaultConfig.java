@@ -2,6 +2,7 @@ package io.configd.kms.vault;
 
 import io.configd.common.config.ConfigException;
 import io.configd.common.config.ConfigSource;
+import io.configd.common.kms.JdkHttpClientSwitches;
 import io.configd.common.kms.KmsBootContext;
 
 import java.io.IOException;
@@ -15,7 +16,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
 
 /**
@@ -55,7 +55,6 @@ record VaultConfig(
     static final String TOKEN = "auth.token";
     static final String TOKEN_FILE = "auth.token.file";
     static final String ALLOW_INSECURE_HTTP = "allow.insecure.http";
-    static final String JDK_DISABLE_HOSTNAME_VERIFICATION = "jdk.internal.httpclient.disableHostnameVerification";
 
     /** Every key suffix this config reads (under {@link #PREFIX}). */
     static final List<String> KEYS = List.of(ADDRESS, TRANSIT_MOUNT, TRANSIT_KEY_NAME, NAMESPACE, TLS_CA_FILE,
@@ -112,34 +111,38 @@ record VaultConfig(
         return host.equals("localhost") || host.equals("[::1]") || IPV4_LOOPBACK.matcher(host).matches();
     }
 
-    /**
-     * Whether the JVM runs with {@value #JDK_DISABLE_HOSTNAME_VERIFICATION}, read as the JDK reads it
-     * ({@code jdk.internal.net.http.common.Utils}): set and empty, or {@code true} in any case. It turns off TLS
-     * hostname verification for every {@code java.net.http.HttpClient} in the JVM, this provider's included, and the
-     * JDK reads it once, so the provider cannot turn it back on for its own connections.
-     */
-    static boolean hostnameVerificationDisabled(UnaryOperator<String> jvmProperty) {
-        String v = jvmProperty.apply(JDK_DISABLE_HOSTNAME_VERIFICATION);
-        return v != null && (v.isEmpty() || Boolean.parseBoolean(v));
-    }
-
     static VaultConfig parse(ConfigSource cfg, KmsBootContext ctx) {
-        return parse(cfg, ctx, System::getProperty);
+        return parse(cfg, ctx, JdkHttpClientSwitches.process());
     }
 
-    /** @param jvmProperty the JVM system-property lookup; injectable so tests never set the real, read-once switch */
-    static VaultConfig parse(ConfigSource cfg, KmsBootContext ctx, UnaryOperator<String> jvmProperty) {
+    /**
+     * @param jvm where the JDK reads its HttpClient switches (launch arguments, the live property and
+     *            {@code net.properties}: it reads them once, so the live property alone is not enough); injectable so
+     *            tests never set the real ones
+     */
+    static VaultConfig parse(ConfigSource cfg, KmsBootContext ctx, JdkHttpClientSwitches.Sources jvm) {
         Objects.requireNonNull(ctx, "ctx");
         String address = validateAddress(require(cfg, ADDRESS).replaceAll("/+$", ""));
-        if (hostnameVerificationDisabled(jvmProperty) && !addressIsLoopback(address)) {
+        if (!addressIsLoopback(address)) {
             URI uri = URI.create(address);
-            throw new ConfigException("the JVM runs with -D" + JDK_DISABLE_HOSTNAME_VERIFICATION + ", which turns"
-                    + " off TLS hostname verification for every JDK HttpClient: anyone on the network path to "
-                    + uri.getScheme().toLowerCase(Locale.ROOT) + "://" + uri.getHost()
-                    + (uri.getPort() < 0 ? "" : ":" + uri.getPort()) + " could impersonate Vault with any trusted"
-                    + " certificate and read the token, the secret id and the custody secret. Refusing to build the"
-                    + " Vault Transit provider; remove the property (it is accepted only for a loopback "
-                    + PREFIX + ADDRESS + ")");
+            String origin = uri.getScheme().toLowerCase(Locale.ROOT) + "://" + uri.getHost()
+                    + (uri.getPort() < 0 ? "" : ":" + uri.getPort());
+            if (JdkHttpClientSwitches.secretLoggingEnabled(jvm)) {
+                throw new ConfigException("the JVM runs with -D" + JdkHttpClientSwitches.LOG + " naming a category"
+                        + " (headers, all, content or frames) that makes the JDK print every request header unredacted:"
+                        + " the X-Vault-Token for " + origin + " would reach the log. Refusing to build the Vault"
+                        + " Transit provider; restrict the property to errors,requests (headers are accepted only for a"
+                        + " loopback " + PREFIX + ADDRESS + ")");
+            }
+            if (JdkHttpClientSwitches.hostnameVerificationDisabled(jvm)) {
+                // The client pins hostname verification (VaultTransitClient), so the switch cannot weaken it; this is
+                // the second line should a future JDK stop honouring the pin.
+                throw new ConfigException("the JVM runs with -D" + JdkHttpClientSwitches.DISABLE_HOSTNAME_VERIFICATION
+                        + ", which turns off TLS hostname verification for every JDK HttpClient that does not pin it."
+                        + " The provider pins it for " + origin + ", but refuses to run key custody in a JVM configured"
+                        + " to accept impostors; remove the property (it is accepted only for a loopback " + PREFIX
+                        + ADDRESS + ")");
+            }
         }
         String transitMount = validateMount(optional(cfg, TRANSIT_MOUNT).orElse("transit"));
         String keyName = require(cfg, TRANSIT_KEY_NAME);

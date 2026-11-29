@@ -89,10 +89,10 @@ final class AmbientIdentity {
 
     /** @throws AzureKeyVaultException if a setting that applies fails validation (fail closed) */
     static Resolved resolve(AzureKeyVaultConfig cfg, Surroundings env) {
-        return new Resolved(workloadIdentity(env), managedIdentity(cfg, env));
+        return new Resolved(workloadIdentity(cfg, env), managedIdentity(cfg, env));
     }
 
-    private static WorkloadIdentity workloadIdentity(Surroundings env) {
+    private static WorkloadIdentity workloadIdentity(AzureKeyVaultConfig cfg, Surroundings env) {
         String tokenFile = setting(env, FEDERATED_TOKEN_FILE);
         if (tokenFile == null) {
             return null;
@@ -124,10 +124,11 @@ final class AmbientIdentity {
         if (problem != null) {
             throw new AzureKeyVaultException("the Entra ID authority host from " + origin + " " + problem);
         }
-        if (AzureKeyVaultConfig.hostnameVerificationDisabled(env::systemProperty)
-                && !isLoopbackHost(URI.create(authority.trim()).getHost())) {
-            throw new AzureKeyVaultException(AzureKeyVaultConfig.hostnameVerificationRefusal(
-                    "the Entra ID authority host from " + origin));
+        String refusal = AzureKeyVaultConfig.jdkSwitchRefusal(cfg.jdkHostnameVerificationOff(),
+                cfg.jdkSecretLogging(), "the Entra ID authority host from " + origin,
+                isLoopbackHost(URI.create(authority.trim()).getHost()));
+        if (refusal != null) {
+            throw new AzureKeyVaultException(refusal);
         }
         return new WorkloadIdentity(tenant, client, tokenFile, authority, origin);
     }
@@ -183,10 +184,12 @@ final class AmbientIdentity {
                     + problem);
         }
         URI uri = URI.create(endpoint.trim());
-        if ("https".equalsIgnoreCase(uri.getScheme()) && !isLoopbackHost(uri.getHost())
-                && AzureKeyVaultConfig.hostnameVerificationDisabled(env::systemProperty)) {
-            throw new AzureKeyVaultException(AzureKeyVaultConfig.hostnameVerificationRefusal(
-                    "the " + source + " managed-identity endpoint from " + origin));
+        // Hostname verification only matters over TLS; header logging prints the identity header over either.
+        String refusal = AzureKeyVaultConfig.jdkSwitchRefusal(
+                cfg.jdkHostnameVerificationOff() && "https".equalsIgnoreCase(uri.getScheme()), cfg.jdkSecretLogging(),
+                "the " + source + " managed-identity endpoint from " + origin, isLoopbackHost(uri.getHost()));
+        if (refusal != null) {
+            throw new AzureKeyVaultException(refusal);
         }
         if ("http".equalsIgnoreCase(uri.getScheme()) && !isLoopbackHost(uri.getHost())
                 && !IMDS_ADDRESS.equals(uri.getHost())) {

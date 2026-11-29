@@ -3,6 +3,7 @@ package io.configd.kms.vault;
 import io.configd.common.config.ConfigException;
 import io.configd.common.config.ConfigSource;
 import io.configd.common.config.EnvShapedConfig;
+import io.configd.common.kms.JdkHttpClientSwitches;
 import io.configd.common.kms.KmsBootContext;
 
 import org.junit.jupiter.api.Test;
@@ -11,6 +12,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
@@ -238,25 +240,66 @@ class VaultConfigTest {
 
     @Test
     void jdkHostnameVerificationSwitchRefusesTheProviderUnlessVaultIsLoopback() {
-        String prop = VaultConfig.JDK_DISABLE_HOSTNAME_VERIFICATION;
-        // The JDK's own reading: set and empty, or "true" in any case, disables hostname checks.
-        for (String value : new String[]{"", "true", "TRUE"}) {
-            Map<String, String> jvm = Map.of(prop, value);
+        String prop = JdkHttpClientSwitches.DISABLE_HOSTNAME_VERIFICATION;
+        // The JDK's own reading: set and empty, or "true" in any case, disables hostname checks; and it reads the
+        // switch once, so one given at launch and cleared since is still in force.
+        for (JdkHttpClientSwitches.Sources on : List.of(live(prop, ""), live(prop, "TRUE"),
+                launched("-D" + prop + "=true"))) {
             String msg = assertThrows(ConfigException.class,
-                    () -> VaultConfig.parse(new MapConfig(minimal()), CTX, jvm::get)).getMessage();
+                    () -> VaultConfig.parse(new MapConfig(minimal()), CTX, on)).getMessage();
             assertTrue(msg.contains("-D" + prop) && msg.contains("https://vault.internal:8200"), msg);
             assertFalse(msg.contains("secret-xyz"), msg);
         }
         for (String value : new String[]{"false", "no"}) {
-            Map<String, String> jvm = Map.of(prop, value);
-            VaultConfig.parse(new MapConfig(minimal()), CTX, jvm::get);
+            VaultConfig.parse(new MapConfig(minimal()), CTX, live(prop, value));
         }
-        Map<String, String> on = Map.of(prop, "true");
         for (String loopback : new String[]{"https://127.0.0.1:8200", "https://localhost:8200", "http://[::1]:8200"}) {
             Map<String, String> m = minimal();
             m.put("configd.kms.vault.address", loopback);
-            VaultConfig.parse(new MapConfig(m), CTX, on::get);
+            VaultConfig.parse(new MapConfig(m), CTX, live(prop, "true"));
         }
-        VaultConfig.parse(new MapConfig(minimal()), CTX, k -> null);
+        VaultConfig.parse(new MapConfig(minimal()), CTX, launched("-Xmx1g"));
+    }
+
+    @Test
+    void jdkHeaderLoggingRefusesTheProviderUnlessVaultIsLoopback() {
+        String prop = JdkHttpClientSwitches.LOG;
+        for (JdkHttpClientSwitches.Sources on : List.of(live(prop, "headers"), live(prop, "errors,all"),
+                launched("-D" + prop + "=headers"))) {
+            String msg = assertThrows(ConfigException.class,
+                    () -> VaultConfig.parse(new MapConfig(minimal()), CTX, on)).getMessage();
+            assertTrue(msg.contains("-D" + prop) && msg.contains("X-Vault-Token"), msg);
+        }
+        VaultConfig.parse(new MapConfig(minimal()), CTX, live(prop, "errors,requests"));
+        Map<String, String> m = minimal();
+        m.put("configd.kms.vault.address", "http://127.0.0.1:8200");
+        VaultConfig.parse(new MapConfig(m), CTX, live(prop, "headers"));
+    }
+
+    private static JdkHttpClientSwitches.Sources live(String name, String value) {
+        return switches(List.of(), Map.of(name, value));
+    }
+
+    private static JdkHttpClientSwitches.Sources launched(String arg) {
+        return switches(List.of(arg), Map.of());
+    }
+
+    private static JdkHttpClientSwitches.Sources switches(List<String> launch, Map<String, String> live) {
+        return new JdkHttpClientSwitches.Sources() {
+            @Override
+            public String liveProperty(String name) {
+                return live.get(name);
+            }
+
+            @Override
+            public List<String> launchArguments() {
+                return launch;
+            }
+
+            @Override
+            public String netProperty(String name) {
+                return null;
+            }
+        };
     }
 }
