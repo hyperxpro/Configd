@@ -96,6 +96,52 @@ class ShardedFanOutTest {
         assertEquals(2, fan.compactors().get(0).snapshotCount());
     }
 
+    /**
+     * RFC 02 W6-1 / W6-3 across a restart: the buffer starts empty over a store restored at 2, so a cursor below 2
+     * must GAP to a snapshot (never TAIL past commits only the store holds), and the node reports 2 as its frontier.
+     */
+    @Test
+    void aBufferBuiltOverARestoredStoreGapsCursorsBelowTheRestoredVersion() {
+        List<ConfigdServer.RaftGroupRuntime> rts = runtimes(1);
+        ConfigStateMachine sm = rts.get(0).stateMachine();
+        sm.apply(1, 1, CommandCodec.encodePut("alpha", bytes("v1")));
+        sm.apply(2, 1, CommandCodec.encodePut("beta", bytes("v2"))); // restored before the fan-out is wired
+
+        FanOutBuffer buffer = ConfigdServer.registerShardedFanOut(rts, Clock.system(), droppedCounter(), CAP)
+                .buffers().get(0);
+
+        assertTrue(buffer.readSince(0).isGap(), "cursor 0 against a store at 2 must snapshot");
+        assertTrue(buffer.readSince(1).isGap(), "commit 2 is in the store, not the ring");
+        assertFalse(buffer.readSince(2).isGap(), "a cursor at the restored version tails");
+        assertEquals(2L, buffer.latestSeq());
+
+        sm.apply(3, 1, CommandCodec.encodePut("gamma", bytes("v3")));
+        assertEquals(List.of(3L), ((Result.Ok) buffer.readSince(2)).notifications().stream()
+                .map(CommitNotification::seq).toList());
+    }
+
+    /** An InstallSnapshot moves the store without a per-commit notification: the ring must not bridge the jump. */
+    @Test
+    void anInstalledSnapshotRaisesTheBufferFloor() {
+        List<ConfigdServer.RaftGroupRuntime> leader = runtimes(1);
+        ConfigStateMachine leaderSm = leader.get(0).stateMachine();
+        for (long i = 1; i <= 5; i++) {
+            leaderSm.apply(i, 1, CommandCodec.encodePut("k" + i, bytes("v" + i)));
+        }
+        byte[] snapshotAt5 = leaderSm.snapshot();
+
+        List<ConfigdServer.RaftGroupRuntime> follower = runtimes(1);
+        ConfigStateMachine sm = follower.get(0).stateMachine();
+        FanOutBuffer buffer = ConfigdServer.registerShardedFanOut(follower, Clock.system(), droppedCounter(), CAP)
+                .buffers().get(0);
+        sm.apply(1, 1, CommandCodec.encodePut("k1", bytes("v1")));
+        sm.restoreSnapshot(snapshotAt5);
+
+        assertTrue(buffer.readSince(1).isGap(), "commits 2..5 arrived by snapshot, not through the ring");
+        assertFalse(buffer.readSince(5).isGap());
+        assertEquals(5L, buffer.latestSeq());
+    }
+
     @Test
     void perShardCommitsLandInTheirOwnBufferOnly() {
         int n = 4;

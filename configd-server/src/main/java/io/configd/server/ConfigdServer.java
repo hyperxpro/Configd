@@ -2319,6 +2319,12 @@ public final class ConfigdServer {
                 fanOut.publish(new CommitNotification(version, commitTimestampMillis, delta));
                 shardCompactor.addSnapshot(store.snapshot());
             });
+            // The ring starts empty over a store that may already hold state (restored at boot), and an installed
+            // snapshot moves the store without a per-commit notification. Either way the commits below the store's
+            // version are not in the ring, so a cursor below it must GAP to a snapshot, never TAIL past them. Read
+            // after the listener is registered so every later commit reaches the ring.
+            fanOut.startAfter(store.currentVersion());
+            sm.addSnapshotListener(() -> fanOut.startAfter(store.currentVersion()));
         }
         // Order-preserving immutable views (deterministic compact-rider / debug iteration by gid).
         return new ShardedFanOut(
