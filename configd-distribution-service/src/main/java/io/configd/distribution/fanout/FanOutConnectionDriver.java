@@ -655,13 +655,13 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
         // drop the cursor and re-hydrate. Checked BEFORE the gid-spoof guard so a resharding cursor (a
         // cursor from the OLD topology, whose gids may also be out of the new shard set) yields
         // STALE_TOPOLOGY, not the BAD_SUBSCRIBE gid-spoof reject. Epoch 0 is already FRAME_CORRUPT at
-        // decode. Under the current static-N topology (one deploy-time epoch) this never fires -
-        // byte-identical.
+        // decode. The refusal names this node's epoch in its `oldest` vector (RFC 02 W5-9), so a driver
+        // that has no cursor of it (a fresh one starts at INITIAL_TOPOLOGY_EPOCH) learns where to re-hydrate.
         if (create.cursor().topologyEpoch() != topologyEpoch) {
-            rejectWatch(watchId, ErrorCode.STALE_TOPOLOGY,
-                    "watch cursor is from a superseded topology epoch "
-                            + create.cursor().topologyEpoch() + " (current " + topologyEpoch
-                            + "); drop the cursor and re-hydrate");
+            transportSink.offer(new EdgeFrame.WatchCanceled(watchId, ErrorCode.STALE_TOPOLOGY,
+                    WatchCursor.fromNow(topologyEpoch),
+                    "watch cursor is from topology epoch " + create.cursor().topologyEpoch() + " (current "
+                            + topologyEpoch + "); drop the cursor and re-hydrate"));
             return;
         }
 

@@ -526,6 +526,9 @@ class MultiShardCoordinatorTest {
         assertEquals(1, out.sent().size());
         EdgeFrame.WatchCanceled cancel = (EdgeFrame.WatchCanceled) out.sent().get(0);
         assertEquals(ErrorCode.STALE_TOPOLOGY, cancel.code());
+        assertTrue(cancel.hasOldest(), "the refusal names the node's topology epoch (W5-9)");
+        assertEquals(WatchCursor.fromNow(WatchCursor.INITIAL_TOPOLOGY_EPOCH), cancel.oldest(),
+                "the current epoch, with no per-shard positions");
         assertTrue(out.sentOfType(EdgeFrame.WatchCreated.class).isEmpty(), "no leg was created");
         assertTrue(out.sentOfType(EdgeFrame.WatchEvent.class).isEmpty(), "zero data frames");
     }
