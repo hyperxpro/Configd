@@ -86,7 +86,8 @@ import java.util.function.LongSupplier;
  * for its base; no position of one topology epoch sent at another; a pending floor persisted as
  * {@code max(cursor, floor)}, an unknown one (unreadable cursor) never persisted over, and any reconnect while a
  * re-bootstrap or a floor is pending asking for the base; every base handed to the application as a
- * {@link WatchEvent.Kind#BASE} replacement; a {@code WATCH_CANCELED} ack honoured only in {@code C}.
+ * {@link WatchEvent.Kind#BASE} replacement, including an empty one for every shard a signed new topology epoch
+ * drops, before any position of that epoch is persisted; a {@code WATCH_CANCELED} ack honoured only in {@code C}.
  */
 final class FullChainWatch {
 
@@ -939,7 +940,9 @@ final class FullChainWatch {
         for (int g : signed) {
             covered.add(g);
         }
+        List<Integer> dropped = List.of();
         if (link.epochChange) {
+            dropped = heldOutside(covered);
             adoptEpoch(link.topologyEpoch);
         }
         if (coveredSet != null && !coveredSet.equals(covered)) {
@@ -957,12 +960,18 @@ final class FullChainWatch {
         for (int g : signed) {
             cursor.putIfAbsent(g, 0L); // from-now components at 0
             freshUntil.putIfAbsent(g, deadline);
-            if (link.rebootstrap) {
-                floors.putIfAbsent(g, 0L); // a shard with no known position still owes its base
+            if (link.negotiated(EdgeFrame.WATCH_FLAG_WITH_INITIAL_SNAPSHOT) && cursor.get(g) == 0L) {
+                floors.putIfAbsent(g, 0L); // asked for, a shard with no known position owes its base (W5-10a)
             }
         }
         if (link.rebootstrap) {
             rebootstrapOwed = false; // carried on by the per-shard floors from here
+        }
+        // A key holder signed that the new epoch has none of these shards, so the target holds nothing there: that
+        // empty base is offered ahead of the checkpoint below, so no position of the new epoch is persisted before
+        // the application has it (a restart that lost it would re-hydrate from the old epoch and offer it again).
+        for (int g : dropped) {
+            delivery.offer(WatchEvent.base(g, 0L, 0L, List.of()), EVENT_OVERHEAD);
         }
         state = floors.isEmpty() ? new Streaming(link) : new AwaitBase(link);
         settleKnownPosition();
@@ -973,6 +982,20 @@ final class FullChainWatch {
             createdSignalled = true;
             delivery.runInOrder(() -> created.complete(null));
         }
+    }
+
+    /** The shards this watch holds a position, a floor or a signed coverage of that {@code covered} lacks. */
+    private List<Integer> heldOutside(Set<Integer> covered) {
+        Set<Integer> held = new HashSet<>(cursor.keySet());
+        held.addAll(floors.keySet());
+        held.addAll(persistedShadow.keySet());
+        if (coveredSet != null) {
+            held.addAll(coveredSet);
+        }
+        held.removeAll(covered);
+        List<Integer> out = new ArrayList<>(held);
+        out.sort(Comparator.comparingLong(Integer::toUnsignedLong));
+        return out;
     }
 
     /**
@@ -1066,6 +1089,14 @@ final class FullChainWatch {
         if (fromNow && p.latestSeq() > 0L) {
             cursor.put(gid, p.latestSeq());
             verifier.advance(gid, p.signingEpoch());
+            checkpoint(link);
+        } else if (known == 0L && p.latestSeq() == 0L && Long.valueOf(0L).equals(floors.get(gid))) {
+            // Owed a base with floor 0 (no position it could roll back) and signed, for this connection's nonce, to
+            // be at version 0: the shard has never been written, so its base is the empty state at 0 (W5-10a). The
+            // statement cannot be replayed, so it needs no signing-epoch floor the way an attestation does.
+            floors.remove(gid);
+            delivery.offer(WatchEvent.base(gid, 0L, p.serverNowMillis(), List.of()), EVENT_OVERHEAD);
+            baseLanded();
             checkpoint(link);
         }
         ArrayDeque<ChainAttestation.SignedProgress> pending =

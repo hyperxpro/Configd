@@ -53,11 +53,14 @@ import static org.junit.jupiter.api.Assertions.fail;
  *   <li>no WATCH_CREATE on a connection after the watch saw it go down;</li>
  *   <li>after an unreadable persisted cursor, nothing is persisted until every shard's position is known;</li>
  *   <li>no WATCH_CREATE sends a position at a topology epoch the watch does not hold, and one at another epoch asks
- *       for the base (a relay forges STALE_TOPOLOGY refusals naming other epochs; the honest node is at 1).</li>
+ *       for the base (a relay forges STALE_TOPOLOGY refusals naming other epochs; the honest node is at 1);</li>
+ *   <li>no base takes a shard below a position the application was already handed for it (an empty base at 0
+ *       included: a signed progress at 0 proves a shard empty only while the watch held nothing above 0).</li>
  * </ol>
  * The genuine coverage statement always covers shards 0 and 1 (the server covers every shard); a hostile relay also
  * strips a shard from WATCH_CREATED, forges, replays and withholds coverage. One run in five starts from an
- * unreadable persisted cursor.
+ * unreadable persisted cursor, and one in four watches a target that asks for the existing state, so every shard
+ * without a position owes its base from the first connection on.
  * A failure names the seed and the step, so it replays exactly.
  */
 class FullChainWatchInterleavingTest {
@@ -93,6 +96,9 @@ class FullChainWatchInterleavingTest {
         final Map<Integer, Long> highestSigned = new HashMap<>();
         final Set<Integer> everCovered = new HashSet<>();
         final Map<FakeLink, Integer> createsWhenDown = new HashMap<>();
+        /** Per shard, the highest position of an event the application was handed. */
+        final Map<Integer, Long> handedUpTo = new HashMap<>();
+        int eventsChecked;
         FakeLink cur;
         long maxFreshPoint;
         int eventsAtTerminal = -1;
@@ -105,7 +111,12 @@ class FullChainWatchInterleavingTest {
             this.rnd = new Random(seed);
             this.hostile = seed % 3 == 0;
             store.unreadable = seed % 5 == 1;
-            this.h = new FcvHarness(key, "w", store, store);
+            this.h = seed % 4 == 2
+                    ? new FcvHarness(key, "w", store, store, io.configd.client.HostileServerLimits.defaults(),
+                    io.configd.client.edge.WatchTarget.key(FcvHarness.KEY)
+                            .with(io.configd.client.edge.WatchTarget.Flag.FULL_CHAIN_VERIFY)
+                            .with(io.configd.client.edge.WatchTarget.Flag.WITH_INITIAL_SNAPSHOT), null, Long.MAX_VALUE)
+                    : new FcvHarness(key, "w", store, store);
             this.maxFreshPoint = h.now.get();
         }
 
@@ -425,6 +436,15 @@ class FullChainWatchInterleavingTest {
                 }
             }
             assertEquals(WatchCursor.INITIAL_TOPOLOGY_EPOCH, h.watch.topologyEpoch(), where("adopted an unsigned epoch"));
+            // 12. no base moves a shard back below what the application was handed (one topology epoch here)
+            for (; eventsChecked < h.events.size(); eventsChecked++) {
+                WatchEvent e = h.events.get(eventsChecked);
+                long held = handedUpTo.getOrDefault(e.gid(), 0L);
+                if (e.isBase()) {
+                    assertTrue(e.s() >= held, where("base " + e + " below the handed position " + held));
+                }
+                handedUpTo.merge(e.gid(), e.s(), Math::max);
+            }
         }
 
         private static boolean createdAtOtherEpoch(FakeLink link) {
@@ -437,10 +457,9 @@ class FullChainWatchInterleavingTest {
                     named);
         }
 
-        /** A base reached the application for {@code gid}: a base's value, or the first delta from version 0. */
+        /** A base reached the application for {@code gid}: an attested one, or the empty one at 0 a proof gave. */
         private boolean baseLanded(int gid) {
-            return h.events.stream().anyMatch(e -> e.gid() == gid && (e.s() == 1L || e.changes().stream()
-                    .anyMatch(ch -> new String(ch.value(), StandardCharsets.UTF_8).startsWith("b"))));
+            return h.events.stream().anyMatch(e -> e.gid() == gid && e.isBase());
         }
 
         private static int creates(FakeLink link) {
