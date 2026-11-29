@@ -6,13 +6,16 @@ import io.configd.store.ConfigSnapshot;
 import io.configd.store.HamtMap;
 import io.configd.store.VersionedValue;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.function.Predicate;
 
 /**
  * Materialized, verified config store. Trust model: deltas carry per-delta Ed25519 signatures (verified
- * before apply); snapshot is unsigned and trusts authenticated transport (mTLS + frame CRC). Snapshot applies
- * wholesale. Threading: single-writer (reader thread) for writes; lock-free reads via volatile pointer.
+ * before apply); snapshot is unsigned and trusts authenticated transport (mTLS + frame CRC). A snapshot replaces the
+ * whole state. A prefix view stores only the keys its filter covers, from deltas and snapshots alike. Threading:
+ * single-writer (reader thread) for writes; lock-free reads via volatile pointer.
  */
 public final class LocalConfigView {
 
@@ -45,8 +48,31 @@ public final class LocalConfigView {
         state = new ConfigSnapshot(data, delta.toVersion(), ts > 0 ? ts : state.timestamp());
     }
 
+    /** Replaces the state with {@code snapshot}, keeping only the keys this view covers. */
     public void loadSnapshot(ConfigSnapshot snapshot) {
-        this.state = snapshot;
+        this.state = keyFilter == null ? snapshot : covered(snapshot);
+    }
+
+    /** True iff this view stores {@code key} (every key, for a full-store view). */
+    boolean covers(String key) {
+        return keyFilter == null || keyFilter.test(key);
+    }
+
+    private ConfigSnapshot covered(ConfigSnapshot snapshot) {
+        List<String> outside = new ArrayList<>();
+        snapshot.data().forEach((key, vv) -> {
+            if (!keyFilter.test(key)) {
+                outside.add(key);
+            }
+        });
+        if (outside.isEmpty()) {
+            return snapshot;
+        }
+        HamtMap<String, VersionedValue> data = snapshot.data();
+        for (String key : outside) {
+            data = data.remove(key);
+        }
+        return new ConfigSnapshot(data, snapshot.version(), snapshot.timestamp());
     }
 
     /** The whole current state, as one immutable value. */

@@ -61,8 +61,8 @@ import java.util.concurrent.atomic.AtomicReference;
  * version {@code s}, every key it holds whose latest change has a version below {@code s} is gone, because the base
  * has just PUT each key that exists at {@code s}. Such an application persists each key's version with the key. A
  * base replaces the whole subscription: the subscribe plane has one position and no shards, unlike a watch, whose
- * bases are per shard (RFC 06 F6-6b, RFC 02 W5-10a). For a prefix subscription the stream can also carry changes to
- * keys outside its prefixes, which the view does not store; an application ignores them.
+ * bases are per shard (RFC 06 F6-6b, RFC 02 W5-10a). A prefix subscription stores and streams only the keys under its
+ * prefixes, whatever the server sends.
  *
  * <p><b>Resume and the persisted cursor.</b> The view lives only in memory, so a subscription whose view this process
  * has not yet hydrated sends its {@code SUBSCRIBE} at cursor 0, whatever cursor was persisted. A server that holds
@@ -433,26 +433,32 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
     }
 
     private void bufferChanges(ConfigDelta delta, long notifSeq) {
-        List<ConfigMutation> mutations = delta.mutations();
         synchronized (deliverLock) {
-            for (int i = 0; i < mutations.size(); i++) {
-                ConfigMutation m = mutations.get(i);
-                boolean last = i == mutations.size() - 1;
+            for (ConfigMutation m : delta.mutations()) {
+                if (!view.covers(m.key())) {
+                    continue;
+                }
                 ConfigChange change = switch (m) {
                     case ConfigMutation.Put put -> ConfigChange.put(put.key(), put.valueUnsafe(), delta.toVersion());
                     case ConfigMutation.Delete del -> ConfigChange.delete(del.key(), delta.toVersion());
                 };
-                deliveryBuffer.addLast(new Buffered(change, last ? notifSeq : -1L));
+                deliveryBuffer.addLast(new Buffered(change, -1L));
             }
-            if (mutations.isEmpty()) {
-                deliveredSeqNoSubscriber(notifSeq);
-            }
+            ackThrough(notifSeq);
         }
     }
 
-    private void deliveredSeqNoSubscriber(long notifSeq) {
-        if (subscriber.get() == null) {
+    /**
+     * Marks {@code notifSeq} delivered once everything buffered so far is: the last buffered change carries it, or,
+     * with nothing buffered (no covered key in the notification), it is delivered already. Guarded by deliverLock.
+     */
+    private void ackThrough(long notifSeq) {
+        Buffered last = deliveryBuffer.peekLast();
+        if (last == null) {
             deliveredSeq = Math.max(deliveredSeq, notifSeq);
+        } else {
+            deliveryBuffer.pollLast();
+            deliveryBuffer.addLast(new Buffered(last.change(), Math.max(last.ackSeq(), notifSeq)));
         }
     }
 

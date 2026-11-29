@@ -13,6 +13,9 @@ import io.configd.client.http.GetResult;
 import io.configd.client.http.NodeEndpoints;
 import io.configd.client.http.WriteOptions;
 import io.configd.client.http.WriteOutcome;
+import io.configd.distribution.CommitNotification;
+import io.configd.distribution.wire.EdgeFrame;
+import io.configd.distribution.wire.EdgeFrameCodec;
 import io.configd.raft.RaftRole;
 import io.configd.server.ConfigdServer;
 import io.configd.server.ServerConfig;
@@ -24,7 +27,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.net.URI;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.PublicKey;
@@ -135,7 +145,10 @@ class EncryptedFilteredSignedEdgeSweepIT {
 
         try (ConfigdHttpClient http = httpClient(server)) {
 
-            try (ConfigdEdgeClient edge = ConfigdEdgeClient.open(verifyingEdgeConfig(edgePort, clusterKey))) {
+            // The client filters its own view and stream to its prefixes, so neither can show what the server sent.
+            // The tap sits on the wire between them and records every NOTIFY the server actually delivered.
+            try (WireTap tap = new WireTap(edgePort);
+                 ConfigdEdgeClient edge = ConfigdEdgeClient.open(verifyingEdgeConfig(tap.port(), clusterKey))) {
                 Subscription sub = edge.subscribePrefixes(List.of(PREFIX),
                         SubscribeOptions.defaults().withAcceptFiltered(true));
                 List<ConfigChange> changes = new CopyOnWriteArrayList<>();
@@ -153,15 +166,16 @@ class EncryptedFilteredSignedEdgeSweepIT {
                 assertTrue(await(DELIVER_MS, () -> count(changes, PREFIX + "name") == 1
                                 && count(changes, PREFIX + "region") == 1),
                         "each in-prefix commit must arrive as exactly one verified change event over 0x03");
-                assertEquals0(countPrefix(changes, OUT_PREFIX), changes,
-                        "no out-of-prefix key may be delivered before any is even committed");
+                assertTrue(tap.notified(PREFIX + "name") && tap.notified(PREFIX + "region"),
+                        "the tap sees the in-prefix deltas on the wire: " + tap.notifiedKeys());
 
                 // Commit the out-of-prefix canary, then an in-prefix sentinel; when the sentinel is visible the client
                 // has processed past the canary's position, so the canary's absence is decisive.
                 WriteOutcome canaryPut = http.blocking()
                         .put(CANARY_KEY, CANARY_VALUE.getBytes(UTF_8), WriteOptions.defaults());
                 assertTrue(canaryPut.seq() > 0, "the out-of-prefix canary must commit (seq=" + canaryPut.seq() + ")");
-                http.blocking().put(PREFIX + "tier", "gold".getBytes(UTF_8), WriteOptions.defaults());
+                WriteOutcome tierPut = http.blocking()
+                        .put(PREFIX + "tier", "gold".getBytes(UTF_8), WriteOptions.defaults());
                 assertTrue(await(DELIVER_MS, () -> viewHas(sub, PREFIX + "tier", "gold")),
                         "the in-prefix sentinel committed after the canary must reach the filtered view");
                 // The decisive live-tail-filter proof. `tier` was committed after the interleaved out-of-prefix
@@ -181,16 +195,24 @@ class EncryptedFilteredSignedEdgeSweepIT {
                 assertTrue(changes.stream().noneMatch(ConfigChange::isBase),
                         "a re-bootstrap re-hydration delivers its snapshot as a base; the filtered tail never needs one: "
                                 + changes);
-                // The change-event stream is NOT client-filtered (only the view is), so an out-of-prefix key
-                // in it would mean the server sent it. Its absence == the server dropped the whole signed
-                // delta before the wire: the 0x03 server-side prefix filter is genuinely engaged.
+                // The decisive server-side proof, read off the wire: the tap saw the sentinel committed after the
+                // canary, so the canary's position has passed, yet no NOTIFY carried the canary's seq or any
+                // out-of-prefix key. The server dropped the whole signed delta before the wire: the 0x03 filter
+                // is engaged. Only the server can have done it; the client never saw the frame.
+                assertTrue(tap.notified(PREFIX + "tier") && tap.notifiedSeqs().contains(tierPut.seq()),
+                        "the tap sees the sentinel at its commit seq " + tierPut.seq() + ": " + tap.notifiedSeqs());
+                assertFalse(tap.notifiedSeqs().contains(canaryPut.seq()),
+                        "the server must not send the canary's delta (seq " + canaryPut.seq() + "): "
+                                + tap.notifiedSeqs());
+                assertTrue(tap.notifiedKeys().stream().noneMatch(k -> k.startsWith(OUT_PREFIX)),
+                        "the 0x03 server-side prefix filter must drop every out-of-prefix delta: " + tap.notifiedKeys());
                 assertEquals0(countPrefix(changes, OUT_PREFIX), changes,
-                        "the 0x03 server-side prefix filter must drop the out-of-prefix delta — never delivered");
+                        "the stream of a prefix subscription carries only its prefixes");
                 assertFalse(sub.view().get(CANARY_KEY).isPresent(),
                         "the filtered view must never contain the out-of-prefix canary");
                 System.out.println("[GD-FILTER-0x03] verified in-prefix tail delivered live over the forward jump "
                         + "(tier as one change event, not a re-bootstrap re-hydrate); out-of-prefix delta dropped "
-                        + "server-side (never a change event, never in the view)");
+                        + "server-side (absent from the wire, never a change event, never in the view)");
             }
 
             // The out-of-prefix canary IS committed and readable via HTTP -- it was FILTERED from the edge,
@@ -334,6 +356,86 @@ class EncryptedFilteredSignedEdgeSweepIT {
             ks.add(c.key());
         }
         return ks;
+    }
+
+    /**
+     * A loopback TCP relay that forwards every byte unchanged and decodes the server-to-client frames, recording the
+     * seq and the mutation keys of each NOTIFY: what the server put on the wire, below anything the client filters.
+     */
+    private static final class WireTap implements AutoCloseable {
+        private final ServerSocket listener;
+        private final List<Socket> sockets = new CopyOnWriteArrayList<>();
+        private final List<Long> seqs = new CopyOnWriteArrayList<>();
+        private final List<String> keys = new CopyOnWriteArrayList<>();
+
+        WireTap(int upstreamPort) throws IOException {
+            listener = new ServerSocket(0, 8, InetAddress.getLoopbackAddress());
+            Thread.ofVirtual().start(() -> {
+                try {
+                    while (true) {
+                        Socket client = listener.accept();
+                        Socket upstream = new Socket(InetAddress.getLoopbackAddress(), upstreamPort);
+                        sockets.add(client);
+                        sockets.add(upstream);
+                        Thread.ofVirtual().start(() -> pump(client, upstream, false));
+                        Thread.ofVirtual().start(() -> pump(upstream, client, true));
+                    }
+                } catch (IOException closed) {
+                    // the listener closed
+                }
+            });
+        }
+
+        int port() {
+            return listener.getLocalPort();
+        }
+
+        boolean notified(String key) {
+            return keys.contains(key);
+        }
+
+        List<String> notifiedKeys() {
+            return List.copyOf(keys);
+        }
+
+        List<Long> notifiedSeqs() {
+            return List.copyOf(seqs);
+        }
+
+        private void pump(Socket from, Socket to, boolean serverToClient) {
+            try (DataInputStream in = new DataInputStream(from.getInputStream())) {
+                OutputStream out = to.getOutputStream();
+                while (true) {
+                    int len = in.readInt();
+                    byte[] frame = new byte[len];
+                    ByteBuffer.wrap(frame).putInt(len);
+                    in.readFully(frame, 4, len - 4);
+                    if (serverToClient
+                            && EdgeFrameCodec.decode(frame, frame[4]) instanceof EdgeFrame.Notify notify) {
+                        for (CommitNotification n : notify.notifications()) {
+                            seqs.add(n.seq());
+                            n.delta().mutations().forEach(m -> keys.add(m.key()));
+                        }
+                    }
+                    out.write(frame);
+                    out.flush();
+                }
+            } catch (IOException | RuntimeException eof) {
+                try {
+                    to.close();
+                } catch (IOException ignored) {
+                    // closing
+                }
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            listener.close();
+            for (Socket s : sockets) {
+                s.close();
+            }
+        }
     }
 
     /** Returns the path of the first regular file under {@code dir} whose bytes contain {@code needle}, or null. */
