@@ -960,7 +960,11 @@ unchanged. The hint is only a hint: the driver verifies with the `gid` it read, 
 verification. The domain prefix (ASCII, NUL-terminated, first byte `0x63`) cannot collide with a leader delta
 payload (first byte `0x03`, the `BATCH` type) or with another domain. The serving node **MUST** verify the leader
 signature (and `epoch > 0`) of each delta before re-signing it — otherwise it would launder whatever reached its
-buffer — and **MAY** cache the deterministic re-signature per `(gid, seq, topologyEpoch)`.
+buffer — and **MAY** cache the deterministic re-signature per `(gid, seq, topologyEpoch)`. A delta it refuses to
+re-sign breaks the verifiable chain at that position, so the watch cannot be served from its cursor: the serving
+node **MUST** end the watch with `WATCH_CANCELED(GAP_UNRECOVERABLE)` (W6-4), never `SERVER_SHUTDOWN` (the cancel-ack,
+§07 E3-3), and the driver re-bootstraps from a signed base (rule 10) rather than retrying the same cursor into the
+same refusal. A serving node that cannot shard-bind at all refuses the watch at creation (`BAD_SUBSCRIBE`, W5-4a).
 
 **W8-4b (the signed base — normative).** The base state of a `full_chain_verify` watch is a catch-up snapshot.
 Under `signed_base` (bit3) the serving node appends to the trailer-less snapshot body (F7-2) a TLV trailer

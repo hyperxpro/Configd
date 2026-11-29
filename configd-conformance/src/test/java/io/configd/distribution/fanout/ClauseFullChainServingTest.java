@@ -153,7 +153,12 @@ class ClauseFullChainServingTest {
         buffers[0].publish(leaderSigned(signer(), 1, "/x", "forged")); // a key that is not the cluster's
         sweep();
         assertTrue(notified().isEmpty(), "a delta whose leader signature fails is never re-signed");
-        assertFalse(out.ofType(EdgeFrame.WatchCanceled.class).isEmpty(), "the watch is ended loudly");
+        List<EdgeFrame.WatchCanceled> canceled = out.ofType(EdgeFrame.WatchCanceled.class);
+        assertFalse(canceled.isEmpty(), "the watch is ended loudly");
+        // RFC 02 W8-4a / 07 E3-1: the chain cannot be served verifiably from the cursor, so the reason is a gap the
+        // driver re-bootstraps from - not SERVER_SHUTDOWN, which on WATCH_CANCELED is the cancel-ack (07 E3-3).
+        assertEquals(ErrorCode.GAP_UNRECOVERABLE, canceled.get(0).code());
+        assertEquals(ErrorCode.GAP_UNRECOVERABLE, out.closedWith, "and the connection closes with the same reason");
     }
 
     // ---- W8-4b: every catch-up snapshot is attested ----------------------------------------------------------
@@ -340,6 +345,7 @@ class ClauseFullChainServingTest {
     private static final class Recorder implements TransportSink {
         final List<EdgeFrame> frames = new ArrayList<>();
         boolean refuse;
+        ErrorCode closedWith;
 
         @Override
         public boolean offer(EdgeFrame frame) {
@@ -352,6 +358,7 @@ class ClauseFullChainServingTest {
 
         @Override
         public void close(ErrorCode code, String message) {
+            closedWith = code;
         }
 
         <T extends EdgeFrame> List<T> ofType(Class<T> type) {

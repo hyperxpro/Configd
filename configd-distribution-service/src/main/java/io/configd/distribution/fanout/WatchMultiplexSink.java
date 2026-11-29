@@ -278,8 +278,9 @@ final class WatchMultiplexSink implements TransportSink {
      */
     private boolean forwardSignedChain(WatchRegistry.WatchEntry entry, EdgeFrame.Notify n) {
         if ((entry.flags() & EdgeFrame.WATCH_FLAG_SHARD_BOUND) == 0 || chainSigner == null) {
-            // Unreachable: the driver admits full_chain_verify only with bit4 and a key. Never forward unbound.
-            close(ErrorCode.SERVER_SHUTDOWN, "full_chain_verify watch without shard_bound signing");
+            // Unreachable: the driver admits full_chain_verify only with bit4 and a key, and refuses it otherwise with
+            // BAD_SUBSCRIBE; this is the same refusal, late. Never forward unbound.
+            close(ErrorCode.BAD_SUBSCRIBE, "full_chain_verify watch without shard_bound signing");
             return false;
         }
         List<CommitNotification> batch = new ArrayList<>();
@@ -289,7 +290,10 @@ final class WatchMultiplexSink implements TransportSink {
             try {
                 bound = chainSigner.shardBound(gid, topologyEpoch, cn);
             } catch (GeneralSecurityException | RuntimeException e) {
-                close(ErrorCode.SERVER_SHUTDOWN, "shard_bound re-signing refused: " + e.getMessage());
+                // RFC 02 W8-4a / W6-4: the verifiable chain from the watch's cursor is broken at this delta, so it
+                // cannot be served from there; the driver re-bootstraps from a signed base instead of retrying the
+                // same cursor into the same refusal. (SERVER_SHUTDOWN on WATCH_CANCELED is the cancel-ack, RFC 07.)
+                close(ErrorCode.GAP_UNRECOVERABLE, "shard_bound re-signing refused: " + e.getMessage());
                 return false;
             }
             int bytes = notificationWireBytes(bound);

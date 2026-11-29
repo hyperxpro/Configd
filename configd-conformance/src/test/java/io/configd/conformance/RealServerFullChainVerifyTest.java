@@ -211,16 +211,14 @@ class RealServerFullChainVerifyTest {
 
     /**
      * Red-team regression (round 3): the honest server's own refusal must reach the application. When the serving
-     * node refuses to re-sign a delta (here an unsigned one in its buffer), {@code WatchMultiplexSink} ends the watch
-     * with {@code WATCH_CANCELED(SERVER_SHUTDOWN)} and closes. The client took that as the cancel-ack of a
-     * {@code WATCH_CANCEL} it had never sent and marked the watch closed. That disabled W8-4c staleness and the
-     * reconnect re-create, and delivered no terminal, so the watch was abandoned. It must now end visibly, on its
-     * own terms.
-     *
-     * <p>The sink queues that frame and the transport teardown then writes its {@code ERROR_CLOSE} and closes, so
-     * the frame reaches the client in only some runs (2 of 4 observed). This test therefore catches the
-     * vulnerable build only when the frame wins that race; the deterministic regression is
-     * {@code WatchCancelAckPocTest} in configd-client-edge.
+     * node refuses to re-sign a delta (here an unsigned one in its buffer), {@code WatchMultiplexSink} ends the watch.
+     * It used {@code WATCH_CANCELED(SERVER_SHUTDOWN)}, which the client took as the cancel-ack of a
+     * {@code WATCH_CANCEL} it had never sent; it marked the watch closed, which disabled W8-4c staleness and the
+     * reconnect re-create and delivered no terminal, so the watch was abandoned. It must now end visibly, on its
+     * own terms. The reason is now {@code GAP_UNRECOVERABLE} (RFC 02 W8-4a, 07 E3-1): the chain cannot be served
+     * verifiably from the cursor, so the client re-bootstraps from an attested base instead of resuming into the
+     * same refusal. Since the JDK transport writes its {@code ERROR_CLOSE} through its writer, that
+     * {@code WATCH_CANCELED} reaches the client on every run ({@code FanOutServerTeardownOrderTest}).
      */
     @Test
     @Tag("clause:W8-4c")
@@ -256,7 +254,15 @@ class RealServerFullChainVerifyTest {
                     "the watch was re-created and ended on its own terms, not abandoned: " + ee.getCause());
             assertTrue(relay.serverFrames().stream().filter(f -> f instanceof EdgeFrame.WatchCreated).count() >= 2,
                     "the client re-created the watch after the server ended it");
-            assertEquals(List.of("1"), values(events), "nothing unsigned was delivered");
+            List<EdgeFrame> frames = relay.serverFrames();
+            assertTrue(frames.stream().anyMatch(f -> f instanceof EdgeFrame.WatchCanceled wc
+                            && wc.code() == io.configd.distribution.wire.ErrorCode.GAP_UNRECOVERABLE),
+                    "the refusal reached the client as a gap: " + frames);
+            // Each gap re-bootstraps from the attested base, which this test's store holds at seq 1, so "1" arrives
+            // exactly once per base the server sent, and the unsigned "2" never.
+            long bases = frames.stream().filter(f -> f instanceof EdgeFrame.WatchSnapshotEnd).count();
+            assertEquals(java.util.Collections.nCopies((int) bases, "1"), values(events),
+                    "nothing unsigned was delivered: only the attested base, once per base sent");
         }
     }
 
