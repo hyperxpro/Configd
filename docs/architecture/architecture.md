@@ -174,7 +174,10 @@ same `ShardMap` interface (ADR-multiraft-topology). Configd ships `StaticShardMa
 The consensus core is a full, tick-driven Raft implementation:
 
 - Leader election with **PreVote** (avoids term inflation from partitioned nodes) and
-  **CheckQuorum** (a leader without majority contact steps down).
+  **CheckQuorum** (a leader without majority contact steps down). A PreVote round asks permission
+  for the term after the one the node was in when the round started, so the node abandons the round
+  when it moves to a new term or hears the current leader. Grants that arrive later cannot start an
+  election that nobody approved and depose the leader the node has just voted for.
 - Log replication with batching; **no early ack** -- commit requires a durable majority fsync.
 - **Leadership transfer** (TimeoutNow, `RaftNode.transferLeadership`) is exposed on the ADMIN-gated
   `POST /v1/admin/groups/{gid}/transfer-leadership` route **and** driven automatically by a decentralized
