@@ -149,6 +149,9 @@ public final class EdgeSession implements AutoCloseable {
             c.close();
         }
         terminal.complete(null); // no-op if a terminal already completed it exceptionally
+        if (activeHandler instanceof SessionAwareHandler aware) {
+            aware.onSessionClosed();
+        }
     }
 
     private void doConnect() {
@@ -161,8 +164,13 @@ public final class EdgeSession implements AutoCloseable {
         ServerAddress addr = nextEndpoint();
         AuthLifecycle lc = new AuthLifecycle(mode, config.credentialSource().orElse(null),
                 config.tls().orElse(null), scheduler, this::proactiveReconnect);
+        TerminalInterceptingHandler interceptor = new TerminalInterceptingHandler();
         EdgeConnection conn = new EdgeConnection(addr, config.tls().orElse(null), config.limits(),
-                new TerminalInterceptingHandler(), name + "-reader-" + readerSeq.incrementAndGet());
+                interceptor, name + "-reader-" + readerSeq.incrementAndGet());
+        interceptor.source = conn;
+        if (activeHandler instanceof SessionAwareHandler aware) {
+            aware.onReaderStarting(conn);
+        }
         conn.connect(); // throws AuthFailedException / UnavailableException
         this.connection = conn;
         this.lifecycle = lc;
@@ -242,6 +250,9 @@ public final class EdgeSession implements AutoCloseable {
             return;
         }
         long delayMs = config.retryPolicy().backoff(attempt).toMillis();
+        if (activeHandler instanceof SessionAwareHandler aware) {
+            aware.onBackoffStarted(); // before scheduling, so it can never trail the expiry it announces
+        }
         try {
             scheduler.schedule(this::attemptReconnect, delayMs, TimeUnit.MILLISECONDS);
         } catch (RejectedExecutionException shuttingDown) {
@@ -252,6 +263,9 @@ public final class EdgeSession implements AutoCloseable {
     private void attemptReconnect() {
         if (closed.get()) {
             return;
+        }
+        if (activeHandler instanceof SessionAwareHandler aware) {
+            aware.onBackoffExpired();
         }
         try {
             doConnect();
@@ -290,8 +304,13 @@ public final class EdgeSession implements AutoCloseable {
                 ? ce : new UnavailableException("edge session failed: " + cause.getMessage(), cause);
     }
 
-    /** Wraps the active inbound handler, intercepting the terminal callback for the reconnect decision. */
+    /**
+     * Wraps the active inbound handler for one connection, intercepting the terminal callback for the reconnect
+     * decision and tagging each callback with its connection for a {@link SessionAwareHandler}.
+     */
     private final class TerminalInterceptingHandler implements InboundFrameHandler {
+        volatile EdgeConnection source;
+
         @Override
         public void onHeartbeat(EdgeFrame.Heartbeat heartbeat) {
             markHealthy();
@@ -301,7 +320,12 @@ public final class EdgeSession implements AutoCloseable {
         @Override
         public void onFrame(EdgeFrame frame) {
             markHealthy();
-            activeHandler.onFrame(frame);
+            InboundFrameHandler h = activeHandler;
+            if (h instanceof SessionAwareHandler aware) {
+                aware.onFrame(source, frame);
+            } else {
+                h.onFrame(frame);
+            }
         }
 
         @Override
@@ -311,27 +335,52 @@ public final class EdgeSession implements AutoCloseable {
 
         @Override
         public void onPerWatch(ConfigdException watchError) {
-            activeHandler.onPerWatch(watchError);
+            InboundFrameHandler h = activeHandler;
+            if (h instanceof SessionAwareHandler aware) {
+                aware.onPerWatch(source, watchError);
+            } else {
+                h.onPerWatch(watchError);
+            }
         }
 
         @Override
         public void onPerWatch(long watchId, ConfigdException watchError) {
-            activeHandler.onPerWatch(watchId, watchError); // forward the watch_id so a multiplex can demux
+            InboundFrameHandler h = activeHandler;
+            if (h instanceof SessionAwareHandler aware) {
+                aware.onPerWatch(source, watchError);
+            } else {
+                h.onPerWatch(watchId, watchError); // forward the watch_id so a multiplex can demux
+            }
         }
 
         @Override
         public void onCancelAck() {
-            activeHandler.onCancelAck();
+            InboundFrameHandler h = activeHandler;
+            if (h instanceof SessionAwareHandler aware) {
+                aware.onCancelAck(source);
+            } else {
+                h.onCancelAck();
+            }
         }
 
         @Override
         public void onCancelAck(long watchId) {
-            activeHandler.onCancelAck(watchId);
+            InboundFrameHandler h = activeHandler;
+            if (h instanceof SessionAwareHandler aware) {
+                aware.onCancelAck(source);
+            } else {
+                h.onCancelAck(watchId);
+            }
         }
 
         @Override
         public void onTerminal(ConfigdException terminalError) {
-            activeHandler.onTerminal(terminalError);
+            InboundFrameHandler h = activeHandler;
+            if (h instanceof SessionAwareHandler aware) {
+                aware.onTerminal(source, terminalError);
+            } else {
+                h.onTerminal(terminalError);
+            }
             handleTerminal(terminalError);
         }
 

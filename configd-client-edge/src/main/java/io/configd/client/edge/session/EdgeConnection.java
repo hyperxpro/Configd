@@ -29,7 +29,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * writes under one lock (one reader, one writer, no frame interleaving). Hostile-server-hardened: bounds
  * before allocation, CRC before decode, deadlines on all blocking steps, clean exception on any failure.
  */
-public final class EdgeConnection {
+public final class EdgeConnection implements WatchLink {
 
     private final ServerAddress address;
     private final ClientTls tls;

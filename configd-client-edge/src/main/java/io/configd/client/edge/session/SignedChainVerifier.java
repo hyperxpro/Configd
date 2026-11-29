@@ -19,7 +19,8 @@ import java.util.Set;
 /**
  * Verifies signed delta chain: VERIFY mode (with key, fail-closed on crypto failures, replay detection via
  * epoch monotonic) or TRUST-UNVERIFIED (explicit opt-out, no cryptographic check). Ed25519 verification via
- * signingPayload(); byte-identical to server's ConfigSigner. Single-threaded: reader thread only.
+ * signingPayload(); byte-identical to server's ConfigSigner. Single-threaded (the subscribe reader, or one
+ * full_chain_verify watch's event loop), except {@link #persist(EpochCheckpoint)}, which touches only the store.
  *
  * <p>Two surfaces. The subscribe plane ({@link #verify}/{@link #recordApplied}) checks the leader's own signature
  * and keeps shard 0's high-water, persisting each advance at once - unchanged. The {@code full_chain_verify} watch
@@ -267,17 +268,55 @@ public final class SignedChainVerifier {
      * client-wide one. Call after the cursor is saved.
      */
     public void persistEpochs() {
+        persist(takeCheckpoint());
+    }
+
+    /**
+     * Takes (and forgets) every high-water raised by {@link #advance} since the last checkpoint, as an immutable
+     * value another thread can {@link #persist} after it saved the cursor these advances belong to.
+     */
+    EpochCheckpoint takeCheckpoint() {
+        if (!verify) {
+            return EpochCheckpoint.EMPTY;
+        }
+        Map<Integer, Long> watch = new HashMap<>();
+        for (Integer gid : watchUnpersisted) {
+            watch.put(gid, watchHighWater.get(gid));
+        }
+        watchUnpersisted.clear();
+        Map<Integer, Long> client = new HashMap<>();
+        for (Integer gid : unpersisted) {
+            client.put(gid, highWater.get(gid));
+        }
+        unpersisted.clear();
+        return new EpochCheckpoint(watchScope, Map.copyOf(watch), Map.copyOf(client));
+    }
+
+    /** Writes a checkpoint: the watch's own high-water first, then the client-wide one. Touches only the store. */
+    void persist(EpochCheckpoint checkpoint) {
         if (!verify) {
             return;
         }
-        for (Integer gid : watchUnpersisted) {
-            epochStore.save(watchScope, gid, watchHighWater.get(gid));
+        checkpoint.watch().forEach((gid, epoch) -> epochStore.save(checkpoint.watchScope(), gid, epoch));
+        checkpoint.client().forEach(epochStore::save);
+    }
+
+    /** High-water values not yet durable; {@link #merge} folds a failed write into the next one. */
+    record EpochCheckpoint(String watchScope, Map<Integer, Long> watch, Map<Integer, Long> client) {
+        static final EpochCheckpoint EMPTY = new EpochCheckpoint(null, Map.of(), Map.of());
+
+        boolean isEmpty() {
+            return watch.isEmpty() && client.isEmpty();
         }
-        watchUnpersisted.clear();
-        for (Integer gid : unpersisted) {
-            epochStore.save(gid, highWater.get(gid));
+
+        EpochCheckpoint merge(EpochCheckpoint later) {
+            Map<Integer, Long> w = new HashMap<>(watch);
+            later.watch.forEach((g, e) -> w.merge(g, e, Math::max));
+            Map<Integer, Long> c = new HashMap<>(client);
+            later.client.forEach((g, e) -> c.merge(g, e, Math::max));
+            String scope = later.watchScope != null ? later.watchScope : watchScope;
+            return new EpochCheckpoint(scope, Map.copyOf(w), Map.copyOf(c));
         }
-        unpersisted.clear();
     }
 
     private void requireVerifying() {
