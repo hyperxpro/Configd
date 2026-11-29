@@ -45,10 +45,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 /**
- * Red-team proofs against the Azure Key Vault provider. Each test states the property the provider (or its
- * documentation) claims and FAILS while the code does not keep it.
+ * The independent review's proofs against the Azure Key Vault provider, kept as regressions: a carrier minted with
+ * nothing but the key's public half does not unseal, and a trust-all context installed JVM-wide is not trusted.
+ * {@code AzureKeyVaultCarrierAuthenticityTest} covers the signed format's forgeries in depth.
  */
-class AzureKeyVaultRedTeamTest {
+class AzureKeyVaultForgeryAndTrustTest {
 
     private static final String KEY = "custody";
     private static final String NODE_BEARER = "node-bearer";
@@ -57,17 +58,14 @@ class AzureKeyVaultRedTeamTest {
     private static final Pattern JSON_FIELD = Pattern.compile("\"(kid|n|e)\"\\s*:\\s*\"([^\"]*)\"");
 
     /**
-     * Docs (Configuration.md, "How it works"): "a carrier copied to a node with another context, or with any part
-     * edited or spliced, fails its integrity check". RSA-OAEP wrap is a PUBLIC-key operation, so an attacker who can
-     * read the key's public JWK (keys/read: Key Vault Reader, or any other user of the key) chooses K, wraps it
-     * locally, and GCM-seals a custody secret of its own choosing under K with the (non-secret) aad.context. No
-     * wrapKey permission, no private key and no Key Vault write is needed. The victim node's unwrap then returns the
-     * ATTACKER's secret, from which K_keyringMac and KEK_wrap are HKDF-derived (ConfigdServer
-     * buildTermVersionedEnvelope); on a node whose keyring is minted afterwards, every at-rest root is wrapped under
-     * keys the attacker knows. The Vault Transit and AWS KMS carriers cannot be minted without a KMS encrypt call.
+     * RSA-OAEP wrap is a PUBLIC-key operation, so an attacker who can read the key's public JWK (keys/read) can
+     * choose K, wrap it locally, and GCM-seal a custody secret of its own choosing under K with the (non-secret)
+     * aad.context, with no wrapKey permission, no private key and no Key Vault write. Were such a carrier unsealed,
+     * K_keyringMac and KEK_wrap would be HKDF-derived from the attacker's secret on any node whose keyring is minted
+     * afterwards. It is refused: only a carrier signed with the custody key's private half unseals.
      */
     @Test
-    void aCarrierMintedFromThePublicKeyAloneMustNotUnseal() throws Exception {
+    void aCarrierMintedFromThePublicKeyAloneDoesNotUnseal() throws Exception {
         try (FakeKeyVault kv = new FakeKeyVault()) {
             kv.createKey(KEY);
             kv.accept(NODE_BEARER);
@@ -132,10 +130,9 @@ class AzureKeyVaultRedTeamTest {
     }
 
     /**
-     * The provider's TLS trust, without tls.ca.file, is whatever {@code SSLContext.getDefault()} returns
-     * (ProviderHttpClient.sslContext). Any code in the JVM that calls {@code SSLContext.setDefault(trustAll)} (the
-     * same class of JVM-wide weakening the AWS provider now pins against for setDefaultSSLSocketFactory) makes the
-     * provider send its bearer token and K to a server no trust anchor vouches for.
+     * Any code in the JVM can call {@code SSLContext.setDefault(trustAll)}. That must not make the provider send its
+     * bearer token and K to a server no trust anchor vouches for: without tls.ca.file the provider builds its own
+     * context from the JDK's default anchors (ProviderHttpClient.sslContext), never the installed default.
      */
     @Test
     void aJvmWideTrustAllDefaultContextIsNotTrustedForKeyVault() throws Exception {
