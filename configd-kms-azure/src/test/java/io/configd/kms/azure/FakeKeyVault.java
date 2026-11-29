@@ -45,7 +45,7 @@ import javax.crypto.spec.PSource;
 final class FakeKeyVault implements AutoCloseable {
 
     static final String TENANT = "11111111-2222-3333-4444-555555555555";
-    private static final Pattern PATH = Pattern.compile("/keys/([0-9A-Za-z-]+)/?([0-9a-f]{32})?(?:/(wrapkey|unwrapkey))?");
+    private static final Pattern PATH = Pattern.compile("/keys/([0-9A-Za-z-]+)/?([0-9a-f]{32})?(?:/(wrapkey|unwrapkey|sign))?");
     private static final Pattern FIELD = Pattern.compile("\"(alg|value)\"\\s*:\\s*\"([^\"]*)\"");
 
     record Scripted(int status, String body, Map<String, String> headers) {
@@ -151,8 +151,11 @@ final class FakeKeyVault implements AutoCloseable {
                 apiVersions.add(query.substring("api-version=".length()));
             }
             Matcher m = PATH.matcher(ex.getRequestURI().getPath());
-            String op = !m.matches() ? "unknown" : m.group(3) == null ? "getKey" : m.group(3).equals("wrapkey")
-                    ? "wrapKey" : "unwrapKey";
+            String op = !m.matches() ? "unknown" : m.group(3) == null ? "getKey" : switch (m.group(3)) {
+                case "wrapkey" -> "wrapKey";
+                case "unwrapkey" -> "unwrapKey";
+                default -> "sign";
+            };
             calls.computeIfAbsent(op + ":any", k -> new AtomicInteger()).incrementAndGet();
             String auth = ex.getRequestHeaders().getFirst("Authorization");
             if (auth == null || !auth.startsWith("Bearer ") || !tokens.contains(auth.substring(7))) {
@@ -219,7 +222,8 @@ final class FakeKeyVault implements AutoCloseable {
         String kid = kid(name, v.id());
         if (op.equals("getKey")) {
             RSAPublicKey pub = (RSAPublicKey) v.pair().getPublic();
-            send(ex, 200, "{\"key\":{\"kid\":\"" + kid + "\",\"kty\":\"RSA\",\"key_ops\":[\"wrapKey\",\"unwrapKey\"],"
+            send(ex, 200, "{\"key\":{\"kid\":\"" + kid + "\",\"kty\":\"RSA\",\"key_ops\":[\"wrapKey\",\"unwrapKey\","
+                    + "\"sign\",\"verify\"],"
                     + "\"n\":\"" + b64(unsigned(pub.getModulus())) + "\",\"e\":\"" + b64(unsigned(pub.getPublicExponent()))
                     + "\"},\"attributes\":{\"enabled\":true}}");
             return;
@@ -229,7 +233,8 @@ final class FakeKeyVault implements AutoCloseable {
         while (f.find()) {
             fields.put(f.group(1), f.group(2));
         }
-        if (!"RSA-OAEP-256".equals(fields.get("alg")) || fields.get("value") == null) {
+        String alg = op.equals("sign") ? "PS256" : "RSA-OAEP-256";
+        if (!alg.equals(fields.get("alg")) || fields.get("value") == null) {
             send(ex, 400, error("BadParameter", "unsupported algorithm or missing value"));
             return;
         }
@@ -238,6 +243,18 @@ final class FakeKeyVault implements AutoCloseable {
             in = Base64.getUrlDecoder().decode(fields.get("value"));
         } catch (IllegalArgumentException e) {
             send(ex, 400, error("BadParameter", "value is not base64url"));
+            return;
+        }
+        if (op.equals("sign")) {
+            if (in.length != 32) {
+                send(ex, 400, error("BadParameter", "PS256 signs a 32-byte SHA-256 digest"));
+                return;
+            }
+            try {
+                send(ex, 200, "{\"kid\":\"" + kid + "\",\"value\":\"" + b64(pssSign(v.pair(), in)) + "\"}");
+            } catch (GeneralSecurityException e) {
+                send(ex, 400, error("BadParameter", "Bad Request: " + e.getClass().getSimpleName()));
+            }
             return;
         }
         try {
@@ -253,6 +270,58 @@ final class FakeKeyVault implements AutoCloseable {
         } catch (GeneralSecurityException e) {
             send(ex, 400, error("BadParameter", "Bad Request: " + e.getClass().getSimpleName()));
         }
+    }
+
+    /**
+     * RSASSA-PSS over a precomputed SHA-256 digest, as Key Vault's PS256 sign does: RFC 8017 EMSA-PSS-ENCODE (salt as
+     * long as the hash, MGF1-SHA-256), then the raw RSA private operation. JCA has no digest-input PSS signer.
+     */
+    private static byte[] pssSign(KeyPair pair, byte[] mHash) throws GeneralSecurityException {
+        java.security.interfaces.RSAPrivateKey priv = (java.security.interfaces.RSAPrivateKey) pair.getPrivate();
+        int modBits = priv.getModulus().bitLength();
+        int emBits = modBits - 1;
+        int emLen = (emBits + 7) / 8;
+        int hLen = 32;
+        byte[] salt = new byte[hLen];
+        new java.security.SecureRandom().nextBytes(salt);
+        java.security.MessageDigest sha = java.security.MessageDigest.getInstance("SHA-256");
+        sha.update(new byte[8]);
+        sha.update(mHash);
+        byte[] h = sha.digest(salt);
+        byte[] db = new byte[emLen - hLen - 1];
+        db[db.length - hLen - 1] = 0x01;
+        System.arraycopy(salt, 0, db, db.length - hLen, hLen);
+        byte[] mask = mgf1(h, db.length);
+        for (int i = 0; i < db.length; i++) {
+            db[i] ^= mask[i];
+        }
+        db[0] &= (byte) (0xFF >>> (8 * emLen - emBits));
+        byte[] em = new byte[emLen];
+        System.arraycopy(db, 0, em, 0, db.length);
+        System.arraycopy(h, 0, em, db.length, hLen);
+        em[emLen - 1] = (byte) 0xbc;
+        int k = (modBits + 7) / 8;
+        byte[] input = new byte[k];
+        System.arraycopy(em, 0, input, k - emLen, emLen);
+        Cipher raw = Cipher.getInstance("RSA/ECB/NoPadding");
+        raw.init(Cipher.DECRYPT_MODE, priv);
+        return raw.doFinal(input);
+    }
+
+    private static byte[] mgf1(byte[] seed, int len) throws GeneralSecurityException {
+        java.security.MessageDigest sha = java.security.MessageDigest.getInstance("SHA-256");
+        byte[] out = new byte[len];
+        int done = 0;
+        for (int counter = 0; done < len; counter++) {
+            sha.update(seed);
+            sha.update(new byte[]{(byte) (counter >>> 24), (byte) (counter >>> 16), (byte) (counter >>> 8),
+                    (byte) counter});
+            byte[] block = sha.digest();
+            int n = Math.min(block.length, len - done);
+            System.arraycopy(block, 0, out, done, n);
+            done += n;
+        }
+        return out;
     }
 
     private static byte[] unsigned(BigInteger n) {

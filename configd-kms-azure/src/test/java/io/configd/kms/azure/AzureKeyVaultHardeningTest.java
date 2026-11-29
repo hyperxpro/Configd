@@ -270,7 +270,7 @@ class AzureKeyVaultHardeningTest {
     void everyStatusGetsAnActionableExplanationAndKnownCodes() {
         Map<Integer, String[]> cases = Map.of(
                 403, new String[]{"{\"error\":{\"code\":\"Forbidden\",\"message\":\"m\",\"innererror\":"
-                        + "{\"code\":\"ForbiddenByRbac\"}}}", "Forbidden/ForbiddenByRbac", "denied keys/get to this identity: it needs the Key Vault Crypto Service Encryption User"},
+                        + "{\"code\":\"ForbiddenByRbac\"}}}", "Forbidden/ForbiddenByRbac", "denied keys/get to this identity: it needs keys read, wrap, unwrap and sign on the key"},
                 404, new String[]{FakeKeyVault.error("KeyNotFound", "m"), "KeyNotFound", "no such key"},
                 400, new String[]{FakeKeyVault.error("BadParameter", "m"), "BadParameter", "RSA key"},
                 429, new String[]{FakeKeyVault.error("Throttled", "m"), "Throttled", "throttling"},
@@ -511,12 +511,19 @@ class AzureKeyVaultHardeningTest {
     }
 
     @Test
-    void aVersionedKeyIdNeedsNoKeysReadPermission() throws Exception {
+    void aVersionedKeyIdSealsWithoutAKeyReadAndUnsealReadsOnlyThatVersion() throws Exception {
         String current = kv.rotate(KEY);
+        KmsProvider.Provisioned prov;
         try (KmsProvider p = Providers.withBearer(settings(current, BACKEND_TIMEOUT_MS), BEARER)) {
-            assertEquals(current, p.generateRootKey().wrapped().keyId().reference());
+            prov = p.generateRootKey();
+            assertEquals(current, prov.wrapped().keyId().reference());
         }
-        assertEquals(0, kv.calls("getKey"));
+        assertEquals(0, kv.calls("getKey"), "sealing under a versioned key id reads no key");
+        try (KmsProvider p = Providers.withBearer(settings(current, BACKEND_TIMEOUT_MS), BEARER)) {
+            p.unwrap(prov.wrapped());
+        }
+        assertEquals(1, kv.calls("getKey"), "unseal reads the sealing version's public key, once, to verify the"
+                + " carrier's signature");
     }
 
     @Test
