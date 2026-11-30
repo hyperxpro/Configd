@@ -15,6 +15,7 @@ import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /**
@@ -89,6 +90,15 @@ public final class FanOutSessionCore {
 
     /** Session-thread-only; null = no decoration. */
     private SnapshotBodyDecorator snapshotBodyDecorator;
+
+    /**
+     * Session-thread-only: asked right after a catch-up's END is accepted, whether the sink sent the catch-up to a
+     * subscriber. Null = always (the single-subscriber path).
+     */
+    private BooleanSupplier catchUpServed;
+
+    /** Session-thread-only: while true, the drain does not run (null = never held). */
+    private BooleanSupplier drainHold;
 
     private SessionState state = SessionState.STREAMING;
     private boolean subscribed;
@@ -207,6 +217,24 @@ public final class FanOutSessionCore {
     /** Installs the catch-up body decorator (session thread, before the first snapshot transfer). */
     void setSnapshotBodyDecorator(SnapshotBodyDecorator decorator) {
         this.snapshotBodyDecorator = decorator;
+    }
+
+    /**
+     * Installs the probe that says whether a catch-up the sink accepted went to a subscriber (session thread, before
+     * the first tick). A multiplexing sink accepts a catch-up and sends it to no one when the watch it belongs to is
+     * gone; such a cutover gives the client nothing to acknowledge, so it does not move the ack-lag basis.
+     */
+    void setCatchUpServed(BooleanSupplier served) {
+        this.catchUpServed = served;
+    }
+
+    /**
+     * Installs a hold on the drain (session thread, before the first tick): while it is true, {@link #tick} still
+     * finishes a catch-up and heartbeats, but does not drain. The watch driver holds a shard's drain while the shard
+     * owes a watch its own base, so a base owed at a cutover goes out before the drain moves on.
+     */
+    void holdDrainWhile(BooleanSupplier hold) {
+        this.drainHold = hold;
     }
 
     /**
@@ -352,7 +380,7 @@ public final class FanOutSessionCore {
             // performSnapshotTransfer resumes STREAMING (or closes on an unrecoverable replay).
         }
 
-        if (state == SessionState.STREAMING) {
+        if (state == SessionState.STREAMING && (drainHold == null || !drainHold.getAsBoolean())) {
             emittedThisTick |= drainStreaming(nowMillis);
         }
 
@@ -653,7 +681,9 @@ public final class FanOutSessionCore {
         catchupSnapshotOwed = false;
         metrics.onSnapshotTransfer();
         cursor = t.seq;
-        highestDeliveredSeq = t.seq; // the snapshot IS unconfirmed data until the edge acks it
+        if (catchUpServed == null || catchUpServed.getAsBoolean()) {
+            highestDeliveredSeq = t.seq; // the snapshot IS unconfirmed data until the edge acks it
+        }
         inFlightFrameMaxSeq.clear();
         slowConsumerWarned = false;
         state = SessionState.STREAMING;

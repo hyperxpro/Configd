@@ -441,6 +441,8 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
         WatchMultiplexSink sink = new WatchMultiplexSink(dataSink, watchRegistry, g, this);
         FanOutSessionCore core = new FanOutSessionCore(sources.get(g), frs, sink, config, metrics,
                 clock, event -> onDemotionEvent(g, event));
+        core.setCatchUpServed(sink::lastCatchUpServed);
+        core.holdDrainWhile(sink::basesOwed);
         cores.put(g, core);
         sinks.put(g, sink);
         filteringReplaySources.put(g, frs);
@@ -1419,7 +1421,8 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
             WatchMultiplexSink sink = sinks.get(g);
             // A base owed to a watch is sent while the drain is between catch-ups, and the shard is not drained
             // until it is on the wire: it is taken at or past the drained cursor, so nothing falls between the
-            // base and the commits that follow it. A core mid catch-up finishes first, as its cutover jumps.
+            // base and the commits that follow it. A core mid catch-up finishes first, as its cutover jumps; the
+            // core holds its drain while a base is owed, so the bases go out on the next sweep, before it drains.
             if (sink.basesOwed() && core.state() == FanOutSessionCore.SessionState.STREAMING) {
                 WatchMultiplexSink.BaseFlush f = sink.flushBases(core.cursor(), replaySources.get(g),
                         Math.min(config.snapshotChunkBytes(), EdgeFrameCodec.MAX_SNAPSHOT_CHUNK_BYTES));
