@@ -360,10 +360,15 @@ class RealServerSharedDrainBaseTest {
 
         synchronized void release(byte[] first) throws IOException {
             out.write(first);
-            for (byte[] f : held) {
-                out.write(f);
+            try {
+                for (byte[] f : held) {
+                    out.write(f);
+                }
+                out.flush();
+            } catch (IOException closedOnTheGap) {
+                // A full_chain_verify watch's client can read the GAP and close this connection (to re-bootstrap
+                // on one of its own) before the held frames are written; they belonged to the watch it left.
             }
-            out.flush();
             held.clear();
             holding = false;
         }
