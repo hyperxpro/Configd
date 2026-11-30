@@ -219,8 +219,8 @@ class Verify10RealServerSlowLinkFindingTest {
         t.start();
     }
 
+    /** The client's default limits: its read-idle deadline is a socket timeout, which a steady link never trips. */
     private static ConfigdClientConfig config(int port) throws Exception {
-        HostileServerLimits d = HostileServerLimits.defaults();
         return ConfigdClientConfig.builder()
                 .endpoint("127.0.0.1", port)
                 .allowPlaintext(true)
@@ -228,8 +228,7 @@ class Verify10RealServerSlowLinkFindingTest {
                 .credentialSource(CredentialSource.staticBearer(TOKEN))
                 .cursorStore(new InMemoryCursorStore())
                 .retryPolicy(new RetryPolicy(Duration.ofMillis(10), Duration.ofMillis(100), 50))
-                .limits(new HostileServerLimits(d.maxFrameBytes(), d.connectTimeoutMs(), d.handshakeTimeoutMs(),
-                        60_000, d.maxSnapshotTotalBytes(), d.maxSnapshotChunks()))
+                .limits(HostileServerLimits.defaults())
                 .build();
     }
 
