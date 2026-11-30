@@ -54,9 +54,10 @@ import java.util.Map;
  *                                         re-signed over its gid (ServingNodeSigner). Never an unsigned
  *                                         WATCH_EVENT, never an unbound delta.
  *   HEARTBEAT(latestSeq, serverNow)    -&gt; Coordinator.onIdleProgress(serverNow) (the driver emits ONE
- *                                         coalesced N-component WATCH_PROGRESS per live watch; each
- *                                         component is that shard's drained cursor, clamped so it
- *                                         never advertises past what was actually drained)
+ *                                         coalesced N-component WATCH_PROGRESS per live watch, a
+ *                                         bounded number per sweep; each component is that shard's
+ *                                         drained cursor, clamped so it never advertises past what
+ *                                         was actually drained)
  *   SNAPSHOT_{BEGIN,CHUNK,END}         -&gt; WATCH_SNAPSHOT_{BEGIN,CHUNK,END}(snapshotOwner, gid, ...)
  *                                         (this shard's catch-up maps to the FIXED drain-owning
  *                                         watch - captured once, not per-frame; the snapshot
@@ -118,11 +119,10 @@ final class WatchMultiplexSink implements TransportSink {
 
         /**
          * A shard core's idle heartbeat cadence fired; emit ONE coalesced {@code WATCH_PROGRESS}
-         * per live watch (deduped so several idle shards in one sweep produce a single frame).
+         * per live watch (deduped so several idle shards in one sweep produce a single round).
          *
-         * @return the transport offer result - {@code false} means the outbound would block, which
-         *         the triggering core reads as transport-gone (preserving the prior single-shard
-         *         close-on-refused-heartbeat behavior exactly at {@code N = 1})
+         * @return {@code true}: the bookmarks are sent by the driver within its own bound, so a heartbeat is
+         *         never refused (the core reads a refused one as transport-gone)
          */
         boolean onIdleProgress(long serverNowMillis);
     }
