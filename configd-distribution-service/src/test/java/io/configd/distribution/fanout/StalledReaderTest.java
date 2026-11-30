@@ -72,24 +72,36 @@ class StalledReaderTest {
         assertEquals(ErrorCode.QUARANTINED, c.teardowns.get(0));
     }
 
-    /** A pause shorter than the window (a GC pause, a slow consumer catching up) is not a stall. */
+    /**
+     * A pause shorter than the window (a GC pause, a slow consumer catching up) is not a stall: two of them in a
+     * minute are two demotions (each refuses the busy shard's data once), not more, and do not quarantine.
+     */
     @Test
     void aClientThatPausesForLessThanTheWindowIsNotQuarantined() {
         Verify9Conn c = conn(1);
-        for (int i = 0; i < 500; i++) {
-            c.commit(0, "/k0");
-            c.sweep(10);
-        }
-        c.readPerSweep = 0;
-        for (long t = 0; t < WINDOW_MS - 2_000; t += 10) {
-            c.commit(0, "/k0");
-            c.sweep(10);
-        }
+        read(c, 5_000L);
+        pause(c, WINDOW_MS - 2_000);
+        read(c, 10_000L);
+        pause(c, WINDOW_MS - 2_000);
+        read(c, 30_000L);
+        assertEquals(2, c.demotionNotices(), "two short pauses, two demotions");
+        assertEquals(List.of(), c.teardowns, "a client that twice paused for " + (WINDOW_MS - 2_000) + " ms was "
+                + "torn down");
+    }
+
+    private static void read(Verify9Conn c, long ms) {
         c.readPerSweep = Integer.MAX_VALUE;
-        for (int i = 0; i < 6_000; i++) { // 60 s reading again
+        for (long t = 0; t < ms; t += 10) {
             c.commit(0, "/k0");
             c.sweep(10);
         }
-        assertEquals(List.of(), c.teardowns, "a client that paused for " + (WINDOW_MS - 2_000) + " ms was torn down");
+    }
+
+    private static void pause(Verify9Conn c, long ms) {
+        c.readPerSweep = 0;
+        for (long t = 0; t < ms; t += 10) {
+            c.commit(0, "/k0");
+            c.sweep(10);
+        }
     }
 }
