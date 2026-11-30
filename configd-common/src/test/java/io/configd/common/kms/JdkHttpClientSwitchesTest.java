@@ -79,6 +79,49 @@ class JdkHttpClientSwitchesTest {
     }
 
     @Test
+    void theHttp2HeaderTraceCountsAsHeaderLogging() {
+        String hpack = JdkHttpClientSwitches.HPACK_LOG;
+        for (String v : new String[]{"NORMAL", "extra", " Normal "}) {
+            assertTrue(JdkHttpClientSwitches.secretLoggingEnabled(sources(List.of("-D" + hpack + "=" + v), Map.of(),
+                    Map.of())), v);
+        }
+        assertTrue(JdkHttpClientSwitches.secretLoggingEnabled(sources(List.of(), Map.of(hpack, "EXTRA"), Map.of())));
+        // The JDK disables HPACK logging for any other value, and never reads it from net.properties.
+        assertFalse(JdkHttpClientSwitches.secretLoggingEnabled(sources(List.of("-D" + hpack + "=NONE", "-D" + hpack),
+                Map.of(hpack, "verbose"), Map.of(hpack, "NORMAL"))));
+    }
+
+    @Test
+    void tlsDebugValuesThatDumpRecordPlaintextAreRecognised() {
+        String debug = JdkHttpClientSwitches.TLS_DEBUG;
+        for (String v : new String[]{"", "all", "ssl:record:plaintext", "SSL,Record,PlainText", "plaintext",
+                "ssl:all"}) {
+            assertTrue(JdkHttpClientSwitches.tlsPlaintextDumpEnabled(sources(List.of("-D" + debug + "=" + v),
+                    Map.of(), Map.of())), "'" + v + "'");
+        }
+        assertTrue(JdkHttpClientSwitches.tlsPlaintextDumpEnabled(sources(List.of("-D" + debug), Map.of(), Map.of())),
+                "-Djavax.net.debug alone is empty: every check point on");
+        assertTrue(JdkHttpClientSwitches.tlsPlaintextDumpEnabled(sources(List.of(), Map.of(debug, "all"), Map.of())));
+        for (String v : new String[]{"ssl", "ssl:handshake", "ssl:record", "ssl:record:packet", "ssl:handshake:data",
+                "ssl:trustmanager"}) {
+            assertFalse(JdkHttpClientSwitches.tlsPlaintextDumpEnabled(sources(List.of("-D" + debug + "=" + v),
+                    Map.of(), Map.of())), v);
+        }
+        assertFalse(JdkHttpClientSwitches.tlsPlaintextDumpEnabled(sources(List.of(), Map.of(), Map.of(debug, "all"))),
+                "JSSE never reads net.properties");
+    }
+
+    @Test
+    void urlConnectionCaptureRulesCountFromEveryPlaceTheJdkReadsThem() {
+        String rules = JdkHttpClientSwitches.CAPTURE_RULES;
+        assertTrue(JdkHttpClientSwitches.urlConnectionCaptureEnabled(sources(List.of("-D" + rules + "=/tmp/r"),
+                Map.of(), Map.of())));
+        assertTrue(JdkHttpClientSwitches.urlConnectionCaptureEnabled(sources(List.of(), Map.of(), Map.of(rules, "r"))));
+        assertFalse(JdkHttpClientSwitches.urlConnectionCaptureEnabled(sources(List.of("-D" + rules), Map.of(rules, ""),
+                Map.of())), "an empty rules file name captures nothing");
+    }
+
+    @Test
     void theFreshDefaultTrustIgnoresAContextInstalledWithSetDefault() throws Exception {
         SSLContext original = SSLContext.getDefault();
         SSLContext trustAll = SSLContext.getInstance("TLS");

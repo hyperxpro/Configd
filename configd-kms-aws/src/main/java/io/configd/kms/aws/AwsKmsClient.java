@@ -136,6 +136,8 @@ final class AwsKmsClient implements AutoCloseable {
 
     AwsKmsClient(AwsKmsConfig cfg, Credentials credentials) {
         this.cfg = cfg;
+        // Before anything is signed or sent, warm-up included: the signer and HttpURLConnection log credentials.
+        AwsSdkLogging.silence();
         warmUp();
         try {
             SSLSocketFactory tls = socketFactory(cfg);

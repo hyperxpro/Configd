@@ -17,23 +17,37 @@ import javax.net.ssl.SSLParameters;
 import javax.net.ssl.TrustManagerFactory;
 
 /**
- * JVM-wide switches that weaken every {@code java.net.http.HttpClient} in the process, and the TLS settings a KMS
- * provider pins so they cannot weaken its own clients. Shared by the providers built on that client.
+ * JVM-wide JDK switches that weaken, or print the traffic of, every HTTP client in the process, and the TLS settings a
+ * KMS provider pins so they cannot weaken its own clients. Shared by the KMS providers.
+ *
+ * <ul>
+ *   <li>{@value #DISABLE_HOSTNAME_VERIFICATION}: no TLS hostname verification in {@code java.net.http};</li>
+ *   <li>{@value #LOG} and {@value #HPACK_LOG}: {@code java.net.http} prints request headers (HTTP/1.1 and HTTP/2),
+ *       bearer tokens included;</li>
+ *   <li>{@value #TLS_DEBUG}: JSSE hex-dumps every TLS record's plaintext, for every TLS client in the JVM;</li>
+ *   <li>{@value #CAPTURE_RULES}: {@code HttpURLConnection} copies the plaintext of matching exchanges, https
+ *       included, to files.</li>
+ * </ul>
  *
  * <h2>Read once by the JDK</h2>
- * {@value #DISABLE_HOSTNAME_VERIFICATION} and {@value #LOG} are read by the JDK once, at class initialisation
- * ({@code jdk.internal.net.http.common.Utils} and {@code Log}), from the system property or the JDK's
- * {@code conf/net.properties}. A check of the live property alone is therefore unsound: set, use any HttpClient,
- * clear, and the switch stays on while the property reads unset. {@link #values} reports what any of the three
- * places the JDK honours says, including the {@code -D} arguments the JVM was launched with, so a value that was
- * on at launch and cleared later still counts. A value set programmatically and cleared before this check runs
- * cannot be seen without reflection into the JDK; for hostname verification that residual does not matter,
- * because {@link #verifyingHostnames} pins verification on regardless of the switch.
+ * Each is read by the JDK once, at class initialisation ({@code jdk.internal.net.http.common.Utils} and {@code Log},
+ * {@code hpack.HPACK}, {@code sun.security.ssl.SSLLogger}, {@code sun.net.www.http.HttpCapture}): from the system
+ * property, and for the {@code java.net.http} switches and the capture rules also from the JDK's
+ * {@code conf/net.properties}. A check of the live property alone is therefore unsound: set, use a client, clear,
+ * and the switch stays on while the property reads unset. {@link #values} reports what any of the places the JDK
+ * honours says, including the {@code -D} arguments the JVM was launched with, so a value that was on at launch and
+ * cleared later still counts. A value set programmatically and cleared before this check runs cannot be seen without
+ * reflection into the JDK; for hostname verification that residual does not matter, because
+ * {@link #verifyingHostnames} pins verification on regardless of the switch.
  */
 public final class JdkHttpClientSwitches {
 
     public static final String DISABLE_HOSTNAME_VERIFICATION = "jdk.internal.httpclient.disableHostnameVerification";
     public static final String LOG = "jdk.httpclient.HttpClient.log";
+    /** HTTP/2 header (de)compression trace; {@code NORMAL} or {@code EXTRA} prints every header name and value. */
+    public static final String HPACK_LOG = "jdk.internal.httpclient.hpack.log.level";
+    public static final String TLS_DEBUG = "javax.net.debug";
+    public static final String CAPTURE_RULES = "sun.net.http.captureRules";
 
     /** Where the JDK reads a switch from; the real process in production, fixed values in tests. */
     public interface Sources {
@@ -84,8 +98,21 @@ public final class JdkHttpClientSwitches {
         };
     }
 
-    /** Every value {@code name} has in any place the JDK reads it from; {@code -Dname} alone counts as "". */
+    /**
+     * Every value {@code name} has in any place the JDK reads a {@code java.net.http} switch or the capture rules
+     * from (launch arguments, live property, {@code net.properties}); {@code -Dname} alone counts as "".
+     */
     public static List<String> values(String name, Sources s) {
+        List<String> out = systemPropertyValues(name, s);
+        String net = s.netProperty(name);
+        if (net != null) {
+            out.add(net);
+        }
+        return out;
+    }
+
+    /** As {@link #values}, for a switch the JDK reads only as a system property ({@value #TLS_DEBUG}, HPACK). */
+    public static List<String> systemPropertyValues(String name, Sources s) {
         List<String> out = new ArrayList<>();
         String prefix = "-D" + name;
         for (String arg : s.launchArguments()) {
@@ -98,10 +125,6 @@ public final class JdkHttpClientSwitches {
         String live = s.liveProperty(name);
         if (live != null) {
             out.add(live);
-        }
-        String net = s.netProperty(name);
-        if (net != null) {
-            out.add(net);
         }
         return out;
     }
@@ -117,14 +140,53 @@ public final class JdkHttpClientSwitches {
     }
 
     /**
-     * Whether {@value #LOG} names a category that prints request headers or bodies: {@code headers} (the JDK
-     * prints every HTTP/1.1 request header unredacted, {@code Authorization} and {@code X-Vault-Token} included),
-     * {@code all}, and conservatively {@code content} and {@code frames}. {@code errors}, {@code requests},
-     * {@code ssl}, {@code trace} and {@code channel} print neither.
+     * Whether {@code java.net.http} prints request headers: {@value #LOG} names a category that prints headers or
+     * bodies ({@code headers}, which prints every HTTP/1.1 request header unredacted, {@code Authorization} and
+     * {@code X-Vault-Token} included; {@code all}; and conservatively {@code content} and {@code frames}), or
+     * {@value #HPACK_LOG} is {@code NORMAL} or {@code EXTRA}, which prints every HTTP/2 header as it is encoded
+     * ({@code hpack.Encoder}). {@code errors}, {@code requests}, {@code ssl}, {@code trace} and {@code channel}
+     * print neither.
      */
     public static boolean secretLoggingEnabled(Sources s) {
         for (String v : values(LOG, s)) {
             if (logValueExposesSecrets(v)) {
+                return true;
+            }
+        }
+        for (String v : systemPropertyValues(HPACK_LOG, s)) {
+            String level = v.trim().toUpperCase(Locale.ROOT);
+            if (level.equals("NORMAL") || level.equals("EXTRA")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether JSSE hex-dumps TLS record plaintext ({@code sun.security.ssl.SSLCipher}, "Plaintext before ENCRYPTION"
+     * / "after DECRYPTION"): {@value #TLS_DEBUG} set empty (every check point on, routed to the
+     * {@code javax.net.ssl} System.Logger), or containing {@code all} or {@code plaintext}, as
+     * {@code SSLLogger.hasOption} matches them (case-insensitive substrings). {@code ssl}, {@code handshake},
+     * {@code record} alone and {@code packet} (records after encryption) print no plaintext.
+     */
+    public static boolean tlsPlaintextDumpEnabled(Sources s) {
+        for (String v : systemPropertyValues(TLS_DEBUG, s)) {
+            String p = v.toLowerCase(Locale.ROOT);
+            if (p.isEmpty() || p.contains("all") || p.contains("plaintext")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether {@code HttpURLConnection} captures traffic to files: {@value #CAPTURE_RULES} names a rules file
+     * ({@code sun.net.www.http.HttpCapture}). The capture wraps the connection's streams above TLS, so an https
+     * exchange is copied in plaintext, request headers included.
+     */
+    public static boolean urlConnectionCaptureEnabled(Sources s) {
+        for (String v : values(CAPTURE_RULES, s)) {
+            if (!v.isEmpty()) {
                 return true;
             }
         }

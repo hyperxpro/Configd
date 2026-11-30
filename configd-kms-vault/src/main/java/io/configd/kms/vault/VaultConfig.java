@@ -129,10 +129,19 @@ record VaultConfig(
                     + (uri.getPort() < 0 ? "" : ":" + uri.getPort());
             if (JdkHttpClientSwitches.secretLoggingEnabled(jvm)) {
                 throw new ConfigException("the JVM runs with -D" + JdkHttpClientSwitches.LOG + " naming a category"
-                        + " (headers, all, content or frames) that makes the JDK print every request header unredacted:"
-                        + " the X-Vault-Token for " + origin + " would reach the log. Refusing to build the Vault"
-                        + " Transit provider; restrict the property to errors,requests (headers are accepted only for a"
-                        + " loopback " + PREFIX + ADDRESS + ")");
+                        + " (headers, all, content or frames), or -D" + JdkHttpClientSwitches.HPACK_LOG + "=NORMAL or"
+                        + " EXTRA, which makes the JDK print every request header unredacted: the X-Vault-Token for "
+                        + origin + " would reach the log. Refusing to build the Vault Transit provider; restrict "
+                        + JdkHttpClientSwitches.LOG + " to errors,requests and remove "
+                        + JdkHttpClientSwitches.HPACK_LOG + " (they are accepted only for a loopback " + PREFIX
+                        + ADDRESS + ")");
+            }
+            if (JdkHttpClientSwitches.tlsPlaintextDumpEnabled(jvm)) {
+                throw new ConfigException("the JVM runs with -D" + JdkHttpClientSwitches.TLS_DEBUG + " set empty or"
+                        + " naming all or plaintext, which makes JSSE hex-dump the plaintext of every TLS record: the"
+                        + " X-Vault-Token, the AppRole secret id and the custody material for " + origin + " would"
+                        + " reach the log. Refusing to build the Vault Transit provider; use ssl:handshake to debug TLS"
+                        + " (a dump is accepted only for a loopback " + PREFIX + ADDRESS + ")");
             }
             if (JdkHttpClientSwitches.hostnameVerificationDisabled(jvm)) {
                 // The client pins hostname verification (VaultTransitClient), so the switch cannot weaken it; this is

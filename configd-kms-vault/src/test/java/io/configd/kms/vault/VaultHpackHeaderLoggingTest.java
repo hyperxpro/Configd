@@ -9,28 +9,25 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 import java.util.Map;
 
-import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Independent review PoC (PLAUSIBLE). The JVM-wide header-logging refusal only considers
- * {@code jdk.httpclient.HttpClient.log} ({@link JdkHttpClientSwitches#LOG}). The JDK has a SECOND, independent
+ * From the independent review (round 2, PLAUSIBLE), inverted once fixed. Besides
+ * {@code jdk.httpclient.HttpClient.log} ({@link JdkHttpClientSwitches#LOG}) the JDK has a SECOND, independent
  * header-trace switch that prints request header names AND values for HTTP/2 connections:
  * {@code -Djdk.internal.httpclient.hpack.log.level=NORMAL} (or {@code EXTRA}). It makes
  * {@code jdk.internal.net.http.hpack.Encoder#header} log {@code encoding ('<name>', '<value>', sensitive: ...)} and,
  * because the HPACK logger's effective errLevel is DEBUG, the message is printed directly to {@code System.err}
  * even without {@code jdk.internal.httpclient.hpack.debug} being set.
  *
- * <p>{@link VaultTransitClient} builds its {@code java.net.http.HttpClient} without pinning the HTTP version, so it
- * defaults to HTTP/2 and negotiates h2 with any Vault that offers it. Over h2 the {@code X-Vault-Token} header is
- * HPACK-encoded, so the switch would print it to stderr. The provider does NOT refuse to build under this switch:
- * this test shows the guard never looks at the property, and that config parsing succeeds with it set, where it
- * would refuse {@code jdk.httpclient.HttpClient.log=headers}.
- *
- * <p>Not proven end to end here: an in-process HTTP/2 Vault to capture the stderr line (com.sun HttpsServer is
- * HTTP/1.1 only). The Encoder log site and the DebugLogger errLevel wiring are cited in the report from the JDK
- * source.
+ * <p>Unpinned, {@link VaultTransitClient}'s {@code java.net.http.HttpClient} would default to HTTP/2 and negotiate h2
+ * with any Vault that offers it, so the switch would print the {@code X-Vault-Token} to stderr. Both halves are now
+ * closed: the client is pinned to HTTP/1.1 ({@code VaultConfigTest}), and the guard counts the HPACK trace as header
+ * logging, so the provider refuses to build under it for a non-loopback Vault, exactly as it refuses
+ * {@code jdk.httpclient.HttpClient.log=headers}.
  */
-class VaultHpackHeaderLoggingGapTest {
+class VaultHpackHeaderLoggingTest {
 
     private static final KmsBootContext CTX = new KmsBootContext("node-A");
     private static final String HPACK = "jdk.internal.httpclient.hpack.log.level";
@@ -44,7 +41,7 @@ class VaultHpackHeaderLoggingGapTest {
     }
 
     @Test
-    void theSwitchGuardDoesNotCoverTheHttp2HpackHeaderTraceProperty() {
+    void theSwitchGuardCoversTheHttp2HpackHeaderTraceProperty() {
         JdkHttpClientSwitches.Sources withHpack = new JdkHttpClientSwitches.Sources() {
             @Override
             public String liveProperty(String name) {
@@ -62,15 +59,15 @@ class VaultHpackHeaderLoggingGapTest {
             }
         };
 
-        // 1. The guard that drives the refusal only knows jdk.httpclient.HttpClient.log; the HTTP/2 header-trace
-        //    property is invisible to it.
-        assertFalse(JdkHttpClientSwitches.secretLoggingEnabled(withHpack),
-                "secretLoggingEnabled unexpectedly considered the HPACK property");
+        // 1. The guard that drives the refusal sees the HTTP/2 header-trace property.
+        assertTrue(JdkHttpClientSwitches.secretLoggingEnabled(withHpack),
+                "secretLoggingEnabled must consider the HPACK property");
 
-        // 2. Consequently the Vault Transit provider builds happily with the HTTP/2 header-trace switch in force,
-        //    for an https non-loopback Vault, even though its JDK client defaults to HTTP/2 and would HPACK-log the
-        //    X-Vault-Token to stderr. (Contrast: HttpClient.log=headers is refused for the same config.)
-        VaultConfig.parse(new MapConfig(minimal()), CTX, withHpack); // does not throw -> the gap
+        // 2. Consequently the Vault Transit provider refuses to build with the HTTP/2 header-trace switch in force,
+        //    for an https non-loopback Vault, as it refuses HttpClient.log=headers.
+        String msg = assertThrows(ConfigException.class,
+                () -> VaultConfig.parse(new MapConfig(minimal()), CTX, withHpack)).getMessage();
+        assertTrue(msg.contains(HPACK) && msg.contains("X-Vault-Token"), msg);
 
         // Control: the covered property IS refused for the same (non-loopback https) config.
         JdkHttpClientSwitches.Sources withHttpClientLog = new JdkHttpClientSwitches.Sources() {
