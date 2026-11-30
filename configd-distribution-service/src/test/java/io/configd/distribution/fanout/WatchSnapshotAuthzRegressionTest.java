@@ -143,10 +143,14 @@ class WatchSnapshotAuthzRegressionTest {
         feed(new EdgeFrame.WatchCancel(1L));   // cancel the drain owner A mid-transfer
         driver.session().tick(clock.now());
 
-        List<EdgeFrame.WatchSnapshotBegin> begins = out.sentOfType(EdgeFrame.WatchSnapshotBegin.class);
-        assertEquals(1, begins.size());
-        assertEquals(1L, begins.get(0).watchId(),
-                "FIXED (F2): the snapshot stays tagged to drain-owner A (1), not sibling B (2)");
+        // FIXED (F2): never re-tagged to sibling B (2). And once A's cancel is processed nothing more goes out
+        // for A (W5-8), so the rest of its paused snapshot is not sent at all.
+        assertTrue(out.sentOfType(EdgeFrame.WatchSnapshotBegin.class).isEmpty(),
+                "no snapshot substream for B, which was acked TAIL, nor for A after its cancel");
+        assertTrue(out.sentOfType(EdgeFrame.WatchSnapshotChunk.class).isEmpty());
+        assertTrue(out.sentOfType(EdgeFrame.WatchSnapshotEnd.class).isEmpty());
+        assertEquals(FanOutSessionCore.SessionState.STREAMING, driver.session().state(),
+                "the drain still cut over and streams on for B");
     }
 
 

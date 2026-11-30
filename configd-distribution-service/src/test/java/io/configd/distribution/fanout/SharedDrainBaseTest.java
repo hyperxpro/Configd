@@ -214,6 +214,103 @@ class SharedDrainBaseTest {
         assertEquals(Map.of("/g0/a", "a2"), App.of(out.sent(), 1).state(), "the drain resumed for the owner");
     }
 
+
+    /**
+     * W5-7 / W6-1: a bookmark component is a position the watch holds. While a watch is owed a shard's base (here its
+     * base waits on a full transport), the coalesced WATCH_PROGRESS names no component for that shard; once the base
+     * is on the wire it does again.
+     */
+    @Test
+    void noBookmarkNamesAShardWhoseBaseIsStillOwed() {
+        setup(2, 64);
+        feed(full(1, 0));
+        shards[0].put("/g0/a", "a1");
+        sweep(); // also anchors shard 1's idle cadence
+        feed(prefix(2, "/g", EdgeFrame.WATCH_FLAG_WITH_INITIAL_SNAPSHOT)); // shard 0 owes a base, shard 1 is empty
+        clock.advance(FanOutConfig.defaults().heartbeatMs() + 1);
+        out.blockNextOffers(1); // the base's BEGIN is refused; shard 1's idle heartbeat then sends the bookmarks
+        sweep();
+        List<EdgeFrame.WatchProgress> owed = progressOf(2);
+        assertTrue(!owed.isEmpty(), "precondition: a bookmark went out while the base was owed");
+        assertTrue(out.sentOfType(EdgeFrame.WatchSnapshotEnd.class).isEmpty(), "precondition: the base is not sent");
+        for (EdgeFrame.WatchProgress p : owed) {
+            assertEquals(List.of(1), p.cursor().components().stream().map(WatchCursor.Component::gid).toList(),
+                    "a bookmark named shard 0 before its base: " + p.cursor());
+        }
+        assertEquals(List.of(0, 1), progressOf(1).get(0).cursor().components().stream()
+                .map(WatchCursor.Component::gid).toList(), "the drain owner holds both shards");
+
+        sweep(); // the base goes out
+        assertEquals(Map.of(0, 1L), App.of(out.sent(), 2).baseSeqs);
+        int before = progressOf(2).size();
+        clock.advance(FanOutConfig.defaults().heartbeatMs() + 1);
+        sweep();
+        List<EdgeFrame.WatchProgress> later = progressOf(2);
+        assertTrue(later.size() > before, "precondition: a later bookmark");
+        assertEquals(List.of(new WatchCursor.Component(0, 1L), new WatchCursor.Component(1, 0L)),
+                later.get(later.size() - 1).cursor().components(), "after its base the shard is named again");
+    }
+
+    /**
+     * W6-1 on a shared drain: a watch that joins while the shard's drain is mid catch-up (its demotion notice waits on
+     * a full transport) would be acked TAIL at the shard's latest, yet the drain then jumps to the catch-up's
+     * position and a commit in between goes only to the drain owner, inside its snapshot. The joiner is owed a base
+     * of its own instead.
+     */
+    @Test
+    void aWatchJoiningADrainMidCatchUpGetsTheCommitsTheCatchUpFoldsIn() {
+        setup(1, 4);
+        feed(full(1, 0));
+        shards[0].put("/g0/a", "a1");
+        sweep();
+        for (int i = 0; i < 10; i++) {
+            shards[0].put("/g0/n" + i, "x"); // past the ring: the drain falls behind (W6-3)
+        }
+        out.blockNextOffers(1); // the DEMOTED_TO_CATCHUP notice is refused, so the catch-up is not taken yet
+        sweep();
+        assertEquals(FanOutSessionCore.SessionState.CATCHUP, driver.session().state(), "precondition: mid catch-up");
+
+        feed(prefix(2, "/g0/", 0)); // from-now, acked TAIL at the shard's latest
+        long acked = createdOf(2).shards().get(0).latestSeq();
+        shards[0].put("/g0/late", "z"); // after the ack, before the catch-up is taken
+        for (int i = 0; i < 4; i++) {
+            sweep();
+        }
+        App w2 = App.of(out.sent(), 2);
+        assertEquals("z", w2.state().get("/g0/late"), "the commit after the watch's TAIL position " + acked
+                + " reached it (in its base or as an event): " + w2.state());
+        assertTrue(w2.duplicates.isEmpty(), w2.duplicates.toString());
+        shards[0].put("/g0/after", "y");
+        sweep();
+        assertEquals(new TreeMap<>(shards[0].state), App.of(out.sent(), 2).state(), "and it streams on");
+    }
+
+    /**
+     * RFC 02 W5-5 / W6-1 in the window between a snapshot install and the history floor it raises: a from-now watch
+     * is placed at the state the store holds, not at an unrecorded ring's 0, so it is TAIL there, gets no snapshot it
+     * did not ask for, and streams the next commit.
+     */
+    @Test
+    void aFromNowWatchInTheInstallWindowTailsFromTheStoresPosition() {
+        setup(2, 64);
+        shards[0].install("/g0/a", "a1");
+        shards[0].install("/g0/b", "b2"); // the store is at 2, the ring has recorded nothing, no floor yet
+        feed(prefix(1, "/g", 0));
+        assertEquals(List.of(new EdgeFrame.ShardMode(0, 2L, EdgeFrame.Mode.TAIL),
+                        new EdgeFrame.ShardMode(1, 0L, EdgeFrame.Mode.TAIL)), createdOf(1).shards());
+        feed(key(2, "/g0/a", 0));
+        assertEquals(List.of(new EdgeFrame.ShardMode(0, 2L, EdgeFrame.Mode.TAIL)), createdOf(2).shards(),
+                "a subsequent from-now watch names the same position");
+        shards[0].buffer.startAfter(2); // the snapshot listener runs
+        shards[0].put("/g0/a", "a3");
+        for (int i = 0; i < 3; i++) {
+            sweep();
+        }
+        assertTrue(out.sentOfType(EdgeFrame.WatchSnapshotBegin.class).isEmpty(), "no snapshot nobody asked for");
+        assertEquals(List.of("0@3"), App.of(out.sent(), 1).eventPositions);
+        assertEquals(List.of("0@3"), App.of(out.sent(), 2).eventPositions);
+    }
+
     // ---------------------------------------------------------------------------------------------------
 
     private void commit(Random rnd) {
@@ -233,6 +330,10 @@ class SharedDrainBaseTest {
 
     private void sweep() {
         driver.sweep(clock.now());
+    }
+
+    private List<EdgeFrame.WatchProgress> progressOf(long watchId) {
+        return out.sentOfType(EdgeFrame.WatchProgress.class).stream().filter(p -> p.watchId() == watchId).toList();
     }
 
     private EdgeFrame.WatchCreated createdOf(long watchId) {
@@ -299,6 +400,14 @@ class SharedDrainBaseTest {
             seq++;
             state.remove(k);
             publish(new ConfigMutation.Delete(k), snapshot.data().remove(k));
+        }
+
+        /** A snapshot install: the store moves, the ring records nothing. */
+        void install(String k, String v) {
+            seq++;
+            state.put(k, v);
+            byte[] b = v.getBytes(StandardCharsets.UTF_8);
+            snapshot = new ConfigSnapshot(snapshot.data().put(k, new VersionedValue(b, seq, 0L)), seq, 0L);
         }
 
         private void publish(ConfigMutation m, HamtMap<String, VersionedValue> data) {

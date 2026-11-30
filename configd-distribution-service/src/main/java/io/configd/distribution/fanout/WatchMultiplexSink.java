@@ -62,7 +62,10 @@ import java.util.Map;
  *                                         watch - captured once, not per-frame; the snapshot
  *                                         BYTES are pre-filtered to that watch's target by
  *                                         FilteringReplaySource; every other watch owed a base gets
- *                                         its own from flushBases, tagged with its id)
+ *                                         its own from flushBases, tagged with its id); accepted and
+ *                                         not sent once the owner is canceled (W5-8) or when it does
+ *                                         not cover this shard (W2-8), so the core still cuts over
+ *                                         and every live watch on the shard gets its own base)
  *   ERROR_CLOSE(DEMOTED_TO_CATCHUP)    -&gt; passthrough (the connection-level demotion notice the
  *                                         core offers; a driver MUST tolerate it)
  *   close(code, msg)                   -&gt; per live watch: WATCH_CANCELED(watchId, code, -, msg)
@@ -70,12 +73,12 @@ import java.util.Map;
  *                                         GAP_UNRECOVERABLE, as a per-watch terminal),
  *                                         then delegate.close
  * </pre>
- * The per-watch terminals that originate in the <b>router</b> - {@code NOT_AUTHORIZED} rejects,
- * the coalesced {@code WATCH_CREATED}, and the coalesced {@code WATCH_PROGRESS} - are NOT produced
- * here; the driver emits them directly via {@link #offerWatchFrame(EdgeFrame)} (which bypasses
- * translation). So are a full_chain_verify watch's signed statements that span shards or are not
- * driven by a core's output: the W8-4d coverage statement (right after {@code WATCH_CREATED}) and the
- * W8-4c signed progress.
+ * The per-watch frames that originate in the <b>router</b> - {@code WATCH_CREATED}, every
+ * {@code WATCH_CANCELED} reject, cancel ack and revocation, and the coalesced {@code WATCH_PROGRESS} -
+ * are NOT produced here; the driver emits them itself, its control frames ahead of every data frame
+ * (this sink's delegate is the driver's data lane). So are a full_chain_verify watch's signed
+ * statements that span shards or are not driven by a core's output: the W8-4d coverage statement
+ * (right after {@code WATCH_CREATED}) and the W8-4c signed progress.
  *
  * <h2>Shared-drain boundary</h2>
  * All watches on a connection share the per-shard core drains, <b>one</b> cursor per shard, and
@@ -138,9 +141,8 @@ final class WatchMultiplexSink implements TransportSink {
      * frame from this shard is tagged with. Captured ONCE when the drain starts, NOT re-evaluated
      * per frame: a snapshot transfer pauses across ticks on backpressure, and if the owner cancels
      * mid-transfer, a per-frame re-pick would flip to a sibling that was acked {@code TAIL} -
-     * mis-attributing the snapshot to a watch promised none. Tagging the fixed owner
-     * means a snapshot to a since-canceled owner is simply discarded by the client (its watch is
-     * gone), never mis-delivered to a live sibling.
+     * mis-attributing the snapshot to a watch promised none. Once the fixed owner is canceled, the
+     * rest of its snapshot is not sent at all (W5-8), never mis-delivered to a live sibling.
      */
     private long snapshotOwnerWatchId = WatchRegistry.NO_WATCH;
 
@@ -161,6 +163,16 @@ final class WatchMultiplexSink implements TransportSink {
      * entry goes once the drain passes it.
      */
     private final Map<Long, Long> baseFloors = new HashMap<>();
+
+    /**
+     * Session-thread-only: watches acked {@code TAIL} at a position while this shard's drain was mid catch-up. The
+     * drain resumes from the catch-up's position, so a watch whose position is below it would miss the commits in
+     * between; it is owed a base when the catch-up ends there ({@link #endCatchUp}).
+     */
+    private final List<Joiner> midCatchUpJoiners = new ArrayList<>();
+
+    private record Joiner(WatchRegistry.WatchEntry entry, long position) {
+    }
 
     /** One watch's base of this shard: taken lazily at the head of the queue, then sent in bounded chunks. */
     private static final class OwedBase {
@@ -224,6 +236,17 @@ final class WatchMultiplexSink implements TransportSink {
 
     boolean basesOwed() {
         return !owedBases.isEmpty();
+    }
+
+    /** Records a watch acked {@code TAIL} at {@code position} while this shard's drain is mid catch-up. */
+    void joinedMidCatchUp(WatchRegistry.WatchEntry entry, long position) {
+        midCatchUpJoiners.add(new Joiner(entry, position));
+    }
+
+    /** Whether {@code watchId} is owed a base of this shard that is not fully on the wire yet. */
+    boolean owesBase(long watchId) {
+        Long floor = baseFloors.get(watchId);
+        return floor != null && floor == Long.MAX_VALUE;
     }
 
     /** What one {@link #flushBases} pass did. */
@@ -309,16 +332,6 @@ final class WatchMultiplexSink implements TransportSink {
         this.topologyEpoch = topologyEpoch;
     }
 
-    /**
-     * Emits a router-originated {@code WATCH_*} frame (a {@code WATCH_CREATED} ack for a
-     * subsequent watch, or a {@code WATCH_CANCELED} reject/cancel) straight to the transport,
-     * bypassing translation. These are already client-facing watch frames; translation only
-     * applies to the core's connection-level output.
-     */
-    boolean offerWatchFrame(EdgeFrame frame) {
-        return delegate.offer(frame);
-    }
-
 
     @Override
     public boolean offer(EdgeFrame frame) {
@@ -348,12 +361,11 @@ final class WatchMultiplexSink implements TransportSink {
             case EdgeFrame.SubscribeOk ok -> translateSubscribeOk(ok);
             case EdgeFrame.Notify n -> translateNotify(n);
             case EdgeFrame.Heartbeat hb -> coordinator.onIdleProgress(hb.serverNowMillis());
-            case EdgeFrame.SnapshotBegin sb -> delegate.offer(new EdgeFrame.WatchSnapshotBegin(
+            case EdgeFrame.SnapshotBegin sb -> !ownerServedHere() || delegate.offer(new EdgeFrame.WatchSnapshotBegin(
                     snapshotOwnerWatchId, gid, sb.snapshotSeq(), sb.chunkCount(), sb.totalBytes()));
-            case EdgeFrame.SnapshotChunk sc -> delegate.offer(new EdgeFrame.WatchSnapshotChunk(
+            case EdgeFrame.SnapshotChunk sc -> !ownerServedHere() || delegate.offer(new EdgeFrame.WatchSnapshotChunk(
                     snapshotOwnerWatchId, gid, sc.index(), sc.bytes()));
-            case EdgeFrame.SnapshotEnd se -> delegate.offer(new EdgeFrame.WatchSnapshotEnd(
-                    snapshotOwnerWatchId, gid, se.snapshotSeq()));
+            case EdgeFrame.SnapshotEnd se -> endCatchUp(se);
             // The only ErrorClose the core OFFERS is the non-fatal DEMOTED_TO_CATCHUP notice
             // (terminal closes go via close()). Forward it verbatim - a driver MUST tolerate
             // the connection-level demotion; the WATCH_SNAPSHOT_* catch-up follows.
@@ -362,6 +374,39 @@ final class WatchMultiplexSink implements TransportSink {
             // forwards verbatim rather than being dropped.
             default -> delegate.offer(frame);
         };
+    }
+
+    /**
+     * Whether the drain owner is still a live watch covering this shard. If not, the core's catch-up has no watch to
+     * go to: the owner was canceled (W5-8: nothing more for it), or it never covered this shard (W2-8: a KEY owner on
+     * another shard); every live watch that covers the shard is owed its own base instead.
+     */
+    private boolean ownerServedHere() {
+        WatchRegistry.WatchEntry owner = registry.get(snapshotOwnerWatchId);
+        if (owner == null) {
+            return false;
+        }
+        for (int g : owner.coveredGids()) {
+            if (g == gid) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** The catch-up's END: the core cuts over to its position once this is accepted. */
+    private boolean endCatchUp(EdgeFrame.SnapshotEnd se) {
+        if (ownerServedHere() && !delegate.offer(new EdgeFrame.WatchSnapshotEnd(snapshotOwnerWatchId, gid,
+                se.snapshotSeq()))) {
+            return false;
+        }
+        for (Joiner j : midCatchUpJoiners) {
+            if (registry.get(j.entry().watchId()) == j.entry() && se.snapshotSeq() > j.position()) {
+                oweBase(j.entry());
+            }
+        }
+        midCatchUpJoiners.clear();
+        return true;
     }
 
     private boolean translateSubscribeOk(EdgeFrame.SubscribeOk ok) {
