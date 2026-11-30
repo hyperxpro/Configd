@@ -65,7 +65,9 @@ import java.util.Map;
  *                                         its own from flushBases, tagged with its id); accepted and
  *                                         not sent once the owner is canceled (W5-8) or when it does
  *                                         not cover this shard (W2-8), so the core still cuts over
- *                                         and every live watch on the shard gets its own base)
+ *                                         and every live watch on the shard gets its own base; such
+ *                                         a cutover is no data the client could ack, so it does not
+ *                                         count toward the core's ack lag)
  *   ERROR_CLOSE(DEMOTED_TO_CATCHUP)    -&gt; passthrough (the connection-level demotion notice the
  *                                         core offers; a driver MUST tolerate it)
  *   close(code, msg)                   -&gt; per live watch: WATCH_CANCELED(watchId, code, -, msg)
@@ -145,6 +147,9 @@ final class WatchMultiplexSink implements TransportSink {
      * rest of its snapshot is not sent at all (W5-8), never mis-delivered to a live sibling.
      */
     private long snapshotOwnerWatchId = WatchRegistry.NO_WATCH;
+
+    /** Session-thread-only: whether the last catch-up END this sink accepted from its core went to the drain owner. */
+    private boolean lastCatchUpServed = true;
 
     /** Session-thread-only close-once guard (the core closes at most once; defensive). */
     private boolean closed;
@@ -236,6 +241,14 @@ final class WatchMultiplexSink implements TransportSink {
 
     boolean basesOwed() {
         return !owedBases.isEmpty();
+    }
+
+    /**
+     * Whether the core's last catch-up went to a watch: false when it was accepted and not sent because its drain
+     * owner is gone or does not cover this shard. True on a legacy connection, whose catch-ups pass through.
+     */
+    boolean lastCatchUpServed() {
+        return lastCatchUpServed;
     }
 
     /** Records a watch acked {@code TAIL} at {@code position} while this shard's drain is mid catch-up. */
@@ -396,10 +409,12 @@ final class WatchMultiplexSink implements TransportSink {
 
     /** The catch-up's END: the core cuts over to its position once this is accepted. */
     private boolean endCatchUp(EdgeFrame.SnapshotEnd se) {
-        if (ownerServedHere() && !delegate.offer(new EdgeFrame.WatchSnapshotEnd(snapshotOwnerWatchId, gid,
+        boolean served = ownerServedHere();
+        if (served && !delegate.offer(new EdgeFrame.WatchSnapshotEnd(snapshotOwnerWatchId, gid,
                 se.snapshotSeq()))) {
             return false;
         }
+        lastCatchUpServed = served;
         for (Joiner j : midCatchUpJoiners) {
             if (registry.get(j.entry().watchId()) == j.entry() && se.snapshotSeq() > j.position()) {
                 oweBase(j.entry());
