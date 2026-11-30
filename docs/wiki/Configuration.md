@@ -247,7 +247,7 @@ construction. Use `errors,requests` instead, and treat any log already written w
 a credential (rotate the token or secret id).
 
 **JVM-wide TLS and logging switches (all three KMS providers).** Several JVM-wide settings can weaken every HTTP
-client in the process. The providers neutralise each one, or refuse to run:
+client in the process, or print what it sends. The providers neutralise each one, or refuse to run:
 
 - `-Djdk.internal.httpclient.disableHostnameVerification` (set empty or to `true`) turns off TLS hostname
   verification for every `java.net.http.HttpClient` that does not set it itself. The Vault Transit and Azure Key
@@ -259,11 +259,23 @@ client in the process. The providers neutralise each one, or refuse to run:
   request header unredacted: the `X-Vault-Token`, an `Authorization` bearer token, the managed-identity header.
   The Vault Transit and Azure Key Vault providers **refuse to build** while it names such a category, unless every
   endpoint is a literal loopback host. On loopback, the Vault provider logs a WARNING instead.
-- The JDK reads both switches **once**, from the system property or `${java.home}/conf/net.properties`. A provider
-  therefore treats a switch as in force if the JVM's launch arguments (`-D`), the live property or `net.properties`
-  say so. A switch given at launch and cleared later still counts. A switch set programmatically and cleared before
-  the provider is built cannot be seen without reflection into the JDK. For hostname verification the pin makes that
-  irrelevant; for header logging it is a residual.
+- `-Djdk.internal.httpclient.hpack.log.level=NORMAL` (or `EXTRA`) prints every HTTP/2 header as it is encoded,
+  values included. Both providers pin their clients to **HTTP/1.1**, so the trace never sees their headers, and refuse
+  to build under it all the same, as for `HttpClient.log`.
+- `-Djavax.net.debug` set empty, or naming `all` or `plaintext` (for example `ssl:record:plaintext`), makes JSSE
+  hex-dump the plaintext of every TLS record, for every TLS client in the JVM: bearer tokens, the `X-Vault-Token`,
+  the SigV4 signature, an STS session token and the custody material. All three providers **refuse to build** under
+  it unless their endpoint is a literal loopback host. `ssl`, `ssl:handshake`, `ssl:record` and `packet` (records
+  after encryption) dump no plaintext and are accepted.
+- `-Dsun.net.http.captureRules` (or the same key in `net.properties`) makes `HttpURLConnection` copy matching
+  exchanges to files above TLS, so https traffic is captured in plaintext. The AWS KMS provider, whose transport is
+  `HttpURLConnection`, **refuses to build** under it unless its configured endpoint is a literal loopback host.
+- The JDK reads each of these switches **once**: from the system property, and for the `java.net.http` switches and
+  the capture rules also from `${java.home}/conf/net.properties`. A provider therefore treats a switch as in force if
+  the JVM's launch arguments (`-D`), the live property or (where the JDK reads it) `net.properties` say so. A switch
+  given at launch and cleared later still counts. A switch set programmatically and cleared before the provider is
+  built cannot be seen without reflection into the JDK. For hostname verification and the HTTP/2 trace the pins make
+  that irrelevant; for the other logging switches it is a residual.
 - `SSLContext.setDefault`: any code in the JVM can install a trust-all default context. No provider uses
   `SSLContext.getDefault()`. Without `tls.ca.file`, each builds its own context from the JDK's default trust anchors
   (`cacerts`, or `javax.net.ssl.trustStore`, which are still honoured). With it, each trusts exactly that file.
@@ -271,6 +283,13 @@ client in the process. The providers neutralise each one, or refuse to run:
   the programmatic `HttpsURLConnection.setDefaultHostnameVerifier` (a permissive default verifier is consulted
   whenever a certificate does not match the host) and `setDefaultSSLSocketFactory`. The AWS provider pins, on every
   connection, a verifier that accepts nothing beyond the standard check, and its own TLS context.
+- Logger levels: at DEBUG the AWS SDK's SigV4 signer logs the canonical request, which carries the signed
+  `x-amz-security-token` (an STS session token), and at FINE the JDK's `sun.net.www.protocol.http.HttpURLConnection`
+  logs every request header. The AWS KMS provider switches both loggers to OFF on every operation (the SDK's
+  `software.amazon.awssdk` tree, including children given a level of their own, and the JDK logger), and refuses an
+  operation if a `System.LoggerFinder` other than java.util.logging still has that JDK logger enabled. Both are
+  JVM-wide: another copy of the AWS SDK in the JVM, and every other `HttpURLConnection` user's FINE header trace,
+  are silenced too. The Azure provider silences its (relocated) SDK loggers the same way.
 
 Failure messages from this provider carry the request path, the HTTP status and a fixed explanation
 only; Vault's response body is never quoted, because a proxy in the path can echo the request (and
@@ -324,6 +343,17 @@ key sits in Configd's configuration. The web-identity step's STS call uses the p
 it honours the same deadline, proxy and endpoint rules (an `AWS_ENDPOINT_URL_STS` for a regional or VPC STS endpoint is validated as above).
 A profile that itself assumes a role or uses SSO builds its STS/SSO client through the SDK defaults, which do
 honour JVM proxy settings; use IRSA or a role-bearing runtime instead.
+
+The container and instance-metadata steps are fetched by the SDK on its own `HttpURLConnection`, which takes the
+JVM-wide default TLS socket factory and hostname verifier. Any code in the JVM can replace those with trust-all ones
+(`HttpsURLConnection.setDefaultSSLSocketFactory`, `setDefaultHostnameVerifier`, `SSLContext.setDefault`). The SDK
+offers no way to give those steps the provider's pinned trust, and a replaced default socket factory cannot be
+detected: the JDK hands out a fresh factory object on every call. So an **https** container endpoint
+(`AWS_CONTAINER_CREDENTIALS_FULL_URI` / `aws.containerCredentialsFullUri`) or instance-metadata endpoint
+(`AWS_EC2_METADATA_SERVICE_ENDPOINT` / `aws.ec2MetadataServiceEndpoint` / the profile's
+`ec2_metadata_service_endpoint`) is **refused**, each resolved in the SDK's order. The plain-http link-local endpoints
+carry no TLS for a default to weaken, and are accepted: `169.254.170.2` (ECS), `169.254.170.23` and `fd00:ec2::23`
+(EKS Pod Identity), and `169.254.169.254` and `fd00:ec2::254` (EC2 instance metadata).
 
 **Least-privilege IAM.** The node's principal needs exactly `kms:Encrypt` and `kms:Decrypt` on the one key
 (no `kms:DescribeKey`, no `kms:GenerateDataKey`). Pin the EncryptionContext so the role can only seal and
@@ -381,6 +411,7 @@ Every key is lowercase and dotted, so each one is settable from the environment 
 | Suffix | Environment variable | Default | Meaning |
 |---|---|---|---|
 | `.key.id` | `CONFIGD_KMS_AZURE_KEY_ID` | required | Key Vault **key** identifier, `https://<vault>.vault.azure.net/keys/<name>[/<version>]`. RSA (`RSA` or `RSA-HSM`, 2048-4096 bits) with `wrapKey`, `unwrapKey` and `sign` in its key operations (for example `az keyvault key create --kty RSA --size 3072 --ops wrapKey unwrapKey sign verify`). A `/secrets/` identifier and a Managed HSM (`*.managedhsm.*`) are refused |
+| `.key.versions` | `CONFIGD_KMS_AZURE_KEY_VERSIONS` | required with an unversioned `.key.id` | Comma-separated key versions (32 hex digits each) a carrier may name, in addition to the version a versioned `.key.id` names. Unseal refuses a carrier under any other version before any request; an unversioned `.key.id` seals under the current version only if it is listed. See *Key versions* |
 | `.aad.context` | `CONFIGD_KMS_AZURE_AAD_CONTEXT` | boot key id | Associated data bound into every seal; a different value cannot unseal. The default is the id the server boots with (the signing-key id), which nodes sharing one signing key have in common: set it per node for a per-node binding |
 | `.timeout.ms` | `CONFIGD_KMS_AZURE_TIMEOUT_MS` | `15000` | End-to-end deadline for each provider operation: the token exchange plus every Key Vault request, retries included; max `300000` |
 | `.attempt.timeout.ms` | `CONFIGD_KMS_AZURE_ATTEMPT_TIMEOUT_MS` | half of `.timeout.ms` | Per-attempt connect, response and read timeout, so a stalled attempt leaves budget for a retry; at most `.timeout.ms` |
@@ -407,9 +438,11 @@ also carries a Key Vault **PS256 signature** (RSASSA-PSS, SHA-256), made at seal
 version. The signature covers a domain-separated SHA-256 digest of the whole carrier before the signature and of
 `.aad.context`. Unseal fetches that exact version's public key from Key Vault over the authenticated TLS channel and
 verifies the signature **before anything is unwrapped**. A carrier that was forged, altered, spliced, or copied from a
-node with another context is refused, and no `unwrapKey` is sent for it. The trust boundary is `keys/sign`: a principal
-Key Vault allows to sign with the custody key can mint a carrier a node accepts, so grant it to the custody identities
-only. The custody key signs as well as wraps, rather than a second key doing the signing, so the one object whose RBAC
+node with another context is refused, and no `unwrapKey` is sent for it. The signature proves that a holder of the
+private half of the version the carrier names sealed it, so the trust boundary is twofold: `keys/sign` on a **listed**
+version (a principal Key Vault allows to sign with it can mint a carrier a node accepts), and the list itself, in
+Configd's configuration (see *Key versions*: a principal allowed to import a version holds its private half without
+ever calling `sign`). The custody key signs as well as wraps, rather than a second key doing the signing, so the one object whose RBAC
 gates unwrap also gates minting, and one version rotation moves both. RSA-OAEP decryption and RSA-PSS signing, with
 Key Vault applying the padding, are not oracles for each other, but sharing the key departs from the single-purpose-key
 guidance in NIST SP 800-57.
@@ -423,19 +456,38 @@ base64url) and the JCA's `SecretKeySpec` stay on the heap until garbage collecti
 every JVM key handle (see `RootKey`): it defends dumps of a stopped process, not a reader of a running node's memory.
 
 **Key versions.** The carrier records the **versioned** key identifier (`kid`) Key Vault reports for the wrap, and
-unseal names exactly that version and checks that Key Vault reports it back. With an unversioned `.key.id`, each seal
-first reads the key's current version (`keys/get`) and wraps under it; with a versioned `.key.id` it wraps under that
-version. Every unseal reads that version's public key (`keys/get`) to verify the carrier's signature. A carrier sealed
-under another key or vault than `.key.id` is refused before any request, by design.
+unseal names exactly that version and checks that Key Vault reports it back. A node accepts only the versions its
+configuration lists: the version a versioned `.key.id` names, plus every version in `.key.versions`. An unversioned
+`.key.id` therefore needs `.key.versions`, and the boot fails without it. A carrier under an unlisted version is
+refused before any request. The reason is key import (`keys/import`, BYOK): whoever imports a version chose its key
+pair, so they hold its private half, sign a carrier locally and never call Key Vault's `sign`. Key Vault reports nothing
+that tells an imported version from a generated one, so the version must be pinned somewhere a planted carrier cannot
+reach, and that is the configuration, not the data directory. Never list a version whose private half exists outside
+Key Vault: an imported one, or an exportable one with a release policy.
+
+With an unversioned `.key.id`, each seal reads the key's current version (`keys/get`) and wraps under it only if it is
+listed; otherwise the seal fails, naming the version. That failure is also the signal for a version nobody added on
+purpose. With a versioned `.key.id`, each seal wraps under that version. Every unseal reads its version's public key
+(`keys/get`) to verify the carrier's signature. A carrier sealed under another key or vault than `.key.id` is refused
+before any request, by design.
 
 **Rotation, and the version-disable hazard.** Rotating the key (manually or by a rotation policy) adds a version.
-Existing carriers keep unsealing with the version that sealed them; nodes provisioned afterwards seal under the new
-current version; the keyring term stays `1`. Configd has no online re-seal: a node's carrier names its sealing version
-for as long as that node's data lives. **Disabling or purging an old version therefore breaks every carrier sealed
-under it**, and those nodes refuse to boot (fail closed, HTTP 403 or 404 from `unwrapKey`) until the version is
-enabled again. Keep every version that any carrier names enabled (each carrier's `azureKeyId` context entry and its
-`KeyId` reference say which). Turn on soft delete and purge protection on the vault: a purged key cannot be recovered,
-and neither can the data it custodies.
+The procedure:
+1. Rotate the key in Key Vault, then read the new version (`az keyvault key show --name <key> --vault-name <vault>
+   --query key.kid`).
+2. Add the new version to `.key.versions` on every node, keeping every version any carrier still names. With a
+   versioned `.key.id`, move the old version into `.key.versions` and set `.key.id` to the new one instead.
+3. From then on, nodes provisioned seal under the new version. Until step 2, provisioning a node fails closed and
+   names the unlisted version; nodes already running are unaffected.
+
+A rotation policy that rotates on its own therefore needs step 2 each time before the next node is provisioned.
+Existing carriers keep unsealing with the version that sealed them, and the keyring term stays `1`. Configd has no
+online re-seal: a node's carrier names its sealing version for as long as that node's data lives. **Disabling or
+purging an old version, or dropping it from the list, therefore breaks every carrier sealed under it**, and those nodes
+refuse to boot (fail closed, HTTP 403 or 404 from Key Vault, or the unlisted-version refusal) until the version is
+enabled and listed again. Keep every version that any carrier names enabled and listed (each carrier's `azureKeyId`
+context entry and its `KeyId` reference say which). Turn on soft delete and purge protection on the vault: a purged
+key cannot be recovered, and neither can the data it custodies.
 
 **Credentials** come from an explicit chain: **workload identity**, then **managed identity**. Not
 `DefaultAzureCredential`, which also tries the environment's client secret or certificate, the shared token cache and
@@ -483,8 +535,11 @@ role is exactly that. **Key Vault Crypto Service Encryption User** (`e147488a-f6
 suffices. **Key Vault Crypto User** (`12338af0-0e69-4776-bea7-57ae8d297424`) covers it but adds encrypt, decrypt,
 verify, update and backup
 ([Microsoft Learn](https://learn.microsoft.com/en-us/azure/role-based-access-control/built-in-roles/security#key-vault-crypto-user)).
-Prefer a custom role with the four data actions above, scoped to the key, not the vault. Because `keys/sign` on this key
-is what authorises a carrier, no other principal should hold it, or any role that includes it, on this key.
+Prefer a custom role with the four data actions above, scoped to the key, not the vault. Because `keys/sign` on a listed
+version is what authorises a carrier, no other principal should hold it, or any role that includes it, on this key.
+`keys/import` and `keys/create` no longer let anyone mint a carrier, because a version they add is not listed. They can
+still deny service: provisioning refuses a current version nobody listed. Who may change Configd's configuration
+(`.key.versions`) is part of the boundary too.
 
 **Failure messages** carry the operation (getKey, wrapKey, unwrapKey or sign), the HTTP status, Key Vault's error code and
 inner code only if they are ones Key Vault uses (`Forbidden/ForbiddenByRbac`, `KeyNotFound`, `BadParameter`,
@@ -511,7 +566,8 @@ is contacted.
 secret the carrier unseals to. That is how a boot recovers from a crash between sealing and minting. A carrier planted
 on such a node therefore decides the keys its keyring is minted under, so a carrier must be impossible to forge
 without the custodian:
-- an Azure Key Vault carrier carries a signature only the custody key's `keys/sign` holders can make;
+- an Azure Key Vault carrier carries a signature only `keys/sign` holders on a version the configuration lists can
+  make;
 - Vault Transit and AWS KMS carriers are ciphertexts only `transit/encrypt` or `kms:Encrypt` on the node's key can
   produce.
 
