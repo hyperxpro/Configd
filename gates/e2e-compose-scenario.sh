@@ -52,6 +52,7 @@ LADDER_DEGRADED_BUDGET=60
 LADDER_DISCONNECTED_BUDGET=90
 CONVERGE_BUDGET=180
 QUIESCE_BUDGET=240
+LINEARIZABLE_READ_BUDGET=30           # per audited key, across leader churn
 
 KEYSPACE=40                          # e2e/k0..k39, cycled by the writer
 PASS_COUNT=0
@@ -61,7 +62,13 @@ SCRATCH="$(mktemp -d /tmp/configd-e2e.XXXXXX)"
 
 log()  { echo "[e2e $(date +%H:%M:%S)] $*"; }
 pass() { PASS_COUNT=$((PASS_COUNT + 1)); echo "  PASS[$PASS_COUNT]: $*"; }
-fail() { echo "E2E FAIL: $*" >&2; cleanup; exit 1; }
+fail() { echo "E2E FAIL: $*" >&2; dump_logs; cleanup; exit 1; }
+
+# The containers' own logs, so a failed run can be diagnosed from the gate log alone.
+dump_logs() {
+    echo "---- container logs (last 200 lines each) ----" >&2
+    "${COMPOSE[@]}" --profile bootstrap logs --no-color --timestamps --tail 200 >&2 2>&1 || true
+}
 
 cleanup() {
     # Targeted waits ONLY: a bare `wait` blocks on EVERY background job — with the
@@ -429,13 +436,26 @@ AUDIT_KEYS=(e2e/marker-p1 e2e/marker-p2 e2e/marker-p3 e2e/marker-p4 e2e/fence)
 for i in $(seq 0 $((KEYSPACE - 1))); do AUDIT_KEYS+=("e2e/k$i"); done
 MISMATCH=0
 AUDITED=0
+REFUSED=""                           # every non-200/404 answer, as code@node, for the log
 for key in "${AUDIT_KEYS[@]}"; do
-    # ONE request for body + code: two separate curls could silently
-    # key-skip on a transient non-200 between them; combined fetch closes the race.
-    resp=$(curl -s --max-time 5 --cacert "$CACERT" -w $'\n%{http_code}' \
-        "$(api "$L")/v1/config/$key?consistency=linearizable") || continue
-    code=${resp##*$'\n'}
-    truth=${resp%$'\n'*}
+    # A refused linearizable read (503: not leader, or leadership not confirmed in time) is retried at the
+    # current leader, like every write here. A node that still answers writes as leader but refuses reads
+    # for longer than LINEARIZABLE_READ_BUDGET is a failure, not churn.
+    read_deadline=$((SECONDS + LINEARIZABLE_READ_BUDGET))
+    while :; do
+        # ONE request for body + code: two separate curls could silently
+        # key-skip on a transient non-200 between them; combined fetch closes the race.
+        resp=$(curl -s --max-time 5 --cacert "$CACERT" -w $'\n%{http_code}' \
+            "$(api "$L")/v1/config/$key?consistency=linearizable")
+        code=${resp##*$'\n'}
+        truth=${resp%$'\n'*}
+        if [ "$code" = "200" ] || [ "$code" = "404" ]; then break; fi
+        REFUSED="$REFUSED ${code:-none}@cp$L"
+        [ $SECONDS -lt $read_deadline ] || fail "linearizable read of $key refused for ${LINEARIZABLE_READ_BUDGET}s \
+(answers:$REFUSED)"
+        sleep 0.2
+        L=$(resolve_leader) || fail "no leader for the linearizable audit (answers:$REFUSED)"
+    done
     # a key the cycling writer never reached is absent everywhere — skip 404 bodies
     [ "$code" = "200" ] || continue
     AUDITED=$((AUDITED + 1))
@@ -451,6 +471,10 @@ done
 # Non-vacuity floor: the markers + fence alone are 5 keys; an audit
 # that compared fewer keys than that silently audited nothing.
 [ "$AUDITED" -ge 5 ] || fail "byte-equal audit compared only $AUDITED keys (>= 5 required — vacuous audit)"
+if [ -n "$REFUSED" ]; then
+    log "linearizable reads refused and retried during the audit:$REFUSED"
+    dump_logs
+fi
 pass "byte-equal audit: $AUDITED keys identical on all 4 edges vs the leader (linearizable)"
 
 echo
