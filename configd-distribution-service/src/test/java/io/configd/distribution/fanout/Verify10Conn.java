@@ -91,7 +91,17 @@ final class Verify10Conn {
                 (code, msg) -> {
                     teardowns.add(code);
                     teardownMessages.add(msg);
-                }, (p, r, t) -> true);
+                }, new WatchAuthorizer() {
+                    @Override
+                    public boolean authorizeWatch(String principal, java.util.Set<String> roles, WatchTarget target) {
+                        return true;
+                    }
+
+                    @Override
+                    public boolean authorizeSubscribe(String principal, java.util.Set<String> roles) {
+                        return true; // the legacy whole-store feed an edge node hydrates with
+                    }
+                });
     }
 
     /** Puts {@code n} keys of {@code valueBytes} each into shard {@code g}'s store at {@code seq}, ring floored there. */
@@ -111,6 +121,11 @@ final class Verify10Conn {
         feed(new EdgeFrame.WatchCreate(watchId, 0, kind, bytes(prefix), WatchCursor.fromNow(),
                 initial ? EdgeFrame.WATCH_FLAG_WITH_INITIAL_SNAPSHOT : 0));
         held.putIfAbsent(watchId, new HashMap<>());
+    }
+
+    /** A legacy whole-store SUBSCRIBE at cursor 0: an edge node hydrating ({@code EdgeStreamClient}). */
+    void subscribeLegacy() {
+        feed(new EdgeFrame.Subscribe(true, List.of(), 0L, -1L, "edge-1"));
     }
 
     void feed(EdgeFrame frame) {
