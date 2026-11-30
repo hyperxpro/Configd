@@ -249,8 +249,13 @@ public final class FanOutSessionCore {
                 : null;
         metrics.onFilterActive(filterActive);
 
-        long latest = source.latestSeq();
-        EdgeFrame.Mode mode = decideMode(cursor, latest);
+        long ringLatest = source.latestSeq();
+        // A buffer with nothing recorded and no history floor cannot say the shard is empty: a snapshot install moves
+        // the store before the state machine's listener raises the floor (RFC 02 W6-1), and a TAIL at 0 in that window
+        // is read as the shard's empty base (W5-10a). The store says what the shard holds.
+        boolean storeOnly = ringLatest < 0;
+        long latest = storeOnly ? storeSeqOrUnknown() : ringLatest;
+        EdgeFrame.Mode mode = decideMode(cursor, latest, storeOnly);
 
         // horizonDistance = cursor - (oldest - 1): >= 0 means the cursor is at or above the
         // replay-horizon edge (tail-recoverable); < 0 means it is beyond it. An empty ring's edge is
@@ -272,9 +277,26 @@ public final class FanOutSessionCore {
         }
     }
 
-    private EdgeFrame.Mode decideMode(long cursor, long latest) {
+    /** The replay source's position, or -1 when it holds nothing or cannot be read (the empty-shard answer). */
+    private long storeSeqOrUnknown() {
+        try {
+            long seq = replaySource.replayFromSnapshot().seq();
+            return seq > 0 ? seq : -1L;
+        } catch (RuntimeException e) {
+            return -1L;
+        }
+    }
+
+    /**
+     * @param storeOnly the buffer has recorded nothing, so {@code latest} is the store's position: only the store holds
+     *                  the commits up to it, and the buffer cannot serve a cursor below it
+     */
+    private EdgeFrame.Mode decideMode(long cursor, long latest, boolean storeOnly) {
         if (latest < 0) {
             return snapshotFirstRequired ? EdgeFrame.Mode.SNAPSHOT_FIRST : EdgeFrame.Mode.TAIL;
+        }
+        if (storeOnly && cursor < latest) {
+            return EdgeFrame.Mode.SNAPSHOT_FIRST;
         }
         Result probe = source.readSince(cursor);
         if (probe.isGap()) {
