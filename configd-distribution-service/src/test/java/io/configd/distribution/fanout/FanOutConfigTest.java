@@ -18,6 +18,16 @@ class FanOutConfigTest {
         assertEquals(250L, c.heartbeatMs());
         assertEquals(5L, c.idlePollMs());
         assertEquals(1_048_576, c.snapshotChunkBytes());
+        assertEquals(10_000L, c.catchUpAckDeadlineMs());
+    }
+
+    @Test
+    void theCatchUpAckDeadlineIsPositiveAndSurvivesTheOtherWithers() {
+        assertThrows(IllegalArgumentException.class, () -> FanOutConfig.defaults().withCatchUpAckDeadlineMs(0L));
+        assertEquals(1L, FanOutConfig.defaults().withCatchUpAckDeadlineMs(1L).catchUpAckDeadlineMs());
+        FanOutConfig c = FanOutConfig.defaults().withCatchUpAckDeadlineMs(25L)
+                .withServerSidePrefixFilter(true, java.util.Set.of("/s/")).withAllowPartialShardView(true);
+        assertEquals(25L, c.catchUpAckDeadlineMs());
     }
 
     @Test

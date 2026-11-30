@@ -11,7 +11,11 @@ package io.configd.distribution.fanout;
  * @param demoteLimit          distress demotions ({@code ack_lag} / {@code queue_overflow} /
  *                             {@code transport_block}) within {@code demoteWindowMs} that
  *                             trip QUARANTINED ({@code edge.fanout.policy.demoteLimit},
- *                             default 3; metric {@code edge_fanout_quarantines_total})
+ *                             default 3; metric {@code edge_fanout_quarantines_total}). An
+ *                             {@code ack_lag} demotion of a catch-up the client has not
+ *                             acknowledged comes only after its acknowledgement deadline
+ *                             ({@code FanOutConfig.catchUpAckDeadlineMs}, 10 s by default), so
+ *                             a client is not demoted for a snapshot it is still receiving
  * @param gapDemoteLimit       GAP demotions within {@code demoteWindowMs} that trip
  *                             QUARANTINED ({@code edge.fanout.policy.gapDemoteLimit},
  *                             default 10). Deliberately higher than {@code demoteLimit}:
