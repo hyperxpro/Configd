@@ -111,6 +111,16 @@ final class FakeAwsKms implements AutoCloseable {
         secrets.put(accessKeyId, secretAccessKey);
     }
 
+    /**
+     * Session credentials: every request signed with {@code accessKeyId} must also carry {@code sessionToken} in
+     * {@code X-Amz-Security-Token}, or it is refused as an unknown client. A test that checks the token never reaches
+     * a log can then also prove that the token was really sent.
+     */
+    void credentials(String accessKeyId, String secretAccessKey, String sessionToken) {
+        secrets.put(accessKeyId, secretAccessKey);
+        sessionTokens.put(accessKeyId, sessionToken);
+    }
+
     /** Lets STS exchange {@code token} (an IRSA projected token) for fresh session credentials. */
     void webIdentityToken(String roleArn, String token) {
         webIdentityTokens.put(token, roleArn);

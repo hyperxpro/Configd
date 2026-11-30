@@ -9,13 +9,20 @@ import org.junit.jupiter.api.Test;
 
 import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.core.SdkBytes;
+import software.amazon.awssdk.http.urlconnection.UrlConnectionHttpClient;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.kms.KmsClient;
+import software.amazon.awssdk.services.kms.model.EncryptionAlgorithmSpec;
 
 import java.io.IOException;
 import java.security.SecureRandom;
-import java.time.Duration;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.logging.Handler;
 import java.util.logging.Level;
@@ -24,6 +31,7 @@ import java.util.logging.LogRecord;
 import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * From the independent review (round 2), inverted once fixed. With java.util.logging turned up to FINE/ALL (the
@@ -37,6 +45,18 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
  * </ul>
  * The provider now switches both off for every operation ({@code AwsSdkLogging}), so neither writes the token,
  * however the logging was configured before the operation.
+ *
+ * <h2>Why the test carries its own positive control</h2>
+ * "The token is not in the log" is only evidence if, in this very JVM and with this very capture, the SDK would have
+ * put it there. An earlier version checked only that some record was captured (the provider's own INFO endpoint line
+ * satisfies that), so it passed just as well if slf4j was not bound to java.util.logging, if the signer no longer
+ * logged at DEBUG, if an earlier test had left the loggers OFF, or if the token was never sent. Now:
+ * <ol>
+ *   <li>the fake KMS requires the session token on every request, so a successful provider call proves it was sent;</li>
+ *   <li>the same SDK, unsilenced, signs and sends one Encrypt with the same credentials under the same logging, and
+ *       the token must then reach the capture through BOTH loggers named above;</li>
+ *   <li>only then is the provider run, with the same logging re-armed, and the token must reach neither.</li>
+ * </ol>
  */
 class AwsKmsSdkLoggingTest {
 
@@ -45,9 +65,17 @@ class AwsKmsSdkLoggingTest {
     private static final String ACCESS_KEY_ID = "TESTFAKECONFIGD00001";
     private static final String SECRET_KEY = "fake/Secret+Access+Key/for+the+contract0001";
 
+    private static final String SDK = "software.amazon.awssdk";
+    private static final String SIGNER_PACKAGE = SDK + ".http.auth.aws";
+    /** Held strongly while the test runs: java.util.logging keeps loggers only weakly. */
+    private static final Logger SDK_ROOT = Logger.getLogger(SDK);
+    private static final Logger SDK_REQUEST = Logger.getLogger(SDK + ".request");
+    private static final Logger URL_CONNECTION = Logger.getLogger(AwsSdkLogging.URL_CONNECTION_LOGGER);
+
     private FakeAwsKms kms;
     private String keyArn;
-    private final List<String> captured = new CopyOnWriteArrayList<>();
+    private final List<LogRecord> captured = new CopyOnWriteArrayList<>();
+    private final Map<Logger, Level> previousLevels = new HashMap<>();
     private Handler handler;
     private Level rootLevel;
 
@@ -55,18 +83,14 @@ class AwsKmsSdkLoggingTest {
     void start() throws IOException {
         kms = new FakeAwsKms(AwsKmsProviderContractTest.REGION);
         keyArn = kms.createKey();
-        kms.credentials(ACCESS_KEY_ID, SECRET_KEY);
+        kms.credentials(ACCESS_KEY_ID, SECRET_KEY, SESSION_TOKEN);
 
         Logger root = LogManager.getLogManager().getLogger("");
         rootLevel = root.getLevel();
         handler = new Handler() {
             @Override
             public void publish(LogRecord r) {
-                StringBuilder sb = new StringBuilder(r.getLoggerName()).append(' ').append(r.getMessage());
-                if (r.getParameters() != null) {
-                    sb.append(' ').append(java.util.Arrays.toString(r.getParameters()));
-                }
-                captured.add(sb.toString());
+                captured.add(r);
             }
 
             @Override
@@ -80,10 +104,6 @@ class AwsKmsSdkLoggingTest {
         handler.setLevel(Level.ALL);
         root.addHandler(handler);
         root.setLevel(Level.ALL);
-        // The documented SDK debug switch: turn request logging up. This is the AWS equivalent of
-        // -Djdk.httpclient.HttpClient.log=headers, which the providers refuse to run under.
-        Logger.getLogger("software.amazon.awssdk").setLevel(Level.ALL);
-        Logger.getLogger("software.amazon.awssdk.request").setLevel(Level.ALL);
     }
 
     @AfterEach
@@ -91,13 +111,38 @@ class AwsKmsSdkLoggingTest {
         Logger root = LogManager.getLogManager().getLogger("");
         root.removeHandler(handler);
         root.setLevel(rootLevel);
-        Logger.getLogger("software.amazon.awssdk").setLevel(null);
-        Logger.getLogger("software.amazon.awssdk.request").setLevel(null);
+        previousLevels.forEach(Logger::setLevel);
         kms.close();
     }
 
     @Test
     void neitherTheSdkSignerNorTheJdkHeaderTraceLogsTheSessionToken() throws Exception {
+        // 1. Positive control: the unsilenced SDK, same JVM, same capture, same credentials, writes the token through
+        //    both loggers. Without this the assertion in step 2 could pass because nothing was ever logged.
+        armSdkLogging();
+        try (KmsClient raw = KmsClient.builder()
+                .region(Region.of(AwsKmsProviderContractTest.REGION))
+                .endpointOverride(kms.endpoint())
+                .credentialsProvider(StaticCredentialsProvider.create(
+                        AwsSessionCredentials.create(ACCESS_KEY_ID, SECRET_KEY, SESSION_TOKEN)))
+                .httpClient(UrlConnectionHttpClient.create(SdkLoggingProbe::directConnection))
+                .build()) {
+            raw.encrypt(b -> b.keyId(keyArn).plaintext(SdkBytes.fromByteArray(new byte[32]))
+                    .encryptionContext(Map.of(AwsKmsProvider.CONTEXT_KEY, "control"))
+                    .encryptionAlgorithm(EncryptionAlgorithmSpec.SYMMETRIC_DEFAULT));
+        }
+        Set<String> controlCarriers = loggersThatLogged(SESSION_TOKEN);
+        assertTrue(controlCarriers.stream().anyMatch(n -> n.startsWith(SIGNER_PACKAGE)),
+                "harness: the unsilenced SDK signer did not log the session token, so the provider check below would"
+                        + " be vacuous; loggers that carried it: " + controlCarriers + ", all loggers seen: "
+                        + loggerNames());
+        assertTrue(controlCarriers.contains(AwsSdkLogging.URL_CONNECTION_LOGGER),
+                "harness: the JDK's HttpURLConnection header trace did not log the session token, so the provider"
+                        + " check below would be vacuous; loggers that carried it: " + controlCarriers);
+        captured.clear();
+
+        // 2. The provider, under exactly the logging that just leaked the token.
+        armSdkLogging();
         Map<String, String> m = new HashMap<>();
         m.put("configd.kms.aws.key.id", keyArn);
         m.put("configd.kms.aws.region", AwsKmsProviderContractTest.REGION);
@@ -108,22 +153,80 @@ class AwsKmsSdkLoggingTest {
                 http -> StaticCredentialsProvider.create(
                         AwsSessionCredentials.create(ACCESS_KEY_ID, SECRET_KEY, SESSION_TOKEN)),
                 new SecureRandom());
-
         try (KmsProvider p = provider) {
-            p.generateRootKey();
+            // The fake refuses a request without the session token, so success proves the token was sent.
+            p.unwrap(p.generateRootKey().wrapped()).close();
         }
 
-        String log = String.join("\n", captured);
-        // Which loggers carried the token (names only; the token itself is a fixture value).
-        captured.stream().filter(s -> s.contains(SESSION_TOKEN)).map(s -> s.substring(0, s.indexOf(' ')))
-                .distinct().forEach(name -> System.out.println("TOKEN-LOGGED-BY " + name));
-        // Sanity: the handler captured records (the provider's own endpoint line, at least).
-        assertFalse(captured.isEmpty(), "no log records were captured; the handler was not installed");
-        assertFalse(log.contains(SESSION_TOKEN),
-                "the STS session token reached the log; sample of what was logged:\n" + sample(log));
+        Set<String> carriers = loggersThatLogged(SESSION_TOKEN);
+        assertTrue(carriers.isEmpty(), "the STS session token reached the log through " + carriers
+                + "; sample of what was logged:\n" + sample());
+        assertFalse(loggerNames().stream().anyMatch(n -> n.startsWith(SIGNER_PACKAGE)),
+                "the SDK signer logged at all while the provider ran: " + loggerNames());
     }
 
-    private static String sample(String log) {
-        return log.length() > 4000 ? log.substring(0, 4000) : log;
+    /**
+     * What turning SDK debugging on does: the SDK root, every logger beneath it that has a level of its own (an
+     * earlier provider operation in this JVM set those to OFF), and the JDK's HttpURLConnection logger, all to ALL.
+     */
+    private void armSdkLogging() {
+        LogManager manager = LogManager.getLogManager();
+        for (String name : Collections.list(manager.getLoggerNames())) {
+            if (name.equals(SDK) || name.startsWith(SDK + ".")) {
+                Logger l = manager.getLogger(name);
+                if (l != null && l.getLevel() != null) {
+                    arm(l);
+                }
+            }
+        }
+        arm(SDK_ROOT);
+        arm(SDK_REQUEST);
+        arm(URL_CONNECTION);
+    }
+
+    private void arm(Logger l) {
+        previousLevels.putIfAbsent(l, l.getLevel());
+        l.setLevel(Level.ALL);
+    }
+
+    private Set<String> loggersThatLogged(String needle) {
+        Set<String> out = new TreeSet<>();
+        for (LogRecord r : captured) {
+            if (render(r).contains(needle)) {
+                out.add(String.valueOf(r.getLoggerName()));
+            }
+        }
+        return out;
+    }
+
+    private Set<String> loggerNames() {
+        Set<String> out = new TreeSet<>();
+        captured.forEach(r -> out.add(String.valueOf(r.getLoggerName())));
+        return out;
+    }
+
+    private static String render(LogRecord r) {
+        StringBuilder sb = new StringBuilder(String.valueOf(r.getLoggerName())).append(' ')
+                .append(r.getMessage());
+        if (r.getParameters() != null) {
+            sb.append(' ').append(java.util.Arrays.toString(r.getParameters()));
+        }
+        if (r.getThrown() != null) {
+            sb.append(' ').append(r.getThrown());
+        }
+        return sb.toString();
+    }
+
+    private String sample() {
+        StringBuilder sb = new StringBuilder();
+        for (LogRecord r : captured) {
+            if (sb.length() > 4000) {
+                break;
+            }
+            // Names and the first part of each message only; the token itself is a fixture value.
+            String s = render(r);
+            sb.append(s, 0, Math.min(s.length(), 300)).append('\n');
+        }
+        return sb.toString();
     }
 }
