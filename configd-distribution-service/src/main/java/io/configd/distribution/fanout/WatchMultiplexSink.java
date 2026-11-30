@@ -165,6 +165,9 @@ final class WatchMultiplexSink implements TransportSink {
     /** Session-thread-only: whether the last NOTIFY this sink accepted from its core put a frame on the wire. */
     private boolean lastNotifyDelivered = true;
 
+    /** Session-thread-only: the highest position of a base whose END went out in the last {@link #flushBases}, or -1. */
+    private long flushedBaseSeq = -1L;
+
     /** Session-thread-only close-once guard (the core closes at most once; defensive). */
     private boolean closed;
 
@@ -274,6 +277,11 @@ final class WatchMultiplexSink implements TransportSink {
         return lastNotifyDelivered;
     }
 
+    /** The highest position of a base whose END went out in the last {@link #flushBases} call, or -1 if none did. */
+    long flushedBaseSeq() {
+        return flushedBaseSeq;
+    }
+
     /** Records a watch acked {@code TAIL} at {@code position} while this shard's drain is mid catch-up. */
     void joinedMidCatchUp(WatchRegistry.WatchEntry entry, long position) {
         midCatchUpJoiners.add(new Joiner(entry, position));
@@ -304,6 +312,7 @@ final class WatchMultiplexSink implements TransportSink {
      * frame, like the core's own catch-up; the transport's bound is the only buffer.
      */
     BaseFlush flushBases(long drainedCursor, io.configd.distribution.ReplaySource replay, int chunkBytes) {
+        flushedBaseSeq = -1L;
         boolean progressed = false;
         while (!owedBases.isEmpty()) {
             OwedBase b = owedBases.peekFirst();
@@ -344,6 +353,7 @@ final class WatchMultiplexSink implements TransportSink {
                 return progressed ? BaseFlush.PROGRESSED : BaseFlush.BLOCKED;
             }
             coordinator.onWatchTold(id, gid);
+            flushedBaseSeq = Math.max(flushedBaseSeq, b.seq);
             owedBases.pollFirst();
             if (owedBasesFor(id) == 0) {
                 baseFloors.put(id, b.seq);

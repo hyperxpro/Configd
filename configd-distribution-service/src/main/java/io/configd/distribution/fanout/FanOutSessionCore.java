@@ -258,6 +258,20 @@ public final class FanOutSessionCore {
         this.notifyDelivered = delivered;
     }
 
+    /**
+     * A base of this shard at {@code seq} went on the wire to a watch outside this core's own catch-up (the driver
+     * sends a watch its own base when the drain owner's catch-up does not serve it, W5-10). It is unconfirmed data the
+     * client acknowledges once it has applied it, like a catch-up: it is delivered, and ack lag counts from it for
+     * {@link FanOutConfig#catchUpAckDeadlineMs} ({@link #ackLagBreached}). Session thread.
+     */
+    void baseSent(long seq, long nowMillis) {
+        highestDeliveredSeq = Math.max(highestDeliveredSeq, seq);
+        if (seq >= catchUpSeq) {
+            catchUpSeq = seq;
+            catchUpAtMillis = nowMillis;
+        }
+    }
+
     void holdDrainWhile(BooleanSupplier hold) {
         this.drainHold = hold;
     }
