@@ -499,7 +499,7 @@ jobs:
           # One list feeds both the selector and the assertion, so an IT added to one cannot be missing
           # from the other. verify, not test: the shaded-jar packaging tests (AzureKeyVaultShadedJarTest
           # has a Lowkey case) run in the integration-test phase, after package builds the shaded jar.
-          ITS='VaultTransitKmsIT,VaultTransitKmsContractIT,AwsKmsContractIT,AzureKeyVaultContractIT,AzureKeyVaultShadedJarTest,KeycloakOidcIT,EncryptedClusterVaultKmsIT,EncryptedClusterAwsKmsIT,EncryptedClusterAzureKeyVaultIT'
+          ITS='VaultTransitKmsIT,VaultTransitKmsContractIT,AwsKmsContractIT,AzureKeyVaultContractIT,AzureKeyVaultShadedJarTest,JavaxNetDebugOracleTest,KeycloakOidcIT,EncryptedClusterVaultKmsIT,EncryptedClusterAwsKmsIT,EncryptedClusterAzureKeyVaultIT'
           mvn verify --no-transfer-progress \
             -pl configd-kms-vault,configd-kms-aws,configd-kms-azure,configd-authn-oidc,configd-server \
             -Dtest="$ITS" \

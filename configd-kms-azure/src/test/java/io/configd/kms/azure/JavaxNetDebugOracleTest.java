@@ -1,6 +1,7 @@
 package io.configd.kms.azure;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
@@ -30,7 +31,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * <p>{@code -Djavax.net.debug=} (empty) is left out: JSSE then routes everything, plaintext included, to the
  * {@code javax.net.ssl} System.Logger at DEBUG, which the default logging configuration does not print, and the guard
  * refuses it regardless (JdkHttpClientSwitchesTest covers that).
+ *
+ * <p>Nightly only: twelve child JVMs, each dumping every TLS record, take minutes, and their connect deadlines are at
+ * the mercy of a loaded runner. It runs in CI's container-integration job (nightly and on dispatch), which sets
+ * {@code configd.it.containers} and names it in the single {@code ITS} list, so the job fails if it is skipped.
  */
+@EnabledIfSystemProperty(named = "configd.it.containers", matches = "true")
 class JavaxNetDebugOracleTest {
 
     private static final Pattern DUMP_LINE = Pattern.compile("^\\s*[0-9A-Fa-f]{4}: (.*)$");
