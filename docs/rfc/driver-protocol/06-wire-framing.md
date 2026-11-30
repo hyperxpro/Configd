@@ -648,9 +648,11 @@ exact bytes the signature covers, and **MUST** bound `count`/`valueLen`/`keyLen`
 1024-byte path limit (the 1024 limit is a path/target bound, not a `CommandCodec` field bound); the value
 length is a **signed `i32`** bounded to `[0, 1 MiB]`.
 
-**F7-2 (the ADR-0028 snapshot body — the reassembled `SNAPSHOT_CHUNK` bytes).** Concatenating the
-`SNAPSHOT_CHUNK` `chunkBytes` in `index` order yields the ADR-0028 snapshot body
-([`adr-0028-snapshot-on-disk-format.md`](../../adr/adr-0028-snapshot-on-disk-format.md)), big-endian:
+**F7-2 (the edge snapshot body — the reassembled `SNAPSHOT_CHUNK` bytes).** Concatenating the
+`SNAPSHOT_CHUNK` `chunkBytes` in `index` order yields the edge snapshot body (`EdgeSnapshotCodec`). Its
+sequence counter and entries are laid out as in the durable snapshot
+([`adr-0028-snapshot-on-disk-format.md`](../../adr/adr-0028-snapshot-on-disk-format.md)); its trailer is not
+(see the note on the durable trailer below). Big-endian:
 
 ```
 [8 u64] sequenceCounter
@@ -662,7 +664,7 @@ length is a **signed `i32`** bounded to `[0, 1 MiB]`.
     if the remaining bytes begin with magic 0xC0FD7A11:
         [4 u32 magic=0xC0FD7A11][4 u32 payloadLen][payloadLen bytes of TLV records]
             each TLV record: [2 u16 tag][4 u32 valueLen][value]
-            defined: tag 0x0001 = signing_epoch (8-byte BE long)  [durable state-machine snapshot]
+            defined: tag 0x0001 = signing_epoch (8-byte BE long)  [reserved; no serializer emits it]
                      tag 0x0002 = base attestation (100 bytes, §02 W8-4b)  [edge serializer, signed_base only]
                      tag 0x0003 = topology epoch (8-byte BE u64, [1, 2^63); F5-3)  [subscription served at
                                   an epoch other than the one its SUBSCRIBE named]
@@ -692,9 +694,16 @@ length is a **signed `i32`** bounded to `[0, 1 MiB]`.
 > A driver **MUST** refuse a body whose tag `0x0003` repeats, has `valueLen != 8`, or holds a value outside
 > `[1, 2^63)`. A reader that predates the tag skips it, and decodes the same entries.
 >
+> **The durable trailer is not this one.** The durable state-machine snapshot (`ConfigStateMachine.snapshot()`,
+> the Raft InstallSnapshot payload and the on-disk snapshot data, `frozen-format-v1.md` §2.9) shares the magic
+> but carries no tagged records: `[4 u32 magic=0xC0FD7A11][4 u32 trailerLen ≤ 65,536][8 i64 signingEpoch]`
+> followed by `trailerLen - 8` bytes that a reader skips uninterpreted (`snapshot()` writes `trailerLen = 8`).
+> Its reader refuses a body with no trailer or a bare 8-byte epoch. A driver never receives this form; the edge
+> serializer above builds every `SNAPSHOT_CHUNK` body.
+>
 > **Three-way trailer detection (ADR-0028 backward-compat):** `magic ⇒ TLV` / `exactly 8 bytes, no magic ⇒
-> raw epoch long` / `else ⇒ none`. The edge typically serves **freshly-produced** snapshots (TLV or none); a
-> defensive driver **SHOULD** implement all three so a legacy on-disk snapshot does not mis-parse. Bound
+> raw epoch long` / `else ⇒ none`. The edge serves **freshly-produced** snapshots (TLV or none); a
+> defensive driver **SHOULD** implement all three so a body from an older edge serializer does not mis-parse. Bound
 > `payloadLen` and each `valueLen` before allocating (F3-2).
 >
 > **Contrast (load-bearing, F11):** the snapshot body's TLV trailer is **extensible** — a reader skips unknown
