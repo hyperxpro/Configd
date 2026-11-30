@@ -12,6 +12,7 @@ run on Corretto 25 with `tla2tools.jar` v1.8.0.
 | ConsensusSpec | Nodes=3, MaxTerm=2, MaxLogLen=3, Values={v1,v2}, ACK_ON_APPEND=FALSE | 9,735,403 | 2,285,001 | **No error** | 28m29s |
 | ReadIndexSpec | Nodes=3, MaxTerm=2, MaxIndex=2 | 10,743,169 | 2,036,131 | **No error** | 4m25s |
 | SnapshotInstallSpec | Nodes=3, MaxTerm=2, MaxIndex=2, PERSIST_BEFORE_TRUNCATE=TRUE | 18,112,899 | 1,797,096 | **No error** | 13m26s |
+| SnapshotInstallSpec (apply model) | Nodes=2, MaxTerm=2, MaxIndex=3, MODEL_APPLY=TRUE, INSTALL_GUARD=TRUE | 7,121,916 | 759,045 | **No error** | 8m08s |
 
 **Bound rationale:**
 - **ConsensusSpec: MaxTerm 3 -> 2.** The `acked` variable (capped to one ack position),
@@ -76,6 +77,18 @@ ConsensusSpec and SnapshotInstallSpec sections below.
 - **Full result (MaxIndex=2):** 18,112,899 states / 1,797,096 distinct / No error / 13m26s.
   (At MaxIndex=4 the durability model is intractable; MaxIndex=2 exhausts and still
   exercises snapshot-of-snapshot + the full commit -> WAL -> snapshot -> persist -> truncate -> crash cycle + install.)
+- **Apply model (`SnapshotInstallSpec-apply.cfg`, 2026-11-30):** `MODEL_APPLY=TRUE` adds each node's
+  lastApplied (`applied`), the index its state machine holds (`smAt`), and an uncommitted run of an older term
+  (`stray`), with the invariants `AppliedStateNeverRewinds` and `NoStaleSuffix`. Under the fixed receive rule
+  (`INSTALL_GUARD=TRUE`, Raft paper section 7) every invariant holds: 7,121,916 states / 759,045 distinct / No
+  error / 8m08s (`-workers 2`, load about 15). The other configs set `MODEL_APPLY=FALSE`, which leaves the new
+  variables fixed; after the change the full config still gives 18,112,899 / 1,797,096 / No error (22m59s at load
+  about 20) and the smoke config 6,915 distinct.
+- **Apply-model non-vacuity (test-the-tester):** `spec/SnapshotInstallSpec-installbelowapplied.cfg`
+  (`INSTALL_GUARD=FALSE`, the old rule: restore any newer snapshot, keep the log after its index) reports
+  **`NoStaleSuffix is violated`** in 16s, a term-1 run kept after an installed term-2 snapshot. With
+  `NoStaleSuffix` left out it reports **`AppliedStateNeverRewinds is violated`** in 25s: a node that applied
+  index 2 installs a snapshot at 1, so its state machine holds 1 while lastApplied stays at 2.
 - **DurablePrefix non-vacuity (test-the-tester):** `spec/SnapshotInstallSpec-truncatebeforepersist.cfg`
   (`PERSIST_BEFORE_TRUNCATE=FALSE`) makes TLC report **`DurablePrefix is violated`** in ~1s -- the WAL
   prefix is truncated while the snapshot is RAM-only, so a crash/restart leaves a committed index in

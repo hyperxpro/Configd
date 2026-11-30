@@ -32,6 +32,11 @@
 \*       installed snapshot index.
 \*   (d) InflightTermMonotonic -- every in-flight InstallSnapshot was
 \*       sent for an index that exists in the global committed log.
+\*   (e) AppliedStateNeverRewinds -- the state machine always reflects the
+\*       node's lastApplied: an install never rolls it back below entries the
+\*       node already applied. (MODEL_APPLY only.)
+\*   (f) NoStaleSuffix -- no entry of an older term survives after a snapshot
+\*       boundary of a newer term. (MODEL_APPLY only.)
 
 EXTENDS Integers, FiniteSets, Sequences, TLC
 
@@ -39,13 +44,25 @@ CONSTANTS
     Nodes,        \* Set of node IDs
     MaxTerm,      \* Term bound
     MaxIndex,     \* Maximum committed index in the global log
-    PERSIST_BEFORE_TRUNCATE
+    PERSIST_BEFORE_TRUNCATE,
                   \* Defect-reproduction switch (BOOLEAN): TRUE = the fixed model
                   \* (snapshot bytes persisted durably BEFORE the WAL prefix is
                   \* truncated); FALSE = reproduce the silent-data-loss counterexample
                   \* (truncate the WAL prefix while the snapshot lives only in RAM, so a
                   \* crash leaves neither the bytes nor the WAL prefix). DurablePrefix
                   \* catches the FALSE case.
+    MODEL_APPLY,
+                  \* BOOLEAN: TRUE adds the apply model (lastApplied, the state the state
+                  \* machine reflects, an uncommitted run of an older term) and checks
+                  \* AppliedStateNeverRewinds / NoStaleSuffix. FALSE leaves those variables
+                  \* fixed and disables their actions, so the durability configs keep their
+                  \* state space.
+    INSTALL_GUARD
+                  \* BOOLEAN (MODEL_APPLY only): TRUE = the fixed receive rule (Raft paper
+                  \* section 7): a snapshot whose last entry the log holds, or at or below
+                  \* lastApplied, restores nothing; a conflicting log is discarded whole.
+                  \* FALSE = the old rule: restore whenever the snapshot is newer than the
+                  \* node's own, and keep the log after the snapshot index.
 
 VARIABLES
     \* Global authoritative committed log (proxy for "the cluster has agreed").
@@ -66,9 +83,20 @@ VARIABLES
     walBase,
     walTip,
     \* In-flight InstallSnapshot RPCs.
-    inflight      \* set of records [from, to, lastIncludedIndex, lastIncludedTerm]
+    inflight,     \* set of records [from, to, lastIncludedIndex, lastIncludedTerm]
+    \* Apply model (MODEL_APPLY) -- per node:
+    \*   applied[n] = lastApplied; it only moves forward, except that a restart
+    \*                rebuilds it from the durable snapshot.
+    \*   smAt[n]    = the index whose state the state machine actually holds.
+    \*   stray[n]   = an uncommitted run of entries [from .. MaxIndex] at one term,
+    \*                written by a deposed leader; from = 0 means none.
+    applied,
+    smAt,
+    stray
 
-vars == <<committedLog, snapshot, durIndex, walBase, walTip, inflight>>
+applyVars == <<applied, smAt, stray>>
+
+vars == <<committedLog, snapshot, durIndex, walBase, walTip, inflight, applied, smAt, stray>>
 
 \* ---- Helpers ----
 
@@ -90,6 +118,9 @@ Init ==
     /\ walBase      = [n \in Nodes |-> 1]
     /\ walTip       = [n \in Nodes |-> 0]
     /\ inflight     = {}
+    /\ applied      = [n \in Nodes |-> 0]
+    /\ smAt         = [n \in Nodes |-> 0]
+    /\ stray        = [n \in Nodes |-> [from |-> 0, term |-> 0]]
 
 \* ---- Type Invariant ----
 
@@ -102,6 +133,10 @@ TypeOK ==
         /\ durIndex[n] \in 0..MaxIndex
         /\ walBase[n] \in 1..(MaxIndex + 1)
         /\ walTip[n] \in 0..MaxIndex
+        /\ applied[n] \in 0..MaxIndex
+        /\ smAt[n] \in 0..MaxIndex
+        /\ stray[n].from \in 0..MaxIndex
+        /\ stray[n].term \in 0..MaxTerm
 
 \* ---- Background actions ----
 
@@ -115,6 +150,7 @@ ClusterCommit(t) ==
        ELSE committedLog[Len(committedLog)].term <= t
     /\ committedLog' = Append(committedLog, [term |-> t])
     /\ UNCHANGED <<snapshot, durIndex, walBase, walTip, inflight>>
+    /\ UNCHANGED applyVars
 
 \* A node durably appends the next committed entry to its WAL. The WAL holds the
 \* contiguous suffix [walBase[n] .. walTip[n]]; it can grow up to the global committed
@@ -124,7 +160,11 @@ ReplicateToWal(n) ==
     /\ walTip[n] < Len(committedLog)
     /\ walTip[n] + 1 >= walBase[n]   \* keep the WAL suffix contiguous
     /\ walTip' = [walTip EXCEPT ![n] = walTip[n] + 1]
-    /\ UNCHANGED <<committedLog, snapshot, durIndex, walBase, inflight>>
+    \* Appending the committed entry at walTip+1 truncates a stray run that starts there.
+    /\ stray' = IF stray[n].from = walTip[n] + 1
+                THEN [stray EXCEPT ![n] = [from |-> 0, term |-> 0]]
+                ELSE stray
+    /\ UNCHANGED <<committedLog, snapshot, durIndex, walBase, inflight, applied, smAt>>
 
 \* A node locally advances its IN-RAM snapshot to follow the global committed log.
 \* This is the RAM-only step (the pre-fix bug took a snapshot ONLY in RAM). It does
@@ -137,9 +177,12 @@ LocalSnapshot(n) ==
         \* Can only snapshot up to what is in the durable WAL (you cannot snapshot
         \* state you have not yet persisted to the WAL).
         /\ i <= walTip[n]
+        \* With the apply model, a node snapshots the state it has applied.
+        /\ (MODEL_APPLY => i <= applied[n])
         /\ snapshot' = [snapshot EXCEPT ![n] =
                             [index |-> i, term |-> LogTermAt(i)]]
     /\ UNCHANGED <<committedLog, durIndex, walBase, walTip, inflight>>
+    /\ UNCHANGED applyVars
 
 \* Persists the in-RAM snapshot BYTES durably. Advances durIndex[n] to the in-RAM
 \* snapshot index. This is the step the pre-fix code never performed (the snapshot
@@ -148,6 +191,7 @@ PersistSnapshot(n) ==
     /\ durIndex[n] < snapshot[n].index
     /\ durIndex' = [durIndex EXCEPT ![n] = snapshot[n].index]
     /\ UNCHANGED <<committedLog, snapshot, walBase, walTip, inflight>>
+    /\ UNCHANGED applyVars
 
 \* Truncates the WAL prefix [walBase .. S] after a snapshot at S. In the FIXED model
 \* (PERSIST_BEFORE_TRUNCATE = TRUE) truncation is GATED on the snapshot bytes being
@@ -160,6 +204,7 @@ TruncateWal(n) ==
     /\ (PERSIST_BEFORE_TRUNCATE => durIndex[n] >= snapshot[n].index)
     /\ walBase' = [walBase EXCEPT ![n] = snapshot[n].index + 1]
     /\ UNCHANGED <<committedLog, snapshot, durIndex, walTip, inflight>>
+    /\ UNCHANGED applyVars
 
 \* The node crashes and recovers. All in-RAM state is lost; recovery rebuilds from
 \* DURABLE state only -- the persisted snapshot at durIndex[n] plus the durable WAL
@@ -173,7 +218,10 @@ TruncateWal(n) ==
 CrashRestart(n) ==
     /\ snapshot' = [snapshot EXCEPT ![n] =
                         [index |-> durIndex[n], term |-> LogTermAt(durIndex[n])]]
-    /\ UNCHANGED <<committedLog, durIndex, walBase, walTip, inflight>>
+    \* The state machine is rebuilt from the durable snapshot; lastApplied restarts there.
+    /\ applied' = [applied EXCEPT ![n] = IF MODEL_APPLY THEN durIndex[n] ELSE applied[n]]
+    /\ smAt' = [smAt EXCEPT ![n] = IF MODEL_APPLY THEN durIndex[n] ELSE smAt[n]]
+    /\ UNCHANGED <<committedLog, durIndex, walBase, walTip, inflight, stray>>
 
 \* ---- InstallSnapshot Protocol ----
 
@@ -189,6 +237,7 @@ SendInstallSnapshot(leader, follower) ==
               lastIncludedIndex |-> snapshot[leader].index,
               lastIncludedTerm  |-> snapshot[leader].term]}
     /\ UNCHANGED <<committedLog, snapshot, durIndex, walBase, walTip>>
+    /\ UNCHANGED applyVars
 
 \* The follower receives an InstallSnapshot and installs it.
 \* Critical safety preconditions:
@@ -197,29 +246,80 @@ SendInstallSnapshot(leader, follower) ==
 \*   (b) The snapshot's term/index must agree with the global committed
 \*       log (we verify this as an invariant).
 ReceiveInstallSnapshot(msg) ==
+    LET n == msg.to
+        S == msg.lastIncludedIndex
+        \* The log holds the snapshot's last entry at its term: it is in the WAL (every
+        \* WAL entry is the committed one) and no stray run covers it.
+        holdsLast == S <= walTip[n] /\ (stray[n].from = 0 \/ stray[n].from > S)
+        guarded == MODEL_APPLY /\ INSTALL_GUARD
+    IN
     /\ msg \in inflight
     /\ \/ \* Snapshot is older -- discard the message.
-          /\ msg.lastIncludedIndex <= snapshot[msg.to].index
+          /\ S <= snapshot[n].index
           /\ inflight' = inflight \ {msg}
           /\ UNCHANGED <<committedLog, snapshot, durIndex, walBase, walTip>>
+          /\ UNCHANGED applyVars
+       \/ \* Fixed rule (section 7 rule 6): the log already holds the last entry, or the
+          \* node applied past it. Restore nothing; the node applies from its own log.
+          /\ S > snapshot[n].index
+          /\ guarded
+          /\ holdsLast \/ S <= applied[n]
+          /\ inflight' = inflight \ {msg}
+          /\ UNCHANGED <<committedLog, snapshot, durIndex, walBase, walTip>>
+          /\ UNCHANGED applyVars
        \/ \* Snapshot is newer -- install. The follower persists the received
           \* snapshot bytes DURABLY (durIndex advances) BEFORE compaction, then the WAL
           \* prefix up to the snapshot point is dropped (walBase advances past it). This
           \* mirrors handleInstallSnapshot's persist-then-compact ordering, so a follower
           \* restart after an install recovers the snapshot instead of silently dropping
           \* everything below lastIncludedIndex.
-          /\ msg.lastIncludedIndex > snapshot[msg.to].index
-          /\ snapshot' = [snapshot EXCEPT ![msg.to] =
-                            [index |-> msg.lastIncludedIndex,
+          /\ S > snapshot[n].index
+          /\ ~(guarded /\ (holdsLast \/ S <= applied[n]))
+          /\ snapshot' = [snapshot EXCEPT ![n] =
+                            [index |-> S,
                              term  |-> msg.lastIncludedTerm]]
-          /\ durIndex' = [durIndex EXCEPT ![msg.to] =
-                            Max2(durIndex[msg.to], msg.lastIncludedIndex)]
-          /\ walBase' = [walBase EXCEPT ![msg.to] =
-                            Max2(walBase[msg.to], msg.lastIncludedIndex + 1)]
-          /\ walTip' = [walTip EXCEPT ![msg.to] =
-                            Max2(walTip[msg.to], msg.lastIncludedIndex)]
+          /\ durIndex' = [durIndex EXCEPT ![n] =
+                            Max2(durIndex[n], S)]
+          /\ walBase' = [walBase EXCEPT ![n] =
+                            Max2(walBase[n], S + 1)]
+          /\ walTip' = [walTip EXCEPT ![n] =
+                            Max2(walTip[n], S)]
           /\ inflight' = inflight \ {msg}
+          \* The restore resets the state machine to S; lastApplied only moves forward.
+          /\ smAt' = [smAt EXCEPT ![n] = IF MODEL_APPLY THEN S ELSE smAt[n]]
+          /\ applied' = [applied EXCEPT ![n] = IF MODEL_APPLY THEN Max2(applied[n], S) ELSE applied[n]]
+          \* A stray run at or before S conflicts with the snapshot. The fixed rule discards
+          \* the whole log (rule 7); the old rule only dropped [.. S] and kept the rest.
+          /\ stray' = IF stray[n].from = 0 \/ stray[n].from > S
+                      THEN stray
+                      ELSE IF guarded \/ S + 1 > MaxIndex
+                           THEN [stray EXCEPT ![n] = [from |-> 0, term |-> 0]]
+                           ELSE [stray EXCEPT ![n] = [from |-> S + 1, term |-> stray[n].term]]
           /\ UNCHANGED <<committedLog>>
+
+\* ---- Apply model (MODEL_APPLY) ----
+
+\* The node applies its next committed entry from its WAL.
+Apply(n) ==
+    /\ MODEL_APPLY
+    /\ applied[n] < walTip[n]
+    /\ applied[n] + 1 >= walBase[n]
+    /\ applied' = [applied EXCEPT ![n] = applied[n] + 1]
+    /\ smAt' = [smAt EXCEPT ![n] = applied[n] + 1]
+    /\ UNCHANGED <<committedLog, snapshot, durIndex, walBase, walTip, inflight, stray>>
+
+\* A deposed leader's uncommitted entries reach the node after its WAL tip. Their term is
+\* at least that of the node's last entry (a node never takes an entry from an older
+\* term after a newer one).
+AppendStray(n, t) ==
+    /\ MODEL_APPLY
+    /\ stray[n].from = 0
+    /\ walTip[n] + 1 <= MaxIndex
+    /\ t \in 1..MaxTerm
+    /\ t >= LogTermAt(walTip[n])
+    /\ t >= snapshot[n].term
+    /\ stray' = [stray EXCEPT ![n] = [from |-> walTip[n] + 1, term |-> t]]
+    /\ UNCHANGED <<committedLog, snapshot, durIndex, walBase, walTip, inflight, applied, smAt>>
 
 \* ---- Next ----
 
@@ -232,6 +332,8 @@ Next ==
     \/ \E n \in Nodes: CrashRestart(n)
     \/ \E n, m \in Nodes: SendInstallSnapshot(n, m)
     \/ \E msg \in inflight: ReceiveInstallSnapshot(msg)
+    \/ \E n \in Nodes: Apply(n)
+    \/ \E n \in Nodes, t \in 1..MaxTerm: AppendStray(n, t)
 
 Spec == Init /\ [][Next]_vars
 
@@ -309,6 +411,21 @@ RecoveredCoversCommitted ==
     \A n \in Nodes:
         /\ durIndex[n] <= Len(committedLog)
         /\ walTip[n] <= Len(committedLog)
+
+\* INV-SI-7: AppliedStateNeverRewinds -- the state machine holds exactly the state at the
+\* node's lastApplied. The old receive rule restored a snapshot below lastApplied: the state
+\* machine went back to the snapshot while lastApplied, which only moves forward, stayed,
+\* so the entries in between were never applied again.
+AppliedStateNeverRewinds ==
+    \A n \in Nodes: smAt[n] = applied[n]
+
+\* INV-SI-8: NoStaleSuffix -- an uncommitted run kept after a node's snapshot boundary is
+\* never of an older term than that boundary. The old rule kept the part of a conflicting
+\* run after the snapshot index.
+NoStaleSuffix ==
+    \A n \in Nodes:
+        stray[n].from = 0 \/ stray[n].from <= snapshot[n].index
+            \/ stray[n].term >= snapshot[n].term
 
 SafetyInvariants ==
     /\ TypeOK

@@ -107,6 +107,14 @@ jobs:
           java -jar tla2tools.jar -config SnapshotInstallSpec.cfg -workers auto SnapshotInstallSpec.tla
         timeout-minutes: 30
 
+      # The apply model (lastApplied, stale uncommitted runs) under the fixed InstallSnapshot receive rule.
+      # Its own step, so its few minutes never push the step above past its timeout.
+      - name: Run TLC on the SnapshotInstallSpec apply model
+        run: |
+          cd spec
+          java -jar tla2tools.jar -config SnapshotInstallSpec-apply.cfg -workers auto SnapshotInstallSpec.tla
+        timeout-minutes: 20
+
   gate:
     # A nightly_flags that differs from fast_flags must be non-empty: an empty string is falsy in the
     # `cond && A || B` selection below and silently falls back to fast_flags, downgrading coverage.
