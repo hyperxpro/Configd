@@ -11,11 +11,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * connections, stalled consumers (byte-bounded delivery, demotion, quarantine), shared watches joining and leaving, and
  * a dedicated persisted watch that crashes, closes and restarts (from its persisted cursor, or from the application's
  * own position). See the model for the oracle. The dedicated watch here does not ask for its initial state on every
- * start: {@code Verify8EndToEndWatchModelFindingTest} runs it with that flag (finding V8-1). Nor does it cancel the
- * drain owner of a live shared connection: that wedges or quarantines its siblings (V8-5, which this model found at
- * seed 9317895; {@code Verify8OwnerlessCatchUpFindingTest}), and it keeps every connection's queue larger than its
- * live watches: one idle heartbeat's progress burst larger than the queue closes the connection or starves owed bases
- * (V8-7, found at seed 9317927; {@code Verify8ProgressBurstFindingTest}).
+ * start: {@code Verify8EndToEndWatchModelFindingTest} runs it with that flag (finding V8-1). Shared watches join and
+ * leave freely, the drain owner included (V8-5 was found here at seed 9317895), on connections whose queues may hold
+ * fewer frames than their live watches (V8-7, seed 9317927).
  *
  * <p>{@code -Dverify8.seeds=N} runs more seeds, {@code -Dverify8.seed=S} starts elsewhere.
  */
