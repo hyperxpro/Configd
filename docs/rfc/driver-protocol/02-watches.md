@@ -1316,7 +1316,10 @@ it, so until the client acknowledges a position at or past the catch-up's, only 
 counts against that bound. A catch-up that stays unacknowledged for `catchUpAckDeadlineMs` (default 10 s), counted
 from when its last frame was queued, is treated as lost: the drain demotes and sends it again. A base the server
 sends a watch of its own (W8-6a) counts as such a catch-up, from when its last frame was queued. The reference drivers
-acknowledge a base as soon as they have applied it.
+acknowledge a base as soon as they have applied it. A client that stops reading is a consumer that does not keep up
+whatever its shards are doing: once its outbound queue has accepted nothing for the slow-consumer policy's
+`queueWarnWindowMs` (default 10 s) while the server had frames for it, each such window counts as one more distress
+demotion of the connection, so the ladder ends in `QUARANTINED` for it at any shard count.
 
 **Backpressure and abuse control are per-CONNECTION in v1.** `CURSOR_ACK(seq)` is a **connection-level
 scalar** (it carries **no** `watch_id`), and `SlowConsumerGovernor` acts **per connection / identity** — so
