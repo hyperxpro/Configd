@@ -770,7 +770,19 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
         long seq = e.snapshotSeq();
         long known = cursor.getOrDefault(e.gid(), 0L);
         if (seq < known) {
-            return; // backward snapshot — never regress
+            boolean owed;
+            synchronized (deliverLock) {
+                owed = owedGids.contains(e.gid());
+            }
+            if (!owed) {
+                return; // a catch-up behind the live position: never regress
+            }
+            // The base this connection owes the shard, below the position resumed: its events are held for the base,
+            // so ignoring it would stop the shard for the rest of the connection. A lagging node; the position held
+            // stays the cursor, and the reconnect asks for the base again.
+            failConnection(lagging("its base of shard " + Integer.toUnsignedString(e.gid()) + " is at S=" + seq
+                    + ", but this watch resumed the shard at S=" + known));
+            return;
         }
         long floor = floors.getOrDefault(e.gid(), 0L);
         if (seq < floor) {
