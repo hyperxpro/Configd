@@ -165,6 +165,19 @@ final class FakeKeyVault implements AutoCloseable {
         return vaultUrl() + "/keys/" + name + "/" + version;
     }
 
+    /** The getKey body this vault serves for one version of {@code name}, for scripting a getKey with it. */
+    synchronized String getKeyJson(String name, String version) {
+        for (Version v : keys.get(name)) {
+            if (v.id().equals(version)) {
+                RSAPublicKey pub = (RSAPublicKey) v.pair().getPublic();
+                return "{\"key\":{\"kid\":\"" + kid(name, v.id()) + "\",\"kty\":\"RSA\",\"key_ops\":[\"wrapKey\","
+                        + "\"unwrapKey\",\"sign\",\"verify\"],\"n\":\"" + b64(unsigned(pub.getModulus())) + "\",\"e\":\""
+                        + b64(unsigned(pub.getPublicExponent())) + "\"},\"attributes\":{\"enabled\":true}}";
+            }
+        }
+        throw new IllegalArgumentException("no such version");
+    }
+
     private void handle(HttpExchange ex) throws IOException {
         try (ex) {
             byte[] body = ex.getRequestBody().readAllBytes();
