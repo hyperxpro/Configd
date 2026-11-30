@@ -89,6 +89,27 @@ class StalledReaderTest {
                 + "torn down");
     }
 
+    /**
+     * A refusal the client has since read past is not a stall: a client that paused until its queue was full, cancelled
+     * its only watch while still paused and then read on has little or nothing left to be sent, and must not be
+     * quarantined for the refusal.
+     */
+    @Test
+    void aRefusalFollowedByNothingToSendIsNotAStall() {
+        Verify9Conn c = conn(1);
+        read(c, 5_000L);
+        pause(c, 2_000L);
+        c.cancel(1L);
+        for (long t = 0; t < 1_000L; t += 10) {
+            c.sweep(10);
+        }
+        c.readPerSweep = Integer.MAX_VALUE;
+        for (long t = 0; t < 6 * WINDOW_MS; t += 10) {
+            c.sweep(10);
+        }
+        assertEquals(List.of(), c.teardowns, "an idle client with no watches was torn down for an old refusal");
+    }
+
     private static void read(Verify9Conn c, long ms) {
         c.readPerSweep = Integer.MAX_VALUE;
         for (long t = 0; t < ms; t += 10) {
