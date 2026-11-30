@@ -244,11 +244,6 @@ public final class FanOutSessionCore {
     }
 
     /**
-     * Installs a hold on the drain (session thread, before the first tick): while it is true, {@link #tick} still
-     * finishes a catch-up and heartbeats, but does not drain. The watch driver holds a shard's drain while the shard
-     * owes a watch its own base, so a base owed at a cutover goes out before the drain moves on.
-     */
-    /**
      * Installs the probe that says whether a NOTIFY the sink accepted reached a subscriber (session thread, before the
      * first tick). A multiplexing sink accepts a NOTIFY that matches none of its watches and sends nothing; the drain
      * still moves past it, but it is not data in flight and not ack lag, since the client was sent nothing it could
@@ -272,6 +267,11 @@ public final class FanOutSessionCore {
         }
     }
 
+    /**
+     * Installs a hold on the drain (session thread, before the first tick): while it is true, {@link #tick} still
+     * finishes a catch-up and heartbeats, but does not drain. The watch driver holds a shard's drain while the shard
+     * owes a watch its own base, so a base owed at a cutover goes out before the drain moves on.
+     */
     void holdDrainWhile(BooleanSupplier hold) {
         this.drainHold = hold;
     }
