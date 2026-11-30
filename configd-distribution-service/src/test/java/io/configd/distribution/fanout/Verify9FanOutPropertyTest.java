@@ -187,6 +187,34 @@ class Verify9FanOutPropertyTest {
     }
 
     /**
+     * V8-4, the GAP half: when every shard of a three-shard connection falls behind its ring in the same sweep (a
+     * snapshot install moved each store past what the drain had read), that is one GAP demotion of the connection,
+     * not three. Four such sweeps count four against {@code gapDemoteLimit} (10), so an honest client is not
+     * quarantined; counted per shard they would be twelve.
+     */
+    @Test
+    void shardsThatGapInTheSameSweepCountOnceTowardTheGapLimit() {
+        Verify9Conn c = new Verify9Conn(3, 0L, FanOutConfig.defaults(), SlowConsumerPolicyConfig.defaults());
+        c.create(1L, "", false);
+        c.sweep(10);
+        for (int round = 1; round <= 4; round++) {
+            for (int g = 0; g < 3; g++) {
+                io.configd.store.ConfigSnapshot s = c.stores.get(g);
+                long v = s.version() + 5;
+                c.stores.put(g, new io.configd.store.ConfigSnapshot(s.data().put("/k" + g,
+                        new io.configd.store.VersionedValue(Verify9Conn.bytes("r" + round), v, 0L)), v, 0L));
+                c.rings.get(g).startAfter(v); // an install: the store moved past the ring with no notification
+            }
+            for (int i = 0; i < 20; i++) {
+                c.sweep(10);
+            }
+        }
+        assertTrue(c.demotionNotices() >= 12, "precondition: every shard demoted each round (" + c.demotionNotices() + ")");
+        assertEquals(List.of(), c.teardowns, "four sweeps in which all three shards fell behind were counted as "
+                + "more than ten GAP demotions");
+    }
+
+    /**
      * V8-4 does not let an abusive client evade the ladder: one that reads its data but never acknowledges, on a
      * three-shard connection written on every shard, is still quarantined (each congested moment counts once, and
      * there are as many as it takes).
