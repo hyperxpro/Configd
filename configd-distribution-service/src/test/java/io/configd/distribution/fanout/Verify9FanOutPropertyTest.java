@@ -215,6 +215,34 @@ class Verify9FanOutPropertyTest {
     }
 
     /**
+     * V8-5: a catch-up that goes to no watch is not ack lag, past V8-8's deadline too. The drain owner (the whole
+     * store, two shards) leaves before its catch-ups go out; the one other watch is a KEY on shard 0, so shard 1's
+     * catch-up (at 20000) goes to no watch and no base is owed there. The client acknowledges only shard 0's positions
+     * (9000; CURSOR_ACK is one scalar per connection). Counting the swallowed cutover as delivered would put shard 1
+     * 11000 behind the acknowledgement, and once the catch-up's deadline (10 s) passed the core would demote, re-send
+     * to no one, and repeat until the identity is quarantined. Round 8's own test ran for 1.2 s, inside the deadline,
+     * so it no longer caught that once V8-8 landed.
+     */
+    @Test
+    void aCatchUpSentToNoWatchIsNeverAckLagEvenPastItsDeadline() {
+        Verify9Conn c = new Verify9Conn(2, 9_000L, FanOutConfig.defaults(), SlowConsumerPolicyConfig.defaults(),
+                t -> t.targetKind() == EdgeFrame.WATCH_TARGET_KEY ? new int[]{0} : new int[]{0, 1});
+        io.configd.store.ConfigSnapshot s1 = c.stores.get(1);
+        c.stores.put(1, new io.configd.store.ConfigSnapshot(s1.data().put("/b/g1",
+                new io.configd.store.VersionedValue(Verify9Conn.bytes("x"), 20_000L, 0L)), 20_000L, 0L));
+        c.rings.get(1).startAfter(20_000L);
+        c.create(1L, "", true);
+        c.createKey(2L, "/a/g0");
+        c.cancel(1L);
+        for (int i = 0; i < 6_000 && c.teardowns.isEmpty(); i++) { // 60 s
+            c.sweep(10);
+        }
+        assertTrue(c.progressFor(2L) > 0, "precondition: watch 2 is bookmarked, so the client acknowledges 9000");
+        assertEquals(0, c.demotionNotices(), "a catch-up that went to no watch was demoted as ack lag");
+        assertEquals(List.of(), c.teardowns);
+    }
+
+    /**
      * V8-4 does not let an abusive client evade the ladder: one that reads its data but never acknowledges, on a
      * three-shard connection written on every shard, is still quarantined (each congested moment counts once, and
      * there are as many as it takes).

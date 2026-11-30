@@ -51,6 +51,12 @@ final class Verify9Conn {
     long sweeps;
 
     Verify9Conn(int shards, long storeSeq, FanOutConfig config, SlowConsumerPolicyConfig policy) {
+        this(shards, storeSeq, config, policy, null);
+    }
+
+    /** As above; {@code resolver} maps a target to its shards (null: every target covers every shard). */
+    Verify9Conn(int shards, long storeSeq, FanOutConfig config, SlowConsumerPolicyConfig policy,
+                ShardResolver resolver) {
         gids = new int[shards];
         Map<Integer, io.configd.distribution.CommitNotificationSource> sources = new HashMap<>();
         Map<Integer, io.configd.distribution.ReplaySource> replays = new HashMap<>();
@@ -86,7 +92,8 @@ final class Verify9Conn {
                 teardowns.add(code);
             }
         };
-        driver = new FanOutConnectionDriver(sources, replays, gids, t -> gids.clone(),
+        ShardResolver shardsOf = resolver != null ? resolver : t -> gids.clone();
+        driver = new FanOutConnectionDriver(sources, replays, gids, shardsOf,
                 WatchCursor.INITIAL_TOPOLOGY_EPOCH, transport, config, FanOutSessionMetrics.NOOP, clock,
                 new SlowConsumerGovernor(policy, FanOutSessionMetrics.NOOP), "edge-1",
                 (code, msg) -> teardowns.add(code), (p, r, t) -> true);
@@ -96,6 +103,12 @@ final class Verify9Conn {
         int kind = prefix.isEmpty() ? EdgeFrame.WATCH_TARGET_FULL : EdgeFrame.WATCH_TARGET_PREFIX;
         feed(new EdgeFrame.WatchCreate(watchId, 0, kind, bytes(prefix), WatchCursor.fromNow(),
                 initial ? EdgeFrame.WATCH_FLAG_WITH_INITIAL_SNAPSHOT : 0));
+        held.putIfAbsent(watchId, new HashMap<>());
+    }
+
+    /** Creates a from-now watch of one key. */
+    void createKey(long watchId, String key) {
+        feed(new EdgeFrame.WatchCreate(watchId, 0, EdgeFrame.WATCH_TARGET_KEY, bytes(key), WatchCursor.fromNow(), 0));
         held.putIfAbsent(watchId, new HashMap<>());
     }
 
