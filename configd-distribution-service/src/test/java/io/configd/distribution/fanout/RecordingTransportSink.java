@@ -5,6 +5,7 @@ import io.configd.distribution.wire.ErrorCode;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Predicate;
 
 final class RecordingTransportSink implements TransportSink {
 
@@ -15,6 +16,8 @@ final class RecordingTransportSink implements TransportSink {
 
     private int blockNext;
 
+    private Predicate<EdgeFrame> refusing;
+
     @Override
     public boolean offer(EdgeFrame frame) {
         if (closed) {
@@ -22,6 +25,9 @@ final class RecordingTransportSink implements TransportSink {
         }
         if (blockNext > 0) {
             blockNext--;
+            return false;
+        }
+        if (refusing != null && refusing.test(frame)) {
             return false;
         }
         sent.add(frame);
@@ -37,6 +43,11 @@ final class RecordingTransportSink implements TransportSink {
 
     void blockNextOffers(int n) {
         this.blockNext = n;
+    }
+
+    /** Refuses every frame {@code refusing} matches until it is reset with {@code null}. */
+    void refuse(Predicate<EdgeFrame> refusing) {
+        this.refusing = refusing;
     }
 
     List<EdgeFrame> sent() {
