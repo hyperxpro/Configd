@@ -285,11 +285,18 @@ client in the process, or print what it sends. The providers neutralise each one
   connection, a verifier that accepts nothing beyond the standard check, and its own TLS context.
 - Logger levels: at DEBUG the AWS SDK's SigV4 signer logs the canonical request, which carries the signed
   `x-amz-security-token` (an STS session token), and at FINE the JDK's `sun.net.www.protocol.http.HttpURLConnection`
-  logs every request header. The AWS KMS provider switches both loggers to OFF on every operation (the SDK's
-  `software.amazon.awssdk` tree, including children given a level of their own, and the JDK logger), and refuses an
-  operation if a `System.LoggerFinder` other than java.util.logging still has that JDK logger enabled. Both are
+  logs every request header. The AWS KMS provider switches both off: the SDK's `software.amazon.awssdk` tree,
+  including every existing child given a level of its own, and the JDK logger. java.util.logging gives a logger the
+  level its logging configuration names when the logger is first created, and a fresh JVM creates the SDK's loggers
+  lazily, during the provider's warm-up and first call (an existing node's boot unseal). So the silencing runs before
+  and after the warm-up, and on each operation's worker thread before credentials are resolved and again before the
+  request is signed. The loggers known to print credentials (both SigV4 signers, the request logger, the JDK logger)
+  are also created up front and held OFF, so a configured level cannot reach them on first use. The provider refuses
+  an operation if a `System.LoggerFinder` other than java.util.logging still has that JDK logger enabled. Both are
   JVM-wide: another copy of the AWS SDK in the JVM, and every other `HttpURLConnection` user's FINE header trace,
-  are silenced too. The Azure provider silences its (relocated) SDK loggers the same way.
+  are silenced too. The Azure provider silences its relocated SDK loggers the same way: the azure-core, msal4j and
+  reactor roots, and every existing child with a level of its own, before and after its warm-up and on each
+  operation's worker thread.
 
 Failure messages from this provider carry the request path, the HTTP status and a fixed explanation
 only; Vault's response body is never quoted, because a proxy in the path can echo the request (and
@@ -484,8 +491,8 @@ A rotation policy that rotates on its own therefore needs step 2 each time befor
 Existing carriers keep unsealing with the version that sealed them, and the keyring term stays `1`. Configd has no
 online re-seal: a node's carrier names its sealing version for as long as that node's data lives. **Disabling or
 purging an old version, or dropping it from the list, therefore breaks every carrier sealed under it**, and those nodes
-refuse to boot (fail closed, HTTP 403 or 404 from Key Vault, or the unlisted-version refusal) until the version is
-enabled and listed again. Keep every version that any carrier names enabled and listed (each carrier's `azureKeyId`
+refuse to boot (fail closed: HTTP 403 or 404 from Key Vault, the provider's own refusal of a version Key Vault reports
+disabled, or the unlisted-version refusal) until the version is enabled and listed again. Keep every version that any carrier names enabled and listed (each carrier's `azureKeyId`
 context entry and its `KeyId` reference say which). Turn on soft delete and purge protection on the vault: a purged
 key cannot be recovered, and neither can the data it custodies.
 
@@ -525,8 +532,11 @@ Anything else fails the boot closed, naming the source but never the value. The 
 **Logging.** HTTP logging is forced to `NONE` in code: `AZURE_HTTP_LOG_DETAIL_LEVEL=body_and_headers` would otherwise
 log the wrap request, which carries K. The Azure SDK's own loggers (azure-core, azure-identity, msal4j, reactor; all
 relocated under `io.configd.kms.azure.shaded`) are switched off, because azure-core logs an HTTP failure's message,
-which quotes the response body, before throwing it. The provider's own log lines and failure messages are the
-diagnostics.
+which quotes the response body, before throwing it. That covers the three roots and every logger beneath them given a
+level of its own: a child level overrides an OFF parent in java.util.logging, which is what a configuration line such
+as `io.configd.kms.azure.shaded.com.azure.core.level = FINE` creates. The silencing is re-applied after the warm-up
+and on each operation's worker thread, because a logger first created later is given its configured level. The
+provider's own log lines and failure messages are the diagnostics.
 
 **Least-privilege RBAC.** Use a vault on the Azure RBAC permission model. The node's identity needs exactly four data
 actions on the one key: `Microsoft.KeyVault/vaults/keys/read` (the current version, and the public key a carrier's
