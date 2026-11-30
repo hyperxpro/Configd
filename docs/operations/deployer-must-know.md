@@ -87,8 +87,9 @@ if ignored) - what to do.**
   provider (`configd-kms-aws`, `-Dconfigd.raft.encryption.kms.provider=aws-kms`) ships the same way, as a
   self-contained shaded jar; it is tested against the moto emulator, not real AWS. An **Azure Key Vault**
   provider (`configd-kms-azure`, `-Dconfigd.raft.encryption.kms.provider=azure-key-vault`) ships as a shaded,
-  fully relocated jar; it is tested against the Lowkey Vault emulator, not real Azure, and every key version a
-  carrier names must stay enabled. Other cloud KMS/HSM backends can be added behind the same SPI without a core
+  fully relocated jar; it is tested against the Lowkey Vault emulator, not real Azure, it accepts only the key
+  versions its configuration lists (`configd.kms.azure.key.versions`: add a new version there after each rotation),
+  and every key version a carrier names must stay enabled and listed. Other cloud KMS/HSM backends can be added behind the same SPI without a core
   edit; only `local`, `vault-transit`, `aws-kms` and `azure-key-vault` ship today.
 - **Not covered by encryption at rest.** The **audit log stays HMAC-only** --
   audit metadata (config key **names**, principals) is **not** encrypted at rest.

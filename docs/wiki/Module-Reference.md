@@ -188,7 +188,10 @@ An external **AWS KMS** provider for off-host key custody, discovered via `Servi
 - `AwsKmsProvider` / `AwsKmsProviderFactory` -- seal/unseal the per-node keyring-custody secret with `Encrypt` /
   `Decrypt`, bound to the node by EncryptionContext
 - `AwsKmsClient` / `AwsKmsConfig` -- one deadline-bounded KMS call per operation, and the configuration
-- `AwsCredentialsChain` -- the SDK default credential chain, with IRSA's STS client on the provider's HTTP client
+- `AwsCredentialsChain` -- the SDK default credential chain, with IRSA's STS client on the provider's HTTP client,
+  refusing an https container or instance-metadata endpoint (fetched outside the provider's pinned TLS)
+- `AwsSdkLogging` -- the SDK's loggers and the JDK's `HttpURLConnection` header trace switched off per operation (both
+  print the STS session token)
 
 Dependencies: `configd-common`, AWS SDK for Java v2 (`kms`, `sts`, `url-connection-client`; no Netty, no Apache
 HTTP client). The main artifact is a **shaded** jar carrying the SDK, so it works dropped into `/app/libs`.
@@ -199,14 +202,15 @@ An external **Azure Key Vault** provider for off-host key custody, discovered vi
 (`META-INF/services/...KmsProviderFactory`; select with `-Dconfigd.raft.encryption.kms.provider=azure-key-vault`).
 
 - `AzureKeyVaultProvider` / `AzureKeyVaultProviderFactory` -- seal/unseal the per-node keyring-custody secret: a fresh
-  AES-256-GCM key K, wrapped by an RSA Key Vault key with RSA-OAEP-256, seals the secret with the node's AAD context
-  (`SealedCarrier` is the blob format)
+  AES-256-GCM key K, wrapped by an RSA Key Vault key with RSA-OAEP-256, seals the secret with the node's AAD context;
+  Key Vault signs the carrier (PS256) with the same key version, and unseal accepts only a configured version
+  (`key.id`, `key.versions`) whose signature verifies (`SealedCarrier` is the blob format)
 - `AzureKeyVaultClient` / `AzureKeyVaultConfig` / `KeyVaultKeyId` -- one deadline-bounded operation at an exact key
   version, and the configuration
 - `AzureCredentialChain` / `AmbientIdentity` -- workload identity then managed identity, with every token endpoint
   the process supplies validated first
-- `ProviderHttpClient` / `AzureSdkLogging` -- the one JDK HTTP client per operation (no ambient proxy, torn down at
-  the deadline), and the SDK's own logging switched off
+- `ProviderHttpClient` / `AzureSdkLogging` -- the one JDK HTTP client per operation (no ambient proxy, its own trust,
+  hostname verification and HTTP/1.1 pinned, torn down at the deadline), and the SDK's own logging switched off
 
 Dependencies: `configd-common`, the Azure SDK for Java (`azure-security-keyvault-keys`, `azure-identity`,
 `azure-core-http-jdk-httpclient`; no Netty, no JNA). The main artifact is a **shaded** jar with every third-party
