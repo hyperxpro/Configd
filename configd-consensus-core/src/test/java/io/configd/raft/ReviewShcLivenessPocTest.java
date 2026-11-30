@@ -127,6 +127,36 @@ class ReviewShcLivenessPocTest {
      */
     @Test
     void oneLostAppendEntriesDoesNotTurnTheWalkBackIntoOneStepPerHeartbeat() {
+        int beats = heartbeatsUntilTheNewLeaderCommits(1, 100);
+        assertTrue(beats <= 3,
+                "after one lost frame the leader must still walk back at round-trip speed, not one index per "
+                        + "heartbeat: the leader took " + beats + " heartbeats (" + beats * 50 + " ticks) to commit");
+    }
+
+    /**
+     * F2 pinned to the MiniJepsenSweepTest seed-1 failure on c1ca082. There the leader n1 (term 8) held
+     * inflightCount 6 toward n0 for the whole 3000-tick convergence window, and staleRejections cycled 5..1, so
+     * each walk-back step for n0 cost six rejections and only one of them was answered without a heartbeat:
+     * n0's nextIndex moved 484 to 474 in 3000 ticks with 27 steps to go, and n4 (one phantom) moved 494 to 435
+     * with 189 to go. Here the six phantoms are the new leader's first probe and the AppendEntries its first five
+     * proposals broadcast, all lost; then the link is perfect. The follower is 38 entries behind, and the budget
+     * is the sweep's own 3000 ticks (60 heartbeats). 985dd04 commits on the first heartbeat.
+     */
+    @Test
+    void sixLostAppendEntriesDoNotStallANewLeaderBeyondTheMiniJepsenConvergenceBudget() {
+        int beats = heartbeatsUntilTheNewLeaderCommits(6, 300);
+        assertTrue(beats <= 60,
+                "with six frames lost and a perfect link afterwards, the 2-voter group must commit within the "
+                        + "MiniJepsen budget of 3000 ticks; it took " + beats + " heartbeats (" + beats * 50
+                        + " ticks)");
+    }
+
+    /**
+     * Two voters, the leader 40 entries at term 1 and the follower 2. After the election the leader's first probe
+     * and the AppendEntries of {@code lost - 1} proposals are lost; then every message is delivered in order.
+     * Returns the heartbeats until the leader commits its whole log, which needs the follower.
+     */
+    private static int heartbeatsUntilTheNewLeaderCommits(int lost, int maxBeats) {
         Recorder leaderTx = new Recorder();
         Recorder followerTx = new Recorder();
         RaftLog leaderLog = seeded(40);
@@ -152,27 +182,31 @@ class ReviewShcLivenessPocTest {
             }
         }
         assertEquals(RaftRole.LEADER, leader.role());
-        long noop = leaderLog.lastIndex();
-        assertEquals(41, noop, "precondition: the new leader's no-op follows the 40 seeded entries");
+        assertEquals(41, leaderLog.lastIndex(), "precondition: the new leader's no-op follows the 40 seeded entries");
+        for (int i = 1; i < lost; i++) {
+            assertEquals(ProposalResult.ACCEPTED, leader.propose(CMD).result());
+        }
+        long target = leaderLog.lastIndex();
 
-        // The leader's first probe to the follower is lost (say the connection was being re-established).
-        boolean dropped = leaderTx.dropFirstAppendEntries();
-        relayUntilQuiet(leaderTx, follower, followerTx, leader);
+        // Those frames are lost (a reconnect, a restarting follower, or outbound-queue drop-oldest).
+        int dropped = 0;
+        while (leaderTx.dropFirstAppendEntries()) {
+            dropped++;
+        }
+        assertEquals(lost, dropped, "precondition: exactly " + lost + " AppendEntries were lost");
+        assertEquals(lost, leader.inflightCountForTest(N2), "precondition: each lost frame is a phantom in flight");
 
         int heartbeatTicks = leader.heartbeatTimeoutTicksForTest();
+        assertEquals(50, heartbeatTicks);
         int beats = 0;
-        while (leaderLog.commitIndex() < noop && beats < 100) {
+        while (leaderLog.commitIndex() < target && beats < maxBeats) {
             for (int t = 0; t < heartbeatTicks; t++) {
                 leader.tick();
             }
             beats++;
             relayUntilQuiet(leaderTx, follower, followerTx, leader);
         }
-        assertTrue(dropped, "precondition: one AppendEntries was lost");
-        assertTrue(beats <= 3,
-                "after one lost frame the leader must still walk back at round-trip speed, not one index per "
-                        + "heartbeat: the no-op at " + noop + " took " + beats + " heartbeats ("
-                        + beats * heartbeatTicks + " ticks) to commit");
+        return beats;
     }
 
     // ---------------------------------------------------------------------------------------------------------
