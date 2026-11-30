@@ -1036,7 +1036,9 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
                 }
                 continue;
             }
-            long position = shardPosition(g);
+            // The drain resumes from its own cursor, which a catch-up taken from the store can have moved past the
+            // ring (an install before its listener raised the ring's floor): the watch is sent nothing at or below it.
+            long position = Math.max(shardPosition(g), cores.get(g).cursor());
             shards.add(new EdgeFrame.ShardMode(g, position, EdgeFrame.Mode.TAIL));
             if (cores.get(g).state() == FanOutSessionCore.SessionState.CATCHUP) {
                 sinks.get(g).joinedMidCatchUp(entry, position);
