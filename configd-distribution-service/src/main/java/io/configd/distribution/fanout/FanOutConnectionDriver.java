@@ -270,17 +270,21 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
     private final Map<Integer, EdgeFrame.ShardMode> pendingShardModes = new LinkedHashMap<>();
 
     /**
-     * The most coalesced {@code WATCH_PROGRESS} frames one sweep offers. A bookmark round is one frame per live watch,
-     * up to {@link #MAX_LIVE_WATCHES_PER_CONNECTION}, far more than a bounded transport queue holds (the reference
-     * transports hold 64 frames), so a round runs over as many sweeps as it needs, after each sweep's data.
+     * The most coalesced {@code WATCH_PROGRESS} frames one sweep offers. Up to {@link #MAX_LIVE_WATCHES_PER_CONNECTION}
+     * watches can be due at once, far more than a bounded transport queue holds (the reference transports hold 64
+     * frames), so the due watches are served over as many sweeps as it takes, after each sweep's data.
      */
     static final int MAX_PROGRESS_FRAMES_PER_SWEEP = 16;
 
     /**
-     * Session-thread-only: the bookmarks still owed in the current round, 0 when none is running. An idle shard's
-     * heartbeat starts a round ({@link #onIdleProgress}); {@link #emitProgressRound} sends it.
+     * Session-thread-only: per live watch, aligned with its covered gids, when the driver last told it its position on
+     * that shard: its {@code WATCH_CREATED}, a {@code WATCH_EVENT}, a base's {@code WATCH_SNAPSHOT_END} or a bookmark.
+     * A watch is owed a bookmark once any of them is {@code heartbeatMs} old ({@link #emitDueBookmarks}).
      */
-    private int progressOwed;
+    private final Map<Long, long[]> toldMillis = new java.util.HashMap<>();
+
+    /** Session-thread-only: the time of the sweep in progress, stamped on what the sinks report sending. */
+    private long sweepNowMillis;
 
     /** Session-thread-only: the watch the last bookmark went to; the rotation resumes at the next id above it. */
     private long progressResumeAfter = Long.MIN_VALUE;
@@ -451,6 +455,7 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
                 clock, event -> onDemotionEvent(g, event));
         core.setCatchUpServed(sink::lastCatchUpServed);
         core.holdDrainWhile(sink::basesOwed);
+        core.setNotifyDelivered(sink::lastNotifyDelivered);
         cores.put(g, core);
         sinks.put(g, sink);
         filteringReplaySources.put(g, frs);
@@ -791,6 +796,9 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
         watchRegistry.register(new WatchRegistry.WatchEntry(
                 watchId, edgeIdentity, edgeRoles, target, coveredGids,
                 startCursorS(create.cursor(), primaryGid), create.flags()));
+        long[] told = new long[coveredGids.length];
+        java.util.Arrays.fill(told, clock.currentTimeMillis()); // its WATCH_CREATED names every covered shard
+        toldMillis.put(watchId, told);
         if (!coreSubscribed) {
             coreSubscribed = true;
             lastReauthVersion = versionAtCreate;
@@ -1061,6 +1069,7 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
      * and their frames are not sent ({@link WatchMultiplexSink}).
      */
     private void onWatchRemoved(WatchRegistry.WatchEntry removed) {
+        toldMillis.remove(removed.watchId());
         WatchMultiplexSink primary = sinks.get(primaryGid);
         if (primary != null && primary.snapshotOwner() == removed.watchId()) {
             for (FilteringReplaySource frs : filteringReplaySources.values()) {
@@ -1237,49 +1246,75 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
     }
 
     /**
-     * Starts a bookmark round of one {@code WATCH_PROGRESS} per live watch, unless one is still running (several idle
-     * shards heartbeat in one sweep). The round is sent by {@link #emitProgressRound}, so this never refuses: a
-     * bookmark the transport has no room for waits for a later sweep and is not a sign the transport is gone.
+     * A shard drain's idleness starts nothing: a watch is bookmarked on a cadence of its own ({@link #emitDueBookmarks}),
+     * which an idle shard's watches reach anyway. Never refuses (a refused heartbeat would read as transport-gone).
      */
     @Override
     public boolean onIdleProgress(long serverNowMillis) {
-        if (progressOwed == 0) {
-            progressOwed = watchRegistry.liveCount();
-        }
         return true;
     }
 
+    @Override
+    public void onWatchTold(long watchId, int gid) {
+        long[] told = toldMillis.get(watchId);
+        WatchRegistry.WatchEntry e = watchRegistry.get(watchId);
+        if (told == null || e == null) {
+            return;
+        }
+        int[] covered = e.coveredGids();
+        for (int i = 0; i < covered.length; i++) {
+            if (covered[i] == gid) {
+                told[i] = sweepNowMillis;
+                return;
+            }
+        }
+    }
+
     /**
-     * Sends up to {@link #MAX_PROGRESS_FRAMES_PER_SWEEP} of the current round's coalesced {@code WATCH_PROGRESS}
-     * frames, after the sweep's data and bases, rotating over the live watches in id order from where the last one
-     * stopped, so the bookmarks reach every live watch in turn. A frame is an N-component vector over the watch's
+     * Sends a coalesced {@code WATCH_PROGRESS} to every live watch that has been told nothing about one of its covered
+     * shards for {@code heartbeatMs} (W5-7), whatever its shards' drains are doing: a busy shard whose commits match
+     * none of a watch's keys sends that watch nothing else, and without a bookmark its client would hold, and
+     * acknowledge, no position past its start. Up to {@link #MAX_PROGRESS_FRAMES_PER_SWEEP} a sweep, after the sweep's
+     * data and bases, taking the due watches in id order from where the last bookmark stopped, so every due watch is
+     * reached in turn. A frame is an N-component vector over the watch's
      * covered shards, each component that shard's DRAINED cursor (the no-silent-gap clamp is structural - the
      * component IS the drained cursor, never the raw buffer tip). An idle-but-healthy shard's component advances over
      * non-matching commits (the core drains the whole shard); a lagging shard's freezes while {@code server_now}
      * advances - quiet distinguishable from lagging. A shard whose base the watch is still owed has no component (W5-7,
      * W6-1): the drained cursor is not a position the watch holds until the base is on the wire. A refused offer ends
-     * this sweep's share of the round; the next sweep resumes at the same watch.
+     * this sweep's bookmarks; the next sweep resumes at the same watch.
      */
-    private void emitProgressRound(long nowMillis) {
-        int live = watchRegistry.liveCount();
-        progressOwed = Math.min(progressOwed, live);
-        if (progressOwed == 0) {
+    private void emitDueBookmarks(long nowMillis) {
+        List<WatchRegistry.WatchEntry> due = new ArrayList<>();
+        for (WatchRegistry.WatchEntry e : watchRegistry.liveEntries()) {
+            long[] told = toldMillis.get(e.watchId());
+            if (told == null) {
+                continue;
+            }
+            for (long t : told) {
+                if (nowMillis - t >= config.heartbeatMs()) {
+                    due.add(e);
+                    break;
+                }
+            }
+        }
+        if (due.isEmpty()) {
             return;
         }
-        List<WatchRegistry.WatchEntry> order = new ArrayList<>(watchRegistry.liveEntries());
-        order.sort(java.util.Comparator.comparingLong(WatchRegistry.WatchEntry::watchId));
+        due.sort(java.util.Comparator.comparingLong(WatchRegistry.WatchEntry::watchId));
+        int n = due.size();
         int start = 0;
-        while (start < live && order.get(start).watchId() <= progressResumeAfter) {
+        while (start < n && due.get(start).watchId() <= progressResumeAfter) {
             start++;
         }
-        int budget = Math.min(progressOwed, MAX_PROGRESS_FRAMES_PER_SWEEP);
+        int budget = Math.min(n, MAX_PROGRESS_FRAMES_PER_SWEEP);
         for (int i = 0; i < budget; i++) {
-            WatchRegistry.WatchEntry e = order.get((start + i) % live);
+            WatchRegistry.WatchEntry e = due.get((start + i) % n);
             if (!dataSink.offer(new EdgeFrame.WatchProgress(e.watchId(), progressVector(e), nowMillis))) {
                 return;
             }
             progressResumeAfter = e.watchId();
-            progressOwed--;
+            java.util.Arrays.fill(toldMillis.get(e.watchId()), nowMillis);
             basesProgressed = true;
         }
     }
@@ -1428,13 +1463,14 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
      * Sweeps the shard cores in ascending-gid order on the session thread - the single-writer
      * discipline that lets the N cores + the shared registry stay lock-free ({@code readSince} is
      * lock-free multi-reader). Resets the per-sweep demotion-report flags first; after the cores, sends
-     * this sweep's share of a bookmark round a shard core's idle heartbeat started. Stops at the first
+     * this sweep's share of the bookmarks the live watches are due. Stops at the first
      * core that reaches {@code CLOSED} (a terminal, e.g. GAP_UNRECOVERABLE, already surfaced its
      * per-watch cancels via that shard's decorator); {@link #runSessionLoop} then tears the connection
      * down. Package-private: the deterministic test seam (a test acting as the session thread drains
      * commands, then calls this).
      */
     void sweep(long nowMillis) {
+        sweepNowMillis = nowMillis;
         distressReportedThisSweep = false;
         gapReportedThisSweep = false;
         flushControl();
@@ -1461,7 +1497,7 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
                 return;
             }
         }
-        emitProgressRound(nowMillis);
+        emitDueBookmarks(nowMillis);
         maybeEmitSignedProgress(nowMillis);
     }
 

@@ -48,16 +48,21 @@ import java.util.Map;
  *                                         build the N-ShardMode vector)
  *   NOTIFY([CommitNotification])       -&gt; per live watch, per notification: filter target; if any
  *                                         change matches, WATCH_EVENT(watchId, gid, seq, commitTs, changes)
- *                                         (one event per shard-commit; never split/coalesce)
+ *                                         (one event per shard-commit; never split/coalesce). A
+ *                                         NOTIFY that matched no watch is accepted with nothing sent,
+ *                                         and the core does not count it as in flight or delivered
  *                                         EXCEPT a full_chain_verify watch (W5-2 / W8-4a): the signed chain is
  *                                         forwarded as NOTIFY, each delta's leader signature verified and then
  *                                         re-signed over its gid (ServingNodeSigner). Never an unsigned
  *                                         WATCH_EVENT, never an unbound delta.
- *   HEARTBEAT(latestSeq, serverNow)    -&gt; Coordinator.onIdleProgress(serverNow) (the driver emits ONE
- *                                         coalesced N-component WATCH_PROGRESS per live watch, a
- *                                         bounded number per sweep; each component is that shard's
- *                                         drained cursor, clamped so it never advertises past what
- *                                         was actually drained)
+ *   HEARTBEAT(latestSeq, serverNow)    -&gt; Coordinator.onIdleProgress(serverNow), which starts nothing:
+ *                                         the driver sends each watch ONE coalesced N-component
+ *                                         WATCH_PROGRESS when it has been told nothing about one of
+ *                                         its shards for heartbeatMs (this sink reports every event
+ *                                         and base END it sends, Coordinator.onWatchTold), a bounded
+ *                                         number per sweep; each component is that shard's drained
+ *                                         cursor, clamped so it never advertises past what was
+ *                                         actually drained)
  *   SNAPSHOT_{BEGIN,CHUNK,END}         -&gt; WATCH_SNAPSHOT_{BEGIN,CHUNK,END}(snapshotOwner, gid, ...)
  *                                         (this shard's catch-up maps to the FIXED drain-owning
  *                                         watch - captured once, not per-frame; the snapshot
@@ -118,13 +123,19 @@ final class WatchMultiplexSink implements TransportSink {
         void onShardCreated(int gid, long latestSeq, EdgeFrame.Mode mode);
 
         /**
-         * A shard core's idle heartbeat cadence fired; emit ONE coalesced {@code WATCH_PROGRESS}
-         * per live watch (deduped so several idle shards in one sweep produce a single round).
+         * A shard core's idle heartbeat cadence fired. The driver bookmarks each watch on a cadence of its own
+         * ({@link #onWatchTold}), so a shard's idleness starts nothing.
          *
-         * @return {@code true}: the bookmarks are sent by the driver within its own bound, so a heartbeat is
-         *         never refused (the core reads a refused one as transport-gone)
+         * @return {@code true}: a heartbeat is never refused (the core reads a refused one as transport-gone)
          */
         boolean onIdleProgress(long serverNowMillis);
+
+        /**
+         * A frame that tells {@code watchId} its position on shard {@code gid} (a {@code WATCH_EVENT} or a base's
+         * {@code WATCH_SNAPSHOT_END}) was accepted by the transport: the watch is not owed a bookmark of that shard
+         * for another heartbeat interval.
+         */
+        void onWatchTold(long watchId, int gid);
     }
 
     private final TransportSink delegate;
@@ -150,6 +161,9 @@ final class WatchMultiplexSink implements TransportSink {
 
     /** Session-thread-only: whether the last catch-up END this sink accepted from its core went to the drain owner. */
     private boolean lastCatchUpServed = true;
+
+    /** Session-thread-only: whether the last NOTIFY this sink accepted from its core put a frame on the wire. */
+    private boolean lastNotifyDelivered = true;
 
     /** Session-thread-only close-once guard (the core closes at most once; defensive). */
     private boolean closed;
@@ -251,6 +265,15 @@ final class WatchMultiplexSink implements TransportSink {
         return lastCatchUpServed;
     }
 
+    /**
+     * Whether the core's last NOTIFY reached a watch: false when it was accepted with nothing sent, because no live
+     * watch matched any of its commits (or every one that did is still owed its base). True on a legacy connection,
+     * whose NOTIFYs pass through.
+     */
+    boolean lastNotifyDelivered() {
+        return lastNotifyDelivered;
+    }
+
     /** Records a watch acked {@code TAIL} at {@code position} while this shard's drain is mid catch-up. */
     void joinedMidCatchUp(WatchRegistry.WatchEntry entry, long position) {
         midCatchUpJoiners.add(new Joiner(entry, position));
@@ -320,6 +343,7 @@ final class WatchMultiplexSink implements TransportSink {
             if (!delegate.offer(new EdgeFrame.WatchSnapshotEnd(id, gid, b.seq))) {
                 return progressed ? BaseFlush.PROGRESSED : BaseFlush.BLOCKED;
             }
+            coordinator.onWatchTold(id, gid);
             owedBases.pollFirst();
             if (owedBasesFor(id) == 0) {
                 baseFloors.put(id, b.seq);
@@ -414,6 +438,9 @@ final class WatchMultiplexSink implements TransportSink {
                 se.snapshotSeq()))) {
             return false;
         }
+        if (served) {
+            coordinator.onWatchTold(snapshotOwnerWatchId, gid);
+        }
         lastCatchUpServed = served;
         for (Joiner j : midCatchUpJoiners) {
             if (registry.get(j.entry().watchId()) == j.entry() && se.snapshotSeq() > j.position()) {
@@ -442,12 +469,14 @@ final class WatchMultiplexSink implements TransportSink {
         // snapshots); the undelivered tail is re-driven and the driver dedups by seq. Iterate
         // watches outer / notifications inner so each (watch_id, gid) substream stays contiguous and
         // ascending in S.
+        lastNotifyDelivered = false;
         for (WatchRegistry.WatchEntry entry : registry.liveEntries()) {
             WatchTarget target = entry.target();
             if (target.fullChainVerify()) {
                 if (!forwardSignedChain(entry, n)) {
                     return false;
                 }
+                lastNotifyDelivered = true;
                 continue;
             }
             Long floor = baseFloors.get(entry.watchId());
@@ -468,6 +497,8 @@ final class WatchMultiplexSink implements TransportSink {
                 if (!delegate.offer(event)) {
                     return false;
                 }
+                lastNotifyDelivered = true;
+                coordinator.onWatchTold(entry.watchId(), gid);
             }
         }
         return true; // all matching events accepted (or nothing matched: vacuously accepted)

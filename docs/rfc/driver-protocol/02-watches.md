@@ -556,11 +556,13 @@ WATCH_PROGRESS payload:
 **W5-7.** `WATCH_PROGRESS` is the **bookmark** (etcd `progress_notify` analog). It carries, with **no
 events**, the current per-shard `S` for the watch's covered shards, so an **idle** watcher can advance its
 cursor components (W4-4) and so the driver can compute the per-shard staleness frontier (W8-3). The server
-**MUST** emit `WATCH_PROGRESS` **periodically** for an otherwise-idle watch. The reference server starts a round of
-one per live watch whenever one of the connection's shard drains has been idle for `heartbeatMs` (unless a round is
-still running), and sends a bounded number of them per session sweep, after that sweep's data, taking the watches in
-turn: a connection with more watches than its outbound queue holds gets every bookmark over a few sweeps, and a
-bookmark the queue refuses waits for a later sweep; it never closes the connection.
+**MUST** emit `WATCH_PROGRESS` **periodically** for an otherwise-idle watch. The reference server owes a watch a
+bookmark once, for one of its covered shards, it has sent the watch nothing that names its position there (its
+`WATCH_CREATED`, a `WATCH_EVENT`, a base's `WATCH_SNAPSHOT_END`, or a bookmark) for `heartbeatMs`, whatever that
+shard's drain is doing: a watch whose keys see no commits on a busy shard is bookmarked like one on a quiet shard. It
+sends a bounded number of bookmarks per session sweep, after that sweep's data, taking the due watches in turn: a
+connection with more watches than its outbound queue holds gets every bookmark over a few sweeps, and a bookmark the
+queue refuses waits for a later sweep; it never closes the connection.
 
 A bookmark component is bounded on **both** sides:
 
@@ -1306,7 +1308,9 @@ the existing `CURSOR_ACK` flow-control and `SlowConsumerGovernor` ladder
 (HEALTHY→SLOW→CATCHUP→QUARANTINED→UNHEALTHY) and the existing `ErrorCode` taxonomy unchanged (plus W7-5a).
 
 The reference server demotes a shard's drain (`DEMOTED_TO_CATCHUP`, then a catch-up) when what it has delivered runs
-more than `ackLagDemoteSeqs` (default 8192) ahead of the connection's `CURSOR_ACK`. A catch-up moves what has been
+more than `ackLagDemoteSeqs` (default 8192) ahead of the connection's `CURSOR_ACK`. A commit that no watch on the
+connection matches puts nothing on the wire: the drain moves past it, but it is neither delivered nor in flight, and
+the watches learn the new position from their bookmarks. A catch-up moves what has been
 delivered to the shard's position in one step, and no client can acknowledge it before it has received and applied
 it, so until the client acknowledges a position at or past the catch-up's, only what was delivered after the catch-up
 counts against that bound. A catch-up that stays unacknowledged for `catchUpAckDeadlineMs` (default 10 s), counted
