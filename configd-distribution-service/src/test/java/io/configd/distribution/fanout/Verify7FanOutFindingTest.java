@@ -13,7 +13,6 @@ import io.configd.store.ConfigMutation;
 import io.configd.store.ConfigSnapshot;
 import io.configd.store.HamtMap;
 import io.configd.store.VersionedValue;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
@@ -25,7 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Verification round 7, server fan-out findings (failing on purpose), each driven on the driver's session-thread seam
+ * Verification round 7, server fan-out findings, each driven on the driver's session-thread seam
  * ({@code drainInboundCommands} + {@code sweep}) so the schedule is exact.
  *
  * <ul>
@@ -81,7 +80,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *       does for its demotion notice), or tear the connection down when one is refused, never drop it.</li>
  * </ul>
  */
-@Tag("verify7-finding")
 class Verify7FanOutFindingTest {
 
     private final FakeClock clock = new FakeClock(1_000L);
