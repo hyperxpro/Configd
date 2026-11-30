@@ -25,9 +25,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * Snapshot-transfer failure recovery: recovery at the TRANSFER level, not chunk level.
  *
  * <p>A snapshot transfer is unacknowledged on the wire ({@code performSnapshotTransfer}
- * never advances {@code lastAckedSeq}), so a transfer lost in transit rebuilds ack-lag,
- * the session re-demotes, and the WHOLE snapshot is re-sent until the edge's CURSOR_ACK
- * confirms application. A chunk-level resume protocol would need per-chunk acks and
+ * never advances {@code lastAckedSeq}), so a transfer lost in transit stays unacknowledged,
+ * the session re-demotes once its acknowledgement deadline passes, and the WHOLE snapshot is
+ * re-sent until the edge's CURSOR_ACK confirms application. A chunk-level resume protocol would need per-chunk acks and
  * transfer-resume session state - new wire surface and new failure modes - while transfers
  * are snapshot-equivalent state whose re-send is idempotent.
  *
@@ -75,6 +75,10 @@ class SnapshotChunkResumeTest {
 
         sink.clear();
         clock.advance(10);
+        s.tick(clock.now());
+        assertTrue(sink.sentOfType(EdgeFrame.SnapshotBegin.class).isEmpty(),
+                "the edge has its acknowledgement deadline before the transfer counts as lost");
+        clock.advance(cfg.catchUpAckDeadlineMs());
         s.tick(clock.now());
         clock.advance(10);
         s.tick(clock.now());

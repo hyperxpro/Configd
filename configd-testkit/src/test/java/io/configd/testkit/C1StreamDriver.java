@@ -104,7 +104,11 @@ final class C1StreamDriver implements StreamDriver {
                            // idempotent, so an occasional extra demote is harmless).
                 250L,      // heartbeatMs
                 5L,        // idlePollMs
-                1_048_576);// snapshotChunkBytes
+                1_048_576) // snapshotChunkBytes
+                // Sim-scaled too (prod 10 s): a snapshot the edge network drops is re-sent once its
+                // acknowledgement deadline passes. 25 ms is above the sim's worst round trip (1 - 10 ms
+                // each way) plus the edge's apply, and leaves many retries inside the 600-tick drain window.
+                .withCatchUpAckDeadlineMs(25L);
     }
 
     C1StreamDriver() {

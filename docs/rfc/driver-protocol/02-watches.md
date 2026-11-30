@@ -1301,6 +1301,14 @@ watchers, with the explicit understanding that it **loads the consensus plane**.
 the existing `CURSOR_ACK` flow-control and `SlowConsumerGovernor` ladder
 (HEALTHY→SLOW→CATCHUP→QUARANTINED→UNHEALTHY) and the existing `ErrorCode` taxonomy unchanged (plus W7-5a).
 
+The reference server demotes a shard's drain (`DEMOTED_TO_CATCHUP`, then a catch-up) when what it has delivered runs
+more than `ackLagDemoteSeqs` (default 8192) ahead of the connection's `CURSOR_ACK`. A catch-up moves what has been
+delivered to the shard's position in one step, and no client can acknowledge it before it has received and applied
+it, so until the client acknowledges a position at or past the catch-up's, only what was delivered after the catch-up
+counts against that bound. A catch-up that stays unacknowledged for `catchUpAckDeadlineMs` (default 10 s), counted
+from when its last frame was queued, is treated as lost: the drain demotes and sends it again. The reference drivers
+acknowledge a base as soon as they have applied it.
+
 **Backpressure and abuse control are per-CONNECTION in v1.** `CURSOR_ACK(seq)` is a **connection-level
 scalar** (it carries **no** `watch_id`), and `SlowConsumerGovernor` acts **per connection / identity** — so
 **all** multiplexed watches on one connection **share fate**: a single slow or greedy watch can demote

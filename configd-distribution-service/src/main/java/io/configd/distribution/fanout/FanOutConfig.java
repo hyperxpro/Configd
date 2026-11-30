@@ -21,7 +21,11 @@ import java.util.Set;
  * @param ackLagDemoteSeqs      ack-lag demotion threshold: demote when
  *                              {@code latestOffered - lastAcked} exceeds this
  *                              ({@code edge.fanout.session.ackLagDemoteSeqs}, default 8192;
- *                              metric {@code edge_fanout_demotions_total{reason=ack_lag}})
+ *                              metric {@code edge_fanout_demotions_total{reason=ack_lag}}).
+ *                              Until the client acknowledges a catch-up, only what was
+ *                              offered after it counts, and the catch-up itself is demoted
+ *                              and sent again once it has gone unacknowledged for
+ *                              {@code catchUpAckDeadlineMs}
  * @param heartbeatMs           heartbeat cadence when otherwise idle
  *                              ({@code edge.fanout.heartbeatMs}, default 250;
  *                              metric {@code edge_fanout_heartbeats_total})
@@ -43,6 +47,17 @@ import java.util.Set;
  *                              plane ONLY - multi-shard WATCH is served at N>1 regardless. Default
  *                              {@code false} (fail-closed); never consulted at N=1 (one shard is the
  *                              whole keyspace).
+ * @param catchUpAckDeadlineMs  how long a client has to acknowledge a catch-up that leaves it
+ *                              more than {@code ackLagDemoteSeqs} behind, counted from when the
+ *                              transport accepted the catch-up's last frame (default
+ *                              {@value #DEFAULT_CATCH_UP_ACK_DEADLINE_MS} ms). It covers the
+ *                              frames still queued for the client, the client applying the
+ *                              snapshot and the acknowledgement's way back; past it the catch-up
+ *                              counts as lost and is demoted and sent again. A client slower than
+ *                              this is sent the catch-up once more and acknowledges the first
+ *                              copy meanwhile, so it costs one extra transfer, not a demotion
+ *                              loop. Simulations with millisecond-scale runs scale it down, as
+ *                              they do {@code ackLagDemoteSeqs}.
  */
 public record FanOutConfig(
         int queueFrames,
@@ -55,8 +70,12 @@ public record FanOutConfig(
         int snapshotChunkBytes,
         boolean serverSidePrefixFilter,
         Set<String> strongReadPrefixes,
-        boolean allowPartialShardView
+        boolean allowPartialShardView,
+        long catchUpAckDeadlineMs
 ) {
+
+    /** The default {@link #catchUpAckDeadlineMs}: 40 default heartbeat intervals. */
+    public static final long DEFAULT_CATCH_UP_ACK_DEADLINE_MS = 10_000L;
 
     public FanOutConfig {
         strongReadPrefixes = strongReadPrefixes == null ? Set.of() : Set.copyOf(strongReadPrefixes);
@@ -97,6 +116,19 @@ public record FanOutConfig(
             throw new IllegalArgumentException("snapshotChunkBytes " + snapshotChunkBytes
                     + " exceeds codec cap " + io.configd.distribution.wire.EdgeFrameCodec.MAX_SNAPSHOT_CHUNK_BYTES);
         }
+        if (catchUpAckDeadlineMs <= 0) {
+            throw new IllegalArgumentException("catchUpAckDeadlineMs must be positive: " + catchUpAckDeadlineMs);
+        }
+    }
+
+    /** As the canonical constructor, with the default {@link #catchUpAckDeadlineMs}. */
+    public FanOutConfig(int queueFrames, int queueWarnPct, int batchMaxNotifications,
+                        int batchMaxBytes, long ackLagDemoteSeqs, long heartbeatMs,
+                        long idlePollMs, int snapshotChunkBytes, boolean serverSidePrefixFilter,
+                        Set<String> strongReadPrefixes, boolean allowPartialShardView) {
+        this(queueFrames, queueWarnPct, batchMaxNotifications, batchMaxBytes, ackLagDemoteSeqs,
+                heartbeatMs, idlePollMs, snapshotChunkBytes, serverSidePrefixFilter, strongReadPrefixes,
+                allowPartialShardView, DEFAULT_CATCH_UP_ACK_DEADLINE_MS);
     }
 
     /**
@@ -131,7 +163,7 @@ public record FanOutConfig(
     public FanOutConfig withServerSidePrefixFilter(boolean on, Set<String> strongReadPrefixes) {
         return new FanOutConfig(queueFrames, queueWarnPct, batchMaxNotifications, batchMaxBytes,
                 ackLagDemoteSeqs, heartbeatMs, idlePollMs, snapshotChunkBytes, on, strongReadPrefixes,
-                allowPartialShardView);
+                allowPartialShardView, catchUpAckDeadlineMs);
     }
 
     /**
@@ -143,7 +175,14 @@ public record FanOutConfig(
     public FanOutConfig withAllowPartialShardView(boolean on) {
         return new FanOutConfig(queueFrames, queueWarnPct, batchMaxNotifications, batchMaxBytes,
                 ackLagDemoteSeqs, heartbeatMs, idlePollMs, snapshotChunkBytes, serverSidePrefixFilter,
-                strongReadPrefixes, on);
+                strongReadPrefixes, on, catchUpAckDeadlineMs);
+    }
+
+    /** This config with another {@link #catchUpAckDeadlineMs}. */
+    public FanOutConfig withCatchUpAckDeadlineMs(long deadlineMs) {
+        return new FanOutConfig(queueFrames, queueWarnPct, batchMaxNotifications, batchMaxBytes,
+                ackLagDemoteSeqs, heartbeatMs, idlePollMs, snapshotChunkBytes, serverSidePrefixFilter,
+                strongReadPrefixes, allowPartialShardView, deadlineMs);
     }
 
     public int queueWarnThresholdFrames() {

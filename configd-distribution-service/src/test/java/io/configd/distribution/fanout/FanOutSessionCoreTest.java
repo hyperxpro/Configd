@@ -268,14 +268,16 @@ class FanOutSessionCoreTest {
         for (long i = 1; i <= 5; i++) {
             buffer.publish(put(i, "k" + i, "v"));
         }
-        // With ackLagDemoteSeqs at 2, streaming 5 notifications with no ack leaves cursor
-        // minus lastAcked at 5, which exceeds 2 and triggers a demotion.
+        // With ackLagDemoteSeqs at 2, streaming 4 notifications with no ack leaves cursor
+        // minus lastAcked at 4, which exceeds 2 and triggers a demotion. (A resume at 1 is
+        // TAIL: streamed data counts at once, unlike a catch-up, which gets its deadline.)
         FanOutConfig cfg = new FanOutConfig(64, 80, 64, 262_144, 2L, 250L, 5L, 1_048_576);
         FanOutSessionCore s = session(buffer, snapshotAt(5), cfg);
-        s.onSubscribe(subscribe(0));
-        s.tick(clock.now()); // streams seqs 1 through 5; cursor 5, lastAcked 0
+        s.onSubscribe(subscribe(1));
+        s.tick(clock.now()); // streams seqs 2 through 5; cursor 5, lastAcked 1
+        assertEquals(4, sink.sentOfType(EdgeFrame.Notify.class).get(0).notifications().size());
         sink.clear();
-        s.tick(clock.now()); // ack lag of 5 exceeds the threshold of 2, so it demotes
+        s.tick(clock.now()); // ack lag of 4 exceeds the threshold of 2, so it demotes
         assertEquals(SessionState.catchup(), s.state());
         assertEquals(DemotionEvent.REASON_ACK_LAG, s.lastDemotion().reason());
     }

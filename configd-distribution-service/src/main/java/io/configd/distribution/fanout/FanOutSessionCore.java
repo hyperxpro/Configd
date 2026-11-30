@@ -120,6 +120,15 @@ public final class FanOutSessionCore {
 
     private long lastAckedSeq;
 
+    /**
+     * The position of the last catch-up sent to the client, and when its last frame was accepted. Until the client
+     * acknowledges it, ack lag is counted from it: the client cannot have acknowledged a snapshot it is still
+     * receiving, so the jump to it is not lag ({@link #ackLagBreached}).
+     */
+    private long catchUpSeq;
+
+    private long catchUpAtMillis;
+
     /** In-flight NOTIFY frames, by their highest contained seq, awaiting CURSOR_ACK. FIFO. */
     private final Deque<Long> inFlightFrameMaxSeq = new ArrayDeque<>();
 
@@ -267,6 +276,7 @@ public final class FanOutSessionCore {
         this.lastAckedSeq = cursor;
         this.lastAdvertisedCoveredS = cursor;
         this.highestDeliveredSeq = cursor;
+        this.catchUpSeq = cursor;
 
         // Server-side prefix filtering is active only when the deployment posture is on, the edge
         // opted in (acceptsFiltered), and the subscription is a non-empty prefix set. When inactive
@@ -376,7 +386,7 @@ public final class FanOutSessionCore {
         }
 
         if (state == SessionState.CATCHUP && catchupSnapshotOwed) {
-            emittedThisTick |= performSnapshotTransfer();
+            emittedThisTick |= performSnapshotTransfer(nowMillis);
             // performSnapshotTransfer resumes STREAMING (or closes on an unrecoverable replay).
         }
 
@@ -399,10 +409,10 @@ public final class FanOutSessionCore {
         // (highestDeliveredSeq - lastAcked), NOT the raw cursor: under filtering the cursor
         // advances over skipped deltas via the covered-S, which the edge acks wholesale on the
         // HEARTBEAT and is not a backlog of unconfirmed data, so charging it would spuriously
-        // demote a healthy narrow edge. In classic mode highestDeliveredSeq == cursor, so this is
-        // byte-identical to the previous cursor-based check (incl. the post-snapshot re-demote of
-        // an unconfirmed snapshot, whose cutover advances highestDeliveredSeq).
-        if (highestDeliveredSeq - lastAckedSeq > config.ackLagDemoteSeqs()) {
+        // demote a healthy narrow edge. In classic mode highestDeliveredSeq == cursor. A catch-up's
+        // cutover advances highestDeliveredSeq too (the snapshot is unconfirmed data); see
+        // ackLagBreached for how long the client has to confirm it.
+        if (ackLagBreached(nowMillis)) {
             demote(DemotionEvent.REASON_ACK_LAG);
             return true; // demoted (the notice is emitted, or parked as would-block)
         }
@@ -495,6 +505,25 @@ public final class FanOutSessionCore {
             }
         }
         return emitted;
+    }
+
+    /**
+     * Whether the client is more than {@code ackLagDemoteSeqs} behind what it was delivered and should be demoted. A
+     * catch-up moves the delivered position from where the client was to the shard's position in one step, and the
+     * client cannot acknowledge it before it has received and applied it, so until it acknowledges a position at or
+     * past the catch-up's, only what was delivered after the catch-up counts against the bound. The catch-up itself
+     * gets {@link FanOutConfig#catchUpAckDeadlineMs}: past it the catch-up is unconfirmed (lost on the way, or never
+     * applied) and the session demotes and sends it again, as it would for any unacknowledged data.
+     * Once the client acknowledges at or past the catch-up, the lag past the catch-up is never smaller than the lag
+     * past the acknowledgement, so the bound applies to the latter alone.
+     */
+    private boolean ackLagBreached(long nowMillis) {
+        long bound = config.ackLagDemoteSeqs();
+        if (highestDeliveredSeq - lastAckedSeq <= bound) {
+            return false;
+        }
+        return highestDeliveredSeq - catchUpSeq > bound
+                || nowMillis - catchUpAtMillis >= config.catchUpAckDeadlineMs();
     }
 
     /**
@@ -618,8 +647,10 @@ public final class FanOutSessionCore {
      * bookkeeping (cursor = S, resume STREAMING) runs ONLY when SNAPSHOT_END was actually
      * accepted, so a paused transfer never declares a cutover it did not deliver. Pinned by
      * {@code BootstrapSnapshotBackpressureTest}.
+     *
+     * @param nowMillis when the catch-up's last frame is accepted: the start of the client's time to acknowledge it
      */
-    private boolean performSnapshotTransfer() {
+    private boolean performSnapshotTransfer(long nowMillis) {
         if (pendingTransfer == null) {
             ReplaySource.Replay replay;
             try {
@@ -677,12 +708,16 @@ public final class FanOutSessionCore {
         // re-demotes + re-snapshots until the edge's CURSOR_ACK confirms application - the
         // robust, self-healing behavior. (Witnessed on the lossy edge-network sim: without
         // this, ~75% of would-converge seeds stranded an edge at an intermediate version.)
+        // The re-demote waits for the catch-up's acknowledgement deadline (ackLagBreached),
+        // since no client can acknowledge a snapshot in the tick it was sent.
         pendingTransfer = null;
         catchupSnapshotOwed = false;
         metrics.onSnapshotTransfer();
         cursor = t.seq;
         if (catchUpServed == null || catchUpServed.getAsBoolean()) {
             highestDeliveredSeq = t.seq; // the snapshot IS unconfirmed data until the edge acks it
+            catchUpSeq = t.seq;
+            catchUpAtMillis = nowMillis;
         }
         inFlightFrameMaxSeq.clear();
         slowConsumerWarned = false;
@@ -755,8 +790,11 @@ public final class FanOutSessionCore {
         // notice, BEGIN..chunks..END.
         EdgeFrame.ErrorClose notice = new EdgeFrame.ErrorClose(ErrorCode.DEMOTED_TO_CATCHUP, reason);
         pendingDemotionNotice = sink.offer(notice) ? null : notice;
-        // Drop pending outbound accounting - the snapshot supersedes everything in flight.
+        // Drop pending outbound accounting - the snapshot supersedes everything in flight, so
+        // nothing past the acknowledged position counts as delivered until the snapshot's own
+        // cutover (a catch-up that goes to no watch delivers nothing).
         inFlightFrameMaxSeq.clear();
+        highestDeliveredSeq = lastAckedSeq;
         slowConsumerWarned = false;
         consecutiveTransientGaps = 0; // re-bootstrap is a clean slate for the transient-GAP streak
         metrics.onDemotion(reason);
