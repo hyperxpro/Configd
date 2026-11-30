@@ -552,7 +552,11 @@ WATCH_PROGRESS payload:
 **W5-7.** `WATCH_PROGRESS` is the **bookmark** (etcd `progress_notify` analog). It carries, with **no
 events**, the current per-shard `S` for the watch's covered shards, so an **idle** watcher can advance its
 cursor components (W4-4) and so the driver can compute the per-shard staleness frontier (W8-3). The server
-**MUST** emit `WATCH_PROGRESS` **periodically** for an otherwise-idle watch.
+**MUST** emit `WATCH_PROGRESS` **periodically** for an otherwise-idle watch. The reference server starts a round of
+one per live watch whenever one of the connection's shard drains has been idle for `heartbeatMs` (unless a round is
+still running), and sends a bounded number of them per session sweep, after that sweep's data, taking the watches in
+turn: a connection with more watches than its outbound queue holds gets every bookmark over a few sweeps, and a
+bookmark the queue refuses waits for a later sweep; it never closes the connection.
 
 A bookmark component is bounded on **both** sides:
 
