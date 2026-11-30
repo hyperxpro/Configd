@@ -284,6 +284,16 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
     private boolean basesProgressed;
 
     /**
+     * Session-thread-only: this sweep already reported a distress demotion to the governor. Every shard core shares
+     * the one transport, so one moment of a full queue refuses each of them in the same sweep; the ladder counts
+     * distress per connection (W8-6), so that is one event, not one per shard. Reset by {@link #sweep}.
+     */
+    private boolean distressReportedThisSweep;
+
+    /** As {@link #distressReportedThisSweep}, for GAP demotions (the governor counts them in a window of their own). */
+    private boolean gapReportedThisSweep;
+
+    /**
      * The governor identity (cert principal over mTLS; wire edgeId over plaintext). Set by the
      * reader at SUBSCRIBE, read by the session thread - {@code null} until subscribed, and a
      * demotion is impossible before the subscribe command has run.
@@ -1298,6 +1308,17 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
             return; // defensive: governorIdentity is set on the first SUBSCRIBE / WATCH_CREATE, both
                     // of which precede any drain (and thus any demotion); it cannot be null here.
         }
+        if (DemotionEvent.REASON_GAP.equals(event.reason())) {
+            if (gapReportedThisSweep) {
+                return;
+            }
+            gapReportedThisSweep = true;
+        } else {
+            if (distressReportedThisSweep) {
+                return;
+            }
+            distressReportedThisSweep = true;
+        }
         SlowConsumerGovernor.ConsumerState state =
                 governor.onDemotion(id, event, clock.currentTimeMillis());
         if (state == SlowConsumerGovernor.ConsumerState.QUARANTINED
@@ -1387,6 +1408,8 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
      */
     void sweep(long nowMillis) {
         progressEmittedThisSweep = false;
+        distressReportedThisSweep = false;
+        gapReportedThisSweep = false;
         flushControl();
         for (int g : allGids) {
             FanOutSessionCore core = cores.get(g);

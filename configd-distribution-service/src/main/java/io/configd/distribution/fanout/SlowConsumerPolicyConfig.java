@@ -19,7 +19,9 @@ package io.configd.distribution.fanout;
  *                             slowness - a flaky WAN must not quarantine a healthy edge;
  *                             the limit is the backstop for a genuinely gap-looping consumer
  * @param demoteWindowMs       the sliding window the demotion limits are counted over
- *                             ({@code edge.fanout.policy.demoteWindowMs}, default 60_000)
+ *                             ({@code edge.fanout.policy.demoteWindowMs}, default 60_000). The
+ *                             shard drains of one multi-shard connection that demote in the same
+ *                             session sweep count as one demotion of each kind
  * @param quarantineCooldownMs how long SUBSCRIBEs from a QUARANTINED identity are refused
  *                             before forced re-bootstrap readmission
  *                             ({@code edge.fanout.policy.quarantineCooldownMs}, default
