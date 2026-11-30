@@ -23,8 +23,9 @@ import java.util.function.Consumer;
  * before it has been handed to the application: {@code onNext} returned, or {@link #poll} took it. Until then it
  * rides on the last undelivered event, and checkpoints that meet there merge, so the buffer never holds more of them
  * than events. Releases happen under the lock, so they reach their consumer in offer order. A checkpoint whose
- * event is dropped (the subscriber cancelled or failed, or the watch ended first) is never released: a position is
- * durable only once the application has everything up to it (W6-1 at-least-once).
+ * event is dropped (the subscriber cancelled or failed, or the watch ended first) is never released, nor is any later
+ * one: a position is durable only once the application has everything up to it (W6-1 at-least-once). Nothing is held
+ * for a subscriber that cancelled or failed, since it takes nothing again.
  *
  * <p>An end is ordered after every event offered before it: those are delivered while the subscriber has demand,
  * the rest are dropped, then {@code onError} (none for an application close) and the end's completion run. A
@@ -62,6 +63,7 @@ final class WatchDelivery {
     private long demand = Long.MAX_VALUE; // unbounded until a reactive subscriber takes control
     private boolean subscribing;
     private boolean done; // the subscriber cancelled, failed, or was told the end
+    private boolean lost; // an offered event never reached the application, so no later checkpoint is released
     private Throwable requestError;
     private boolean ended;
     private boolean endSignalled;
@@ -81,6 +83,11 @@ final class WatchDelivery {
             if (ended) {
                 return;
             }
+            if (done) {
+                // The subscriber takes nothing again: holding its events would fill the bound and park the reader.
+                lost = true;
+                return;
+            }
             buffer.addLast(new Entry(event, bytes));
             bufferedBytes += bytes;
             reactive = subscriber != null;
@@ -96,7 +103,7 @@ final class WatchDelivery {
     /** Loop side: releases {@code c} once every event offered before it has been handed to the application. */
     void checkpoint(Checkpoint c) {
         synchronized (lock) {
-            if (ended) {
+            if (ended || lost) {
                 return;
             }
             Entry waitingOn = buffer.isEmpty() ? inFlight : buffer.peekLast();
@@ -238,6 +245,7 @@ final class WatchDelivery {
                 } catch (RuntimeException ex) {
                     synchronized (lock) {
                         done = true;
+                        lost = true; // the event that threw counts as not handed over
                         clear();
                     }
                 } finally {
@@ -265,6 +273,9 @@ final class WatchDelivery {
     }
 
     private void clear() {
+        if (!buffer.isEmpty()) {
+            lost = true;
+        }
         buffer.clear();
         bufferedBytes = 0;
     }
@@ -288,6 +299,7 @@ final class WatchDelivery {
                 done = true;
                 clear();
             }
+            onDrained.run(); // the reader may be parked behind what was held for this subscriber
         }
     }
 

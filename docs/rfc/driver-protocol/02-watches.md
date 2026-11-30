@@ -651,7 +651,10 @@ driver **MUST** first verify its base attestation — a missing or invalid attes
 nothing applied. A driver **MUST** also bound, in bytes as well as in count, what it holds for the application and
 what waits to be verified, and a replayed base cannot be counted against it (W8-4b discards a base that is not newer
 than the live position). It applies the bound as backpressure, never by dropping an event: past it the driver stops
-reading, so its acks stop and the server's slow-consumer ladder acts (W8-6). The reference driver, in both modes,
+reading, so its acks stop and the server's slow-consumer ladder acts (W8-6). An application that cancels its
+subscription to the stream takes nothing again, so the driver **MUST** then hold nothing more for it: otherwise the
+bound parks the reader for good, and on a shared connection every sibling watch stops with it. What the driver
+drops for it is never covered by a persisted or reported position (W6-1). The reference driver, in both modes,
 stops reading once 4096 events, or the smaller of its per-snapshot cap and 64 MiB of them, wait for the application;
 a single event larger than that (a large base) is still delivered, and the driver stops reading after it. What it
 sends is bounded the same way: only the latest `CURSOR_ACK` matters, so acks coalesce, and the reference driver fails a connection whose socket write stays blocked past the read-idle deadline

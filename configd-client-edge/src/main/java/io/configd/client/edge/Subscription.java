@@ -98,7 +98,9 @@ import java.util.concurrent.atomic.AtomicReference;
  * changes (4096) and in bytes (the smaller of
  * {@link io.configd.client.HostileServerLimits#maxSnapshotTotalBytes()} and 64 MiB). Past either bound the reader
  * parks, the client stops acknowledging, and the server's slow-consumer ladder acts; nothing is dropped. A base is
- * buffered whole, so a large snapshot can exceed the byte bound by itself; the reader parks after it.
+ * buffered whole, so a large snapshot can exceed the byte bound by itself; the reader parks after it. A subscriber that
+ * cancels (or whose {@code onNext} throws) takes nothing again: what is held for it is dropped, and from then on the
+ * subscription behaves as one with no subscriber, so the view stays current.
  *
  * <p>Fail-closed on a crypto-verification failure ({@link ChainVerificationException}, tears the connection
  * down); re-bootstrap on a chain gap or a truncated snapshot ({@link GapUnrecoverableException} — the client
@@ -280,6 +282,11 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
         public void cancel() {
             synchronized (deliverLock) {
                 cancelled = true;
+                dropBuffered();
+            }
+            EdgeConnection c = connection;
+            if (c != null) {
+                c.wakeReader(); // the reader may be parked behind what was held for this subscriber
             }
         }
     }
@@ -510,6 +517,12 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
     private void bufferChanges(ConfigDelta delta, long notifSeq) {
         long epoch = topologyEpoch;
         synchronized (deliverLock) {
+            if (cancelled) {
+                // No subscriber takes changes any more: nothing is held for it, and the view and the ack go on as
+                // with no subscriber, rather than park the reader behind a full buffer.
+                deliveredSeq = Math.max(deliveredSeq, notifSeq);
+                return;
+            }
             for (ConfigMutation m : delta.mutations()) {
                 if (!view.covers(m.key())) {
                     continue;
@@ -523,6 +536,13 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
             }
             ackThrough(notifSeq);
         }
+    }
+
+    /** Guarded by deliverLock: no subscriber takes what is buffered, so it is dropped and counts as delivered. */
+    private void dropBuffered() {
+        deliveryBuffer.clear();
+        bufferedBytes = 0;
+        deliveredSeq = Math.max(deliveredSeq, cursor);
     }
 
     /** Guarded by deliverLock: appends {@code b} to the delivery buffer and counts its bytes. */
@@ -558,10 +578,8 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
     private long drainToSubscriber() {
         Flow.Subscriber<? super ConfigChange> sub = subscriber.get();
         synchronized (deliverLock) {
-            if (sub == null) {
-                deliveryBuffer.clear();
-                bufferedBytes = 0;
-                deliveredSeq = Math.max(deliveredSeq, cursor);
+            if (sub == null || cancelled) {
+                dropBuffered();
                 return cursor;
             }
             if (draining) {
@@ -577,6 +595,7 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
                         sub.onNext(b.change());
                     } catch (RuntimeException ex) {
                         cancelled = true;
+                        dropBuffered();
                         break;
                     }
                     if (b.ackSeq() >= 0) {

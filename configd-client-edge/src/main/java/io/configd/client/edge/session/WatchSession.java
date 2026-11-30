@@ -38,7 +38,9 @@ import java.util.concurrent.atomic.AtomicReference;
  * backlog. Past either bound {@link #wantsMoreFrames()} parks the reader, so the server's slow-consumer ladder demotes
  * the watch instead of the client buffering without limit (RFC 02 W5-10). Nothing is dropped: the reader resumes once
  * the application takes events again. A single event larger than the byte bound (a large base) is still delivered;
- * the reader parks after it.
+ * the reader parks after it. A reactive subscriber that cancels (or whose {@code onNext} throws) takes nothing again,
+ * so what is held for it is dropped and nothing more is held; no position after a dropped event is published or
+ * persisted.
  *
  * <p>A watch that shares its connection has no resume of its own (RFC 02 W8-6a), so on every reconnect after it was
  * created it asks for its bases again ({@code with_initial_snapshot}), keeping each shard's position as a floor and
@@ -107,6 +109,8 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
     private final ArrayDeque<Pending> buffer = new ArrayDeque<>();
     private long demand;       // guarded by deliverLock
     private boolean cancelled; // guarded by deliverLock
+    /** An emitted event never reached the application, so no position after it is released. Guarded by deliverLock. */
+    private boolean dropped;
     private boolean draining;  // guarded by deliverLock: a drain is running further up this thread's stack
     private final java.util.concurrent.LinkedBlockingQueue<Pending> blockingQueue =
             new java.util.concurrent.LinkedBlockingQueue<>();
@@ -371,6 +375,11 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
         public void cancel() {
             synchronized (deliverLock) {
                 cancelled = true;
+                dropBuffered();
+            }
+            EdgeConnection c = connection;
+            if (c != null) {
+                c.wakeReader(); // the reader may be parked behind what was held for this subscriber
             }
         }
     }
@@ -817,6 +826,12 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
             if (closed.get()) {
                 return; // the watch ended (and the end may already be visible): nothing is emitted after it
             }
+            if (cancelled) {
+                // The subscriber is gone and nothing takes its events: holding them would fill the bounded buffer and
+                // park the reader that this watch's connection (and every watch sharing it) depends on.
+                dropped = true;
+                return;
+            }
             Pending p = new Pending(event, bytes);
             bufferedBytes += bytes;
             undeliveredTail = p;
@@ -847,6 +862,8 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
                         sub.onNext(p.event);
                     } catch (RuntimeException ex) {
                         cancelled = true;
+                        dropped = true; // p, and what rides on it, was not taken
+                        dropBuffered();
                         break;
                     }
                     handedOver(p);
@@ -855,6 +872,19 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
                 draining = false;
             }
         }
+    }
+
+    /** Under deliverLock: the subscriber is gone, so what is held for it is dropped, positions riding on it too. */
+    private void dropBuffered() {
+        if (buffer.isEmpty()) {
+            return;
+        }
+        dropped = true;
+        Pending p;
+        while ((p = buffer.pollFirst()) != null) {
+            bufferedBytes -= p.bytes;
+        }
+        undeliveredTail = null;
     }
 
     /** Under deliverLock: the application has {@code p}, so the position that rode on it is released. */
@@ -894,8 +924,8 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
      */
     private void checkpoint() {
         synchronized (deliverLock) {
-            if (closed.get()) {
-                return; // nothing after the end reaches the application, so no position after it is released
+            if (closed.get() || dropped) {
+                return; // the application lacks what came after the end or a dropped event: no later position (W6-1)
             }
             WatchCursor now = publishable();
             Pending tail = undeliveredTail;
