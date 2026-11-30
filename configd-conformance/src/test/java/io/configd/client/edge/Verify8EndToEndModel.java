@@ -276,7 +276,6 @@ final class Verify8EndToEndModel {
         final ClientHost host;
         boolean serverClosed;
         boolean tornDown;
-        long ownerWatchId = -1L;
         boolean clientEnded;
         final Set<Long> created = new HashSet<>();
         final Set<Long> canceled = new HashSet<>();
@@ -287,10 +286,7 @@ final class Verify8EndToEndModel {
         Conn(Node node, ClientHost host) throws Exception {
             this.node = node;
             this.host = host;
-            // Above the most live watches a run creates (8): one idle heartbeat offers one WATCH_PROGRESS per live
-            // watch at once, and a burst larger than the queue closes the connection (finding V8-7,
-            // Verify8ProgressBurstFindingTest), which this model would otherwise report again and again.
-            this.capacity = 12 + rng.nextInt(28);
+            this.capacity = 4 + rng.nextInt(36);
             Map<Integer, CommitNotificationSource> sources = new LinkedHashMap<>();
             Map<Integer, ReplaySource> replays = new LinkedHashMap<>();
             int[] gids = new int[N];
@@ -361,9 +357,6 @@ final class Verify8EndToEndModel {
                 }
                 if (f instanceof EdgeFrame.WatchCancel wc) {
                     sentCancel.add(wc.watchId());
-                }
-                if (f instanceof EdgeFrame.WatchCreate wc && ownerWatchId < 0) {
-                    ownerWatchId = wc.watchId(); // the first watch positions the connection's drains (W8-6a)
                 }
                 if (DEBUG && !(f instanceof EdgeFrame.CursorAck)) {
                     note(host.name + "@" + node.name + " -> " + brief(f));
@@ -803,9 +796,6 @@ final class Verify8EndToEndModel {
         }
 
         void addWatch() throws Exception {
-            if (watches.stream().filter(w -> w.live).count() >= 8) {
-                return; // see Conn.capacity (V8-7)
-            }
             WatchTarget t = randomTarget();
             if (rng.nextBoolean()) {
                 t = t.with(WatchTarget.Flag.WITH_INITIAL_SNAPSHOT);
@@ -824,10 +814,7 @@ final class Verify8EndToEndModel {
         }
 
         void cancelOne() throws Exception {
-            // Never the drain owner of a live connection: cancelling it wedges or quarantines its siblings (finding
-            // V8-5, Verify8OwnerlessCatchUpFindingTest), which this model would otherwise report again and again.
-            long owner = conn != null && conn.live() ? conn.ownerWatchId : -2L;
-            List<ModelWatch> live = watches.stream().filter(w -> w.live && w.ws.watchId() != owner).toList();
+            List<ModelWatch> live = watches.stream().filter(w -> w.live).toList();
             if (live.isEmpty() || watches.stream().filter(w -> w.live).count() < 2) {
                 return;
             }
