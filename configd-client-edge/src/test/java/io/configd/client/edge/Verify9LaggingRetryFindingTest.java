@@ -57,7 +57,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * direction: an attempt that reached a node and was refused as lagging proves the endpoint set alive, so it should
  * reset (or at least not let accumulate) the rapid-failure count, as a stable connection does.
  */
-@Tag("verify9-finding")
 @Timeout(300)
 class Verify9LaggingRetryFindingTest {
 
@@ -101,6 +100,7 @@ class Verify9LaggingRetryFindingTest {
     }
 
     @Test
+    @Tag("verify9-finding")
     void aDownEndpointDoesNotEndAWatchWhileTheOtherIsCatchingUp() throws Exception {
         RetryPolicy policy = new RetryPolicy(Duration.ofMillis(10), Duration.ofMillis(100), 2);
         KeyPair leader = StreamFixtures.ed25519();
