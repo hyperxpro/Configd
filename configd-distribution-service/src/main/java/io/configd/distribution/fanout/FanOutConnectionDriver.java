@@ -1487,6 +1487,9 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
             if (sink.basesOwed() && core.state() == FanOutSessionCore.SessionState.STREAMING) {
                 WatchMultiplexSink.BaseFlush f = sink.flushBases(core.cursor(), replaySources.get(g),
                         Math.min(config.snapshotChunkBytes(), EdgeFrameCodec.MAX_SNAPSHOT_CHUNK_BYTES));
+                if (sink.flushedBaseSeq() >= 0) {
+                    core.baseSent(sink.flushedBaseSeq(), nowMillis);
+                }
                 basesProgressed |= f != WatchMultiplexSink.BaseFlush.BLOCKED;
                 if (f != WatchMultiplexSink.BaseFlush.DONE) {
                     continue;

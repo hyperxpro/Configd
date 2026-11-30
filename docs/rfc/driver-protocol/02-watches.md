@@ -1314,7 +1314,8 @@ the watches learn the new position from their bookmarks. A catch-up moves what h
 delivered to the shard's position in one step, and no client can acknowledge it before it has received and applied
 it, so until the client acknowledges a position at or past the catch-up's, only what was delivered after the catch-up
 counts against that bound. A catch-up that stays unacknowledged for `catchUpAckDeadlineMs` (default 10 s), counted
-from when its last frame was queued, is treated as lost: the drain demotes and sends it again. The reference drivers
+from when its last frame was queued, is treated as lost: the drain demotes and sends it again. A base the server
+sends a watch of its own (W8-6a) counts as such a catch-up, from when its last frame was queued. The reference drivers
 acknowledge a base as soon as they have applied it.
 
 **Backpressure and abuse control are per-CONNECTION in v1.** `CURSOR_ACK(seq)` is a **connection-level
