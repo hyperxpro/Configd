@@ -223,7 +223,13 @@ while the driver was away. A driver therefore keeps the two apart itself:
   lag). So in both modes, before it drops its cursor to ask for the bases, the driver keeps every shard's position
   as that shard's floor, and it never applies a base below the floor, nor treats a shard served `TAIL` at `0` as empty
   when its floor is above `0`. It reconnects instead, keeping the floors, so neither the application's state nor the
-  reported cursor ever moves back (W3-6, W6-5). A `full_chain_verify` driver does this under W8-4a rule 10 and W8-4b.
+  reported cursor ever moves back (W3-6, W6-5). The serving node is honest and catching up, so the driver keeps
+  reconnecting until one has caught up: it **MUST** back off between these attempts and **MUST NOT** count these
+  refusals toward giving up. A refused connection lives only milliseconds, so a bound on connections lost before
+  they are stable would end the watch after seconds of lag. Each attempt costs the lagging node a snapshot
+  transfer, so the driver backs off up to its regular maximum delay, with jitter: the reference driver doubles the
+  delay per consecutive refusal up to its retry policy's maximum (30 s by default), applies full jitter, and moves
+  to the next endpoint each time. A `full_chain_verify` driver does this under W8-4a rule 10 and W8-4b.
   A trusted-edge driver that resumes a position with `with_initial_snapshot` (an explicit resume, or a restart from a
   persisted cursor) owes each `SNAPSHOT_FIRST` shard its base and holds the shard's events until it lands, so it
   refuses a base below the resumed position the same way, rather than ignore it and leave the shard waiting for a
@@ -1176,7 +1182,7 @@ snapshot, a fresh watch) starts it at `0`. So:
 - a base that fails a floor is **not** applied and is **not** a verification failure, since a lagging serving node
   sends one honestly: the driver re-bootstraps on a new connection, keeping the floors (`UnavailableException` in
   the reference driver). A relay that keeps offering it never gets it applied. The reconnect budget does not end
-  the watch, because a connection that stays up past the stability window resets it. The W8-4c staleness bound
+  the watch, because these refusals never count toward giving up (W3-4a). The W8-4c staleness bound
   does: the shard is never caught up, so the watch ends with `StaleStreamException` within `maxStaleness`;
 - only then set `cursor[gid] = snapshotSeq`, raise `epoch_hw[gid]` to `max(epoch_hw[gid], signingEpoch)`, clear the
   floor, filter the entries locally, and persist (cursor first).
@@ -1477,7 +1483,8 @@ fields the driver does not recognize **MUST** be ignored, not rejected (forward-
       cross-shard atomicity ❌, linearizable ❌ (W6-1, W6-2).
 - [ ] Too-old ⇒ **inline per-shard `WATCH_SNAPSHOT_*` resync** (others keep streaming); only
       `GAP_UNRECOVERABLE` forces a re-list + re-create (W6-3, W6-4).
-- [ ] Failover: resume each component, **never regress**; shards fail over **independently** (W6-5).
+- [ ] Failover: resume each component, **never regress**; shards fail over **independently** (W6-5). A base
+      below a floor is refused and retried with backoff, never counted toward giving up (W3-4a).
 - [ ] A watch is authorized **at subscription** as `READ ∧ WATCH` over the **whole** target, **before any
       data frame**; whole-subtree coverage with an **interior `DENY` ⇒ reject** (not filter); over-broad
       targets **rejected, not filtered**; `full_chain_verify`/`FULL` needs **root scope**; INV-WATCH-READ

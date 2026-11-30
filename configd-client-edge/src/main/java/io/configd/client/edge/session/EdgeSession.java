@@ -29,8 +29,10 @@ import java.util.function.Consumer;
 /**
  * Connection lifecycle: connect + auth + bounded reconnect. Each independent watch gets its own session
  * (single-shared-drain rule). Budget resets ONLY on confirmed-healthy positive frame, never on optimistic
- * connect+auth, so hostile server can't loop forever. The one exception is a {@code QUARANTINED} refusal: the session
- * keeps retrying it, no faster than the policy's backoff allows, until the identity's cooldown ends (RFC 07 E3-1).
+ * connect+auth, so hostile server can't loop forever. There are two exceptions, each retried on a backoff that grows
+ * per consecutive refusal and spends no budget: a {@code QUARANTINED} refusal, until the identity's cooldown ends (RFC
+ * 07 E3-1), and a connection the handler failed because its serving node is behind what the client already holds
+ * ({@link EdgeConnection#failLagging}), until a node has caught up (RFC 02 W3-4a).
  */
 public final class EdgeSession implements AutoCloseable {
 
@@ -55,6 +57,9 @@ public final class EdgeSession implements AutoCloseable {
     private final AtomicInteger rapidFailures = new AtomicInteger();
     // Consecutive QUARANTINED refusals: they grow the backoff, but never spend the budgets above (see handleTerminal).
     private final AtomicInteger quarantineRefusals = new AtomicInteger();
+    // Consecutive connections refused for a serving node behind what the client holds; reset by a stable connection.
+    // Like QUARANTINED refusals they grow the backoff and never spend the budgets above.
+    private final AtomicInteger laggingRefusals = new AtomicInteger();
     private final CompletableFuture<Void> terminal = new CompletableFuture<>();
 
     private volatile InboundFrameHandler activeHandler;
@@ -242,12 +247,33 @@ public final class EdgeSession implements AutoCloseable {
 
     /** Reader-thread callback: decide reconnect vs. terminal for a connection-fatal error. */
     private void handleTerminal(ConfigdException error) {
+        handleTerminal(error, false);
+    }
+
+    /** As above; {@code lagging}: the connection was refused for a serving node behind what the client holds. */
+    private void handleTerminal(ConfigdException error, boolean lagging) {
         if (closed.get() || terminal.isDone()) {
             return;
         }
         AuthLifecycle lc = lifecycle;
         if (lc != null) {
             lc.cancel();
+        }
+        boolean stable = System.nanoTime() - connectedAtNanos >= TimeUnit.MILLISECONDS.toNanos(MIN_STABLE_MILLIS);
+        if (stable) {
+            laggingRefusals.set(0);
+        }
+        if (lagging) {
+            // The node is honest and catching up, and the client must not take its older state (RFC 02 W3-4a, W8-4b,
+            // RFC 06 F10-1f), so it retries until one has caught up, each time at the next endpoint. A refused
+            // connection lives milliseconds, so the rapid-failure bound would give up after a few seconds of lag. The
+            // delay is the policy's ordinary exponential backoff, jittered, up to its maximum: each attempt costs the
+            // lagging node a snapshot transfer, so a fleet of clients must not retry it any faster than that. A
+            // full_chain_verify watch that gets no base in time is ended by its staleness bound instead.
+            // The count stops at 62, where the delay has long been the policy's maximum, so it never overflows.
+            int refusal = laggingRefusals.updateAndGet(n -> Math.min(n + 1, 62));
+            scheduleAttempt(config.retryPolicy().backoff(refusal).toMillis());
+            return;
         }
         if (error instanceof QuarantinedException) {
             // A quarantine ends when the identity's cooldown does (60 s by default, an hour once UNHEALTHY), and the
@@ -264,7 +290,7 @@ public final class EdgeSession implements AutoCloseable {
             // (see rapidFailures): a healthy connection stays up >= MIN_STABLE_MILLIS and clears the counter,
             // whereas a hostile server emitting one cheap frame per connection then dropping accrues rapid
             // failures until the client gives up — closing the unbounded-reconnect hot-loop.
-            if (System.nanoTime() - connectedAtNanos >= TimeUnit.MILLISECONDS.toNanos(MIN_STABLE_MILLIS)) {
+            if (stable) {
                 rapidFailures.set(0);
             } else if (rapidFailures.incrementAndGet() > config.retryPolicy().maxAttempts()) {
                 terminal.completeExceptionally(new UnavailableException(
@@ -446,7 +472,8 @@ public final class EdgeSession implements AutoCloseable {
             } else {
                 h.onTerminal(terminalError);
             }
-            handleTerminal(terminalError);
+            EdgeConnection c = source;
+            handleTerminal(terminalError, c != null && c.endedLagging());
         }
 
         @Override

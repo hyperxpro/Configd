@@ -11,7 +11,6 @@ import io.configd.client.InMemoryCursorStore;
 import io.configd.client.InMemoryEpochStore;
 import io.configd.client.RetryPolicy;
 import io.configd.client.StaleStreamException;
-import io.configd.client.UnavailableException;
 import io.configd.distribution.CommitNotification;
 import io.configd.distribution.wire.ChainAttestation;
 import io.configd.distribution.wire.EdgeFrame;
@@ -56,6 +55,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class ClauseFullChainFreshnessTest {
 
     private static final String KEY = "/watched";
+    /**
+     * A base refused below a floor is retried and never counts toward giving up (W3-4a, W8-4b), so a relay that keeps
+     * offering one is ended by the staleness bound: short here, so the run sees it.
+     */
+    private static final Duration REFUSAL_STALENESS = Duration.ofSeconds(5);
 
     @FunctionalInterface
     interface Script {
@@ -174,7 +178,7 @@ class ClauseFullChainFreshnessTest {
     @Tag("clause:W8-4b")
     void aForgedGapFollowedByAnOlderGenuineBaseIsNeverApplied() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
-        Outcome o = run(key, null, false, (c, create, i) -> {
+        Outcome o = run(key, REFUSAL_STALENESS, false, (c, create, i) -> {
             if (i == 0) {
                 tail(key, c, create.watchId());
                 for (int s = 1; s <= 5; s++) {
@@ -196,8 +200,8 @@ class ClauseFullChainFreshnessTest {
             }
         }, 15_000);
         assertEquals(List.of("v1", "v2", "v3", "v4", "v5"), o.values(), "the captured older base is never applied");
-        assertInstanceOf(UnavailableException.class, o.terminal,
-                "not a verification failure (an honest lagging node sends one) - the relay just exhausts the retries");
+        assertInstanceOf(StaleStreamException.class, o.terminal, "not a verification failure (an honest lagging "
+                + "node sends one), and not the reconnect budget: the staleness bound ends the watch");
         assertTrue(o.connections >= 2);
     }
 
@@ -206,7 +210,7 @@ class ClauseFullChainFreshnessTest {
     void aBaseAttestingAnEpochBelowTheHighWaterIsNeverApplied() throws Exception {
         KeyPair key = StreamFixtures.ed25519();
         for (long attestedEpoch : new long[]{0L, 4L}) {
-            Outcome o = run(key, null, false, (c, create, i) -> {
+            Outcome o = run(key, REFUSAL_STALENESS, false, (c, create, i) -> {
                 if (i == 0) {
                     tail(key, c, create.watchId());
                     w(c, StreamFixtures.notifyOf(StreamFixtures.shardPut(key, 0, 0, 5, 5, KEY, "v5")));
@@ -223,7 +227,7 @@ class ClauseFullChainFreshnessTest {
                 }
             }, 15_000);
             assertEquals(List.of("v5"), o.values(), "attested epoch " + attestedEpoch);
-            assertInstanceOf(UnavailableException.class, o.terminal);
+            assertInstanceOf(StaleStreamException.class, o.terminal, "the staleness bound, not the reconnect budget");
         }
     }
 

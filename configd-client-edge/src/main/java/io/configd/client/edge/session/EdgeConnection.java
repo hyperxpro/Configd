@@ -41,6 +41,7 @@ public final class EdgeConnection implements WatchLink {
 
     private final Object writeLock = new Object();
     private final AtomicBoolean terminalDelivered = new AtomicBoolean(false);
+    private volatile boolean endedLagging;
     private final CompletableFuture<Void> closed = new CompletableFuture<>();
 
     private volatile EdgeConnectionState state = EdgeConnectionState.CLOSED;
@@ -163,7 +164,21 @@ public final class EdgeConnection implements WatchLink {
 
     /** Tears the connection down with a classified terminal error (the handler's fail-closed / re-bootstrap path). */
     public void fail(ConfigdException error) {
-        deliverTerminal(error);
+        deliverTerminal(error, false);
+    }
+
+    /**
+     * As {@link #fail}, when the serving node is behind a position the client already holds (replication lag): its
+     * state is refused, and the session retries until a node has caught up, never giving up on it.
+     */
+    @Override
+    public void failLagging(ConfigdException error) {
+        deliverTerminal(error, true);
+    }
+
+    /** True iff this connection's terminal came from {@link #failLagging}. */
+    public boolean endedLagging() {
+        return endedLagging;
     }
 
     /** Wakes a reader parked for backpressure (the handler regained demand, or the connection is closing). */
@@ -345,9 +360,14 @@ public final class EdgeConnection implements WatchLink {
 
     /** Delivers a terminal error exactly once: notifies the handler, fails {@link #closed}, closes the socket. */
     private void deliverTerminal(ConfigdException error) {
+        deliverTerminal(error, false);
+    }
+
+    private void deliverTerminal(ConfigdException error, boolean lagging) {
         if (!terminalDelivered.compareAndSet(false, true)) {
             return;
         }
+        endedLagging = lagging; // the session reads it in the handler's onTerminal below
         state = EdgeConnectionState.CLOSING;
         try {
             handler.onTerminal(error);
