@@ -425,6 +425,15 @@ class ClauseFullChainFreshnessTest {
             }
             o.events.addAll(got);
             o.connections = server.connectionCount();
+            // The watch advances its cursor only after onNext returns, so the last delivered event may not be in it
+            // yet: wait for it, briefly, rather than read a cursor one event behind.
+            long lastS = got.stream().filter(e -> e.gid() == 0).mapToLong(WatchEvent::s).max().orElse(-1L);
+            long cursorDeadline = System.currentTimeMillis() + 2_000;
+            while (!o.closedByClient && System.currentTimeMillis() < cursorDeadline
+                    && watch.cursor().components().stream().filter(c -> c.gid() == 0)
+                    .mapToLong(WatchCursor.Component::s).findFirst().orElse(-1L) < lastS) {
+                Thread.sleep(5);
+            }
             o.cursorS = watch.cursor().components().stream().filter(c -> c.gid() == 0)
                     .mapToLong(WatchCursor.Component::s).findFirst().orElse(-1L);
         }
