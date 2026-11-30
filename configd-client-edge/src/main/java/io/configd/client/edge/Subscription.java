@@ -6,6 +6,7 @@ import io.configd.client.CursorStore;
 import io.configd.client.GapUnrecoverableException;
 import io.configd.client.ProtocolViolationException;
 import io.configd.client.edge.session.EdgeConnection;
+import io.configd.client.edge.session.PersistenceGate;
 import io.configd.client.edge.session.SignedChainVerifier;
 import io.configd.client.edge.session.SnapshotReassembler;
 import io.configd.distribution.CommitNotification;
@@ -142,6 +143,9 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
 
     private final CompletableFuture<Long> hydrated = new CompletableFuture<>();
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    /** Sealed on close: no cursor or epoch write starts after {@link #close()} returns. */
+    private final PersistenceGate persistGate = new PersistenceGate();
+    private final long closeBoundMs;
 
     private final AtomicReference<Flow.Subscriber<? super ConfigChange>> subscriber = new AtomicReference<>();
     private final Object deliverLock = new Object();
@@ -176,6 +180,7 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
         this.topologyEpoch = saved.map(WatchCursor::topologyEpoch).orElse(WatchCursor.INITIAL_TOPOLOGY_EPOCH);
         this.demand = Long.MAX_VALUE; // unbounded until a reactive subscriber takes control
         this.deliveryBytesCap = Math.min(reassembler.maxTotalBytes(), DELIVERY_BYTES_CEILING);
+        this.closeBoundMs = reassembler.limits().handshakeTimeoutMs();
     }
 
     static Subscription create(SubscribeOptions options, boolean fullStore, List<String> prefixes,
@@ -216,6 +221,11 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
         return latestServerSeq;
     }
 
+    /**
+     * Ends the subscription and its connection. Once it returns, no thread of the subscription writes its cursor or
+     * epoch store again: a write in flight is waited for (bounded by the handshake timeout), and is atomic, so it
+     * leaves a complete record or none.
+     */
     @Override
     public void close() {
         if (!closed.compareAndSet(false, true)) {
@@ -225,6 +235,7 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
         if (c != null) {
             c.close();
         }
+        closePersistence();
         synchronized (deliverLock) {
             Flow.Subscriber<? super ConfigChange> s = subscriber.get();
             if (s != null && !cancelled) {
@@ -478,7 +489,7 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
                         + " — re-bootstrapping");
             }
             view.applyDelta(delta, notification.commitTimestampMillis());
-            verifier.recordApplied(delta);
+            persistGate.run(() -> verifier.recordApplied(delta));
             cursor = notification.seq();
             bufferChanges(delta, notification.seq());
         }
@@ -589,7 +600,12 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
     }
 
     private void persistCursor() {
-        cursorStore.save(cursorKey, WatchCursor.of(topologyEpoch, 0, cursor));
+        persistGate.run(() -> cursorStore.save(cursorKey, WatchCursor.of(topologyEpoch, 0, cursor)));
+    }
+
+    /** No cursor or epoch write starts after this returns; one in flight is waited for (bounded). */
+    void closePersistence() {
+        persistGate.seal(closeBoundMs);
     }
 
     private void failConnection(ConfigdException error) {

@@ -17,9 +17,11 @@ import io.configd.distribution.wire.ErrorCode;
 
 import java.io.IOException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
@@ -38,6 +40,9 @@ public final class EdgeSession implements AutoCloseable {
     private final String name;
 
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    /** Completes when the close that won {@link #closed} has finished, so a later close() can wait for it. */
+    private final CompletableFuture<Void> closeDone = new CompletableFuture<>();
+    private volatile Thread closingThread;
     private final AtomicInteger readerSeq = new AtomicInteger();
     private final AtomicInteger reconnectAttempt = new AtomicInteger();
     private final AtomicInteger reconnects = new AtomicInteger();
@@ -138,22 +143,51 @@ public final class EdgeSession implements AutoCloseable {
         return closed.get();
     }
 
+    /**
+     * Closes the connection and stops reconnecting. Returns once the reader has stopped and the handler has settled
+     * its in-flight work, persistence included (each bounded), so no thread of this session touches the handler's
+     * stores afterwards. A close that finds another close already running (a watch's own terminal closes its session
+     * on another thread) waits for that one rather than returning while it is still in progress.
+     */
     @Override
     public void close() {
         if (!closed.compareAndSet(false, true)) {
+            awaitOtherClose();
             return;
         }
-        AuthLifecycle lc = lifecycle;
-        if (lc != null) {
-            lc.cancel();
+        closingThread = Thread.currentThread();
+        try {
+            AuthLifecycle lc = lifecycle;
+            if (lc != null) {
+                lc.cancel();
+            }
+            EdgeConnection c = connection;
+            if (c != null) {
+                c.close();
+            }
+            terminal.complete(null); // no-op if a terminal already completed it exceptionally
+            if (activeHandler instanceof SessionAwareHandler aware) {
+                aware.onSessionClosed();
+            }
+        } finally {
+            closingThread = null;
+            closeDone.complete(null);
         }
-        EdgeConnection c = connection;
-        if (c != null) {
-            c.close();
+    }
+
+    private void awaitOtherClose() {
+        if (closingThread == Thread.currentThread()) {
+            return; // re-entered from the close running on this thread
         }
-        terminal.complete(null); // no-op if a terminal already completed it exceptionally
-        if (activeHandler instanceof SessionAwareHandler aware) {
-            aware.onSessionClosed();
+        // The running close is bounded by its own steps: the reader join, the handler's settle and its persistence
+        // seal, each at most a handshake timeout, and the full_chain_verify settle takes three of them.
+        long bound = 6L * config.limits().handshakeTimeoutMs();
+        try {
+            closeDone.get(bound, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        } catch (ExecutionException | TimeoutException ignored) {
+            // bounded: the caller proceeds
         }
     }
 

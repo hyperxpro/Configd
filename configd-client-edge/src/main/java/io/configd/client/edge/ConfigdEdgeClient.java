@@ -285,14 +285,26 @@ public final class ConfigdEdgeClient implements AutoCloseable {
         return mode;
     }
 
+    /**
+     * Closes the subscription, every watch and their connections. Once it returns, no thread of this client reads
+     * or writes its persistence (the {@code dataDir}, or a configured cursor or epoch store) again: each stream's
+     * close stops every write not yet started and waits for the one in flight, if any, up to a bound of a few
+     * handshake timeouts ({@link io.configd.client.HostileServerLimits#handshakeTimeoutMs()}). A write is atomic, a
+     * complete new record or none, so close never leaves a partial file behind. Only a store blocked past that bound
+     * finishes its one write in flight after close returns.
+     */
     @Override
     public void close() {
         if (!closed.compareAndSet(false, true)) {
             return;
         }
         primary.close();
+        Subscription sub = activeSubscription;
+        if (sub != null) {
+            sub.closePersistence(); // the reader is joined; a reader that outlived the join writes nothing more
+        }
         for (EdgeSession s : watchSessions) {
-            s.close();
+            s.close(); // waits for a close already running on another thread (a watch's own terminal)
         }
         if (ownsScheduler) {
             scheduler.shutdownNow();
