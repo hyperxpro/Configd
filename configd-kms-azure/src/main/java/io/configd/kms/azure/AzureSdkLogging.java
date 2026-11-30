@@ -3,11 +3,11 @@ package io.configd.kms.azure;
 import com.azure.core.util.Configuration;
 import com.microsoft.aad.msal4j.ManagedIdentityApplication;
 
+import io.configd.common.kms.SdkLoggerSilencer;
+
 import reactor.core.publisher.Mono;
 
 import java.util.List;
-import java.util.logging.Level;
-import java.util.logging.Logger;
 
 /**
  * Switches the Azure SDK's own logging off. azure-core logs an exception before throwing it, and the message of an
@@ -21,24 +21,30 @@ import java.util.logging.Logger;
  */
 final class AzureSdkLogging {
 
-    /** Held strongly: java.util.logging keeps only weak references, and a collected logger forgets its level. */
-    private static final List<Logger> SILENCED = List.of(
-            Logger.getLogger(packageRoot(Configuration.class, ".core.util")),
-            Logger.getLogger(ManagedIdentityApplication.class.getPackageName()),
-            Logger.getLogger(packageRoot(Mono.class, ".core.publisher")));
+    /**
+     * The three roots, and every logger beneath one that has a level of its own (java.util.logging lets such a child
+     * override an OFF parent, which is what a configuration line like {@code com.azure.core.level = FINE} creates).
+     */
+    private static final SdkLoggerSilencer SILENCER = new SdkLoggerSilencer(List.of(
+            packageRoot(Configuration.class, ".core.util"),
+            ManagedIdentityApplication.class.getPackageName(),
+            packageRoot(Mono.class, ".core.publisher")), List.of());
 
     private AzureSdkLogging() {
     }
 
-    /** Idempotent; re-applied per operation so a later logging reconfiguration cannot switch the SDK back on. */
+    /**
+     * Idempotent; applied before and after the client's warm-up (a fresh JVM creates the SDK's loggers there, with
+     * their configured levels) and on each operation's worker thread, so neither a later logging reconfiguration nor
+     * a logger created since the last call can switch the SDK back on.
+     */
     static void silence() {
-        for (Logger l : SILENCED) {
-            l.setLevel(Level.OFF);
-        }
+        SILENCER.silence();
     }
 
+    /** The SDK root first, then the identity library's and reactor's. */
     static List<String> silencedLoggerNames() {
-        return SILENCED.stream().map(Logger::getName).toList();
+        return SILENCER.names();
     }
 
     private static String packageRoot(Class<?> type, String suffix) {

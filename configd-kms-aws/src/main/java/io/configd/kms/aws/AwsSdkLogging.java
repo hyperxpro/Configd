@@ -1,12 +1,10 @@
 package io.configd.kms.aws;
 
+import io.configd.common.kms.SdkLoggerSilencer;
+
 import software.amazon.awssdk.core.SdkBytes;
 
-import java.util.Collections;
 import java.util.List;
-import java.util.logging.Level;
-import java.util.logging.LogManager;
-import java.util.logging.Logger;
 
 /**
  * Switches off the loggers that write AWS credentials. At DEBUG the SDK's SigV4 signer logs the canonical request,
@@ -17,12 +15,15 @@ import java.util.logging.Logger;
  * call, the AWS analogue of {@code -Djdk.httpclient.HttpClient.log=headers}, which the Vault and Azure providers
  * refuse to run under.
  *
- * <p>Applied per operation, so a later logging reconfiguration cannot switch them back on for the next one. The SDK
- * logs through slf4j bound to java.util.logging (both relocated in the shaded jar), so its loggers are
- * java.util.logging loggers named after its classes: the root and every logger beneath it that has a level of its
- * own are set to OFF, because a child set to ALL would otherwise override an OFF parent. The JDK logger is a
- * platform logger: it follows java.util.logging unless a custom {@code System.LoggerFinder} is installed, in which
- * case its level cannot be set from here, and an operation is refused while that backend has it enabled.
+ * <p>The SDK logs through slf4j bound to java.util.logging (both relocated in the shaded jar), so its loggers are
+ * java.util.logging loggers named after its classes. {@link SdkLoggerSilencer} sets the SDK root and every logger
+ * beneath it that has a level of its own to OFF, and creates the loggers known to print credentials up front, so a
+ * level the logging configuration names cannot reach them when the SDK first creates them: the SigV4 signers (both
+ * generations), the request logger, and the JDK logger. {@link AwsKmsClient} applies it before and after its
+ * warm-up, and on each operation's worker thread before credentials are resolved and again before the request is
+ * signed. The JDK logger is a platform logger: it follows java.util.logging unless a custom
+ * {@code System.LoggerFinder} is installed, in which case its level cannot be set from here, and an operation is
+ * refused while that backend has it enabled.
  *
  * <p>The SDK is not relocated, and the JDK logger is JVM-wide: silencing them also silences any other copy of the
  * SDK in the JVM and every other {@code HttpURLConnection} user's FINE header trace, which prints their credentials
@@ -32,28 +33,20 @@ final class AwsSdkLogging {
 
     static final String URL_CONNECTION_LOGGER = "sun.net.www.protocol.http.HttpURLConnection";
 
-    /** Held strongly: java.util.logging keeps only weak references, and a collected logger forgets its level. */
-    private static final Logger SDK = Logger.getLogger(sdkRoot());
-    private static final Logger URL_CONNECTION = Logger.getLogger(URL_CONNECTION_LOGGER);
+    private static final SdkLoggerSilencer SILENCER = new SdkLoggerSilencer(List.of(sdkRoot()), List.of(
+            "software.amazon.awssdk.http.auth.aws.internal.signer.DefaultV4RequestSigner",
+            "software.amazon.awssdk.http.auth.aws.internal.signer.V4RequestSigner",
+            "software.amazon.awssdk.auth.signer.internal.AbstractAws4Signer",
+            "software.amazon.awssdk.auth.signer.internal.BaseAws4Signer",
+            "software.amazon.awssdk.request",
+            URL_CONNECTION_LOGGER));
 
     private AwsSdkLogging() {
     }
 
     /** Idempotent. Throws when the JDK's header trace stays enabled through a logging backend this cannot set. */
     static void silence() {
-        SDK.setLevel(Level.OFF);
-        String prefix = SDK.getName() + ".";
-        LogManager manager = LogManager.getLogManager();
-        List<String> names = Collections.list(manager.getLoggerNames());
-        for (String name : names) {
-            if (name.startsWith(prefix)) {
-                Logger child = manager.getLogger(name);
-                if (child != null && child.getLevel() != null) {
-                    child.setLevel(Level.OFF);
-                }
-            }
-        }
-        URL_CONNECTION.setLevel(Level.OFF);
+        SILENCER.silence();
         if (System.getLogger(URL_CONNECTION_LOGGER).isLoggable(System.Logger.Level.DEBUG)) {
             throw new AwsKmsException("the JDK's " + URL_CONNECTION_LOGGER + " logger is enabled at DEBUG/FINE through"
                     + " a logging backend other than java.util.logging; it would log every request header, the STS"
@@ -61,8 +54,9 @@ final class AwsSdkLogging {
         }
     }
 
+    /** The SDK root first, then the loggers created up front. */
     static List<String> silencedLoggerNames() {
-        return List.of(SDK.getName(), URL_CONNECTION.getName());
+        return SILENCER.names();
     }
 
     /** {@code software.amazon.awssdk}, derived from a class actually loaded rather than spelled out. */

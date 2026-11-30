@@ -136,9 +136,12 @@ final class AwsKmsClient implements AutoCloseable {
 
     AwsKmsClient(AwsKmsConfig cfg, Credentials credentials) {
         this.cfg = cfg;
-        // Before anything is signed or sent, warm-up included: the signer and HttpURLConnection log credentials.
+        // Before anything is signed or sent, warm-up included: the signer and HttpURLConnection log credentials. Again
+        // after it: the warm-up is where a fresh JVM first creates the SDK's loggers, and java.util.logging gives a
+        // logger created then the level its configuration names.
         AwsSdkLogging.silence();
         warmUp();
+        AwsSdkLogging.silence();
         try {
             SSLSocketFactory tls = socketFactory(cfg);
             this.http = new AbortableHttpClient(UrlConnectionHttpClient.create(uri -> openConnection(cfg, tls, uri)));
@@ -371,7 +374,12 @@ final class AwsKmsClient implements AutoCloseable {
             throw deadlineExceeded(api);
         }
         FutureTask<T> task = new FutureTask<>(() -> {
+            // On the thread that signs and sends, per operation: a logger the SDK created since the last call (the
+            // credential chain's, a first-use code path's) came up with its configured level.
+            AwsSdkLogging.silence();
             AwsCredentials creds = resolveCredentials();
+            // Again before signing: resolving credentials can load classes, and with them create loggers.
+            AwsSdkLogging.silence();
             long left = deadlineNanos - System.nanoTime();
             if (left <= 0) {
                 throw deadlineExceeded(api);
