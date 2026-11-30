@@ -175,25 +175,23 @@ class RaftNodeReplicationUnitTest {
         }
 
         @Test
-        void rejectionWalksNextIndexBackButNeverBelowOne() {
+        void rejectionNeverWalksNextIndexBelowTheFollowersMatch() {
             RecordingTransport t = new RecordingTransport();
             RaftNode leader = electedLeader(t);
             long term = leader.currentTerm();
-            // Repeatedly reject from N2. nextIndex starts at lastIndex()+1 and is
-            // decremented by one each rejection, but the Math.max(1, ni-1) floor
-            // pins it at 1 - it must never reach 0 (which would make prevLogIndex -1).
+            // N2 acknowledged the leader's log during the election rounds. Within a term a follower never
+            // loses an acknowledged entry, so rejections, however many, must not walk the probe below it, and
+            // the prevLogIndex can never go negative.
+            long match = leader.log().lastIndex();
             for (int i = 0; i < 50; i++) {
                 t.clear();
                 leader.handleMessage(new AppendEntriesResponse(term, false, 0, N2));
-                List<AppendEntriesRequest> reqs = t.of(AppendEntriesRequest.class);
-                assertFalse(reqs.isEmpty(), "a rejection must trigger a retry AppendEntries");
-                long prevIdx = reqs.getLast().prevLogIndex();
-                assertTrue(prevIdx >= 0,
-                        "prevLogIndex must never go negative (nextIndex floored at 1): " + prevIdx);
+                for (AppendEntriesRequest req : t.of(AppendEntriesRequest.class)) {
+                    assertTrue(req.prevLogIndex() >= 0, "prevLogIndex must never go negative: " + req.prevLogIndex());
+                    assertTrue(req.prevLogIndex() >= match,
+                            "N2 acknowledged " + match + "; a probe below it is a wasted walk: " + req.prevLogIndex());
+                }
             }
-            t.clear();
-            leader.handleMessage(new AppendEntriesResponse(term, false, 0, N2));
-            assertEquals(0, t.of(AppendEntriesRequest.class).getLast().prevLogIndex());
         }
 
         @Test

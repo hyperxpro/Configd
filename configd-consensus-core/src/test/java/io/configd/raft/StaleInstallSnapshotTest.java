@@ -15,7 +15,6 @@ import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -135,13 +134,15 @@ class StaleInstallSnapshotTest {
 
     /**
      * The organic path to a snapshot below the follower's applied index, with an in-order transport and a correct
-     * leader. A new leader whose log was compacted at S probes a follower that lags but has applied past S. Each
-     * rejected probe lowers {@code nextIndex} by one, and a rejection does not say which probe it answers, so
-     * several heartbeats sent before the first rejection returns push {@code nextIndex} below S. The leader then
-     * ships its snapshot at S, which reaches the follower after the follower has caught up past it.
+     * leader. A new leader whose log was compacted at S probes a follower that lags but has applied past S, and
+     * sends several heartbeats before the first rejection returns. A rejection does not say which probe it
+     * answers; when the leader lowered {@code nextIndex} by one for each of them, they pushed it below S and the
+     * leader shipped its snapshot at S, which reached the follower after it had caught up past S. The leader now
+     * ignores the rejections of requests sent before its last decrement, so it backs off one index per real
+     * rejection, finds the follower's position by AppendEntries, and sends no snapshot at all.
      */
     @Test
-    void rejectedDuplicateProbesMakeANewLeaderShipASnapshotBelowTheFollowersAppliedIndex() {
+    void rejectedDuplicateProbesNoLongerMakeANewLeaderShipASnapshot() {
         TestCluster c = new TestCluster(3);
         RaftNode n1 = c.nodes.get(N1);
         RaftNode n3 = c.nodes.get(N3);
@@ -181,21 +182,18 @@ class StaleInstallSnapshotTest {
         }
 
         // Now the link to n2 works again, in order, and the cluster runs until it is quiet.
-        List<long[]> snapshotsBelowApplied = new ArrayList<>();
+        List<Long> snapshotsToN2 = new ArrayList<>();
         pump(c, route -> {
-            if (route.to().equals(N2) && route.message() instanceof InstallSnapshotRequest req
-                    && req.lastIncludedIndex() < log2.lastApplied()) {
-                snapshotsBelowApplied.add(new long[]{req.lastIncludedIndex(), log2.lastApplied()});
+            if (route.to().equals(N2) && route.message() instanceof InstallSnapshotRequest req) {
+                snapshotsToN2.add(req.lastIncludedIndex());
             }
             return Fate.DELIVER;
         });
         heartbeat(c, n3, route -> Fate.DELIVER);
 
-        assertFalse(snapshotsBelowApplied.isEmpty(),
-                "reachability: the leader shipped n2 a snapshot below n2's applied index");
-        assertEquals(s, snapshotsBelowApplied.getFirst()[0], "the snapshot is n3's compaction point S");
+        assertEquals(List.of(), snapshotsToN2, "n2 holds everything after S, so it needs no snapshot");
 
-        // The fix: n2 never reset its state machine, applied every index once, and caught up.
+        // n2 never reset its state machine, applied every index once, and caught up.
         assertNull(sm2.restoredFrom, "n2's state machine must not be rewound to S");
         assertEquals(log3.lastApplied(), log2.lastApplied());
         assertEquals("snap-" + log2.lastApplied(), state(sm2), "n2's state reflects its applied index");

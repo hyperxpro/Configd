@@ -114,6 +114,8 @@ public final class RaftNode {
     private Map<NodeId, Long> nextIndex;
     private Map<NodeId, Long> matchIndex;
     private Map<NodeId, Integer> inflightCount;  // per peer: in-flight AppendEntries RPCs
+    /** Per peer: rejections still owed for requests sent before the last nextIndex decrement (ignored). */
+    private Map<NodeId, Integer> staleRejections = new HashMap<>();
 
     /** Tracks which peers have responded since the last check-quorum interval. */
     private final Map<NodeId, Boolean> peerActivity;
@@ -1974,6 +1976,7 @@ public final class RaftNode {
                 if (!activeSet.contains(peer)
                         && inflightCount.getOrDefault(peer, 0) >= config.maxInflightAppends()) {
                     inflightCount.put(peer, 0);
+                    staleRejections.put(peer, 0); // the same requests, presumed lost with the window
                 }
                 // Postcondition after the decay: no peer may be both silenced (window at the cap)
                 // AND not draining (inactive this interval). The decay above re-establishes this,
@@ -2069,17 +2072,32 @@ public final class RaftNode {
         peerActivity.put(resp.from(), Boolean.TRUE);
         inflightCount.merge(resp.from(), -1, (a, b) -> Math.max(0, a + b));
 
+        long match = matchIndex.getOrDefault(resp.from(), 0L);
         if (resp.success()) {
-            long newMatchIndex = resp.matchIndex();
+            // matchIndex never decreases within a term: a success for an older, shorter probe says
+            // nothing new.
+            long newMatchIndex = Math.max(match, resp.matchIndex());
             matchIndex.put(resp.from(), newMatchIndex);
             nextIndex.put(resp.from(), newMatchIndex + 1);
+            staleRejections.put(resp.from(), 0);
             snapshotSend.remove(resp.from());
             maybeAdvanceCommitIndex();
             applyCommitted();
             maybeSendTimeoutNow();
         } else {
+            // A rejection does not say which probe it answers. A peer answers in the order it was sent
+            // to, so the requests still in flight when this leader lowers nextIndex were all sent before
+            // the change, and their rejections tell it nothing new. Counting each of them would walk
+            // nextIndex below the follower's real position and, past the compaction point, ship a snapshot
+            // the follower does not need.
+            int stale = staleRejections.getOrDefault(resp.from(), 0);
+            if (stale > 0) {
+                staleRejections.put(resp.from(), stale - 1);
+                return;
+            }
             long ni = nextIndex.getOrDefault(resp.from(), log.lastIndex() + 1);
-            nextIndex.put(resp.from(), Math.max(1, ni - 1));
+            nextIndex.put(resp.from(), Math.max(match + 1, Math.max(1, ni - 1)));
+            staleRejections.put(resp.from(), inflightCount.getOrDefault(resp.from(), 0));
             sendAppendEntries(resp.from());
         }
     }
@@ -2375,6 +2393,7 @@ public final class RaftNode {
         nextIndex = new HashMap<>();
         matchIndex = new HashMap<>();
         inflightCount = new HashMap<>();
+        staleRejections = new HashMap<>();
         snapshotSend = new HashMap<>();
         // We are no longer a follower ingesting a snapshot; drop any partial reassembly.
         snapshotReassembly = null;

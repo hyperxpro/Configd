@@ -1150,9 +1150,15 @@ fixed-shape decoder is **strict-end** (trailing bytes ⇒ `IllegalArgumentExcept
   applies its own entries up to it, and replies with its applied position. A follower never restores a snapshot
   at or below its `lastApplied`, so its state machine and signing epoch only move forward and no entry is applied
   or signed twice. If the log holds an entry at `lastIncludedIndex` from another term, that entry never committed
-  there, and the follower discards its whole log before it installs. A leader can send a snapshot below a
-  follower's applied index without any fault: `APPEND_ENTRIES_RESPONSE` does not say which probe it rejects, so
-  several in-flight probes that are each rejected lower the leader's `nextIndex` below its compaction point.
+  there, and the follower discards its whole log before it installs.
+
+  Leader side. An `APPEND_ENTRIES_RESPONSE` with `success = 0` does not say which probe it rejects, and a peer
+  answers in the order it was sent to. So when a leader lowers `nextIndex` for a rejection, it ignores the
+  rejections of the requests it sent before that step, which tell it nothing new; a success clears that count. It
+  never lowers `nextIndex` below the follower's acknowledged `matchIndex + 1`, and `matchIndex` never decreases
+  within a term. Without this, several heartbeats in flight to a lagging follower each lowered `nextIndex`, past
+  the leader's compaction point, and the leader shipped a snapshot the follower did not need. The receive rules
+  above still cover any snapshot that arrives after the follower has moved past it.
 - **F13-5f `INSTALL_SNAPSHOT_RESPONSE` (`0x0F`).** `[1 u8] success  [4 u32] from  [8 u64] lastIncludedIndex`
   then an **optional-trailing** `[4 u32] nextExpectedOffset` (absent decodes to `0`). `lastIncludedIndex` and
   `nextExpectedOffset` are rejected if negative. (This is the **sole** deliberately optional-trailing Raft
