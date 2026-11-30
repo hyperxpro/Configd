@@ -507,6 +507,10 @@ final class Verify8EndToEndModel {
         /** Per gid, this process's last delivered position (reset by a restart). */
         final Map<Integer, Long> lastDelivered = new HashMap<>();
         boolean firstCreateSeen;
+        /** Round 9: the application cancelled its subscription, or its onNext threw (V8-3); it takes nothing again. */
+        boolean appGone;
+        /** Round 9: the application's next onNext throws (the client turns that into a cancel). */
+        boolean throwNext;
         int events;
         int bases;
         int ignoredBases;
@@ -527,6 +531,17 @@ final class Verify8EndToEndModel {
 
                 @Override
                 public void onNext(WatchEvent e) {
+                    if (appGone) {
+                        failures.add(new AssertionError(name + ": an event after the application's subscription was "
+                                + "cancelled: " + e));
+                        return;
+                    }
+                    if (throwNext) {
+                        throwNext = false;
+                        appGone = true;
+                        note(name + ": the application's onNext throws on " + e.kind() + " g" + e.gid() + " s" + e.s());
+                        throw new IllegalStateException("verify9: the application failed");
+                    }
                     try {
                         deliver(e);
                     } catch (AssertionError ae) {
@@ -680,7 +695,7 @@ final class Verify8EndToEndModel {
 
         void request(long n) {
             Flow.Subscription s = subscription;
-            if (s != null && live) {
+            if (s != null && live && !appGone) {
                 s.request(n);
             }
         }
@@ -844,6 +859,8 @@ final class Verify8EndToEndModel {
             watch.ws = new WatchSession(watch.target, SignedChainVerifier.trustUnverified(), LIMITS, store, "ded",
                     resume);
             watch.subscription = null;
+            watch.appGone = false;
+            watch.throwNext = false;
             watch.ws.subscribe(watch.subscriber());
             watch.lastDelivered.clear();
         }
@@ -985,6 +1002,10 @@ final class Verify8EndToEndModel {
     int demotions;
     int drops;
     int closes;
+    /** Round 9: applications that cancelled their subscription or threw from onNext. */
+    int cancelledSubscribers;
+    /** Round 9: when set, applications cancel their subscriptions or throw from onNext as the run goes. */
+    boolean cancelSubscribers;
     long delivered;
     long maxHeldBytes;
 
@@ -1206,11 +1227,36 @@ final class Verify8EndToEndModel {
             }
         } else if (r < 87) {
             restartServer(nodes[rng.nextInt(2)]);
+        } else if (cancelSubscribers && rng.nextInt(12) == 0) {
+            goneApplication(h);
         } else {
             clock.now += rng.nextInt(80);
             pump(h, 1 + rng.nextInt(4));
         }
         checkCursors();
+    }
+
+    /** Round 9 (off unless {@link #cancelSubscribers}): one application of {@code h} cancels or throws (V8-3). */
+    void goneApplication(ClientHost h) throws Exception {
+        List<ModelWatch> candidates = h.watches().stream().filter(w -> w.live && !w.appGone && !w.throwNext
+                && w.subscription != null).toList();
+        long present = shared.watches.stream().filter(w -> w.live && !w.appGone).count();
+        if (candidates.isEmpty() || (h == shared && present < 2)) {
+            return;
+        }
+        ModelWatch w = candidates.get(rng.nextInt(candidates.size()));
+        cancelledSubscribers++;
+        if (rng.nextBoolean()) {
+            note(w.name + ": the application cancels its subscription");
+            w.appGone = true;
+            w.subscription.cancel();
+        } else {
+            w.throwNext = true;
+            w.request(1);
+        }
+        if (h.conn != null) {
+            h.conn.up();
+        }
     }
 
     void checkCursors() {
@@ -1223,6 +1269,8 @@ final class Verify8EndToEndModel {
                     // still land, and one base can carry a whole shard (W5-10, round-7 V7-7).
                     check(held <= BYTES_CAP + 4096, w.name + ": " + held + " bytes of events held for the application, "
                             + "past the delivery bound " + BYTES_CAP + " (W5-10)");
+                    check(!w.appGone || held == 0, w.name + ": " + held + " bytes held for an application that "
+                            + "cancelled its subscription (W5-10: the driver MUST then hold nothing more for it)");
                 }
             }
         }
@@ -1255,7 +1303,8 @@ final class Verify8EndToEndModel {
             }
         }
         return "events=" + events + " bases=" + bases + " frames=" + delivered + " restarts=" + restarts + " closes="
-                + closes + " serverRestarts=" + serverRestarts + " installs=" + installs + " laggingConnects="
+                + closes + " cancelledSubscribers=" + cancelledSubscribers + " serverRestarts=" + serverRestarts
+                + " installs=" + installs + " laggingConnects="
                 + laggingConnects + " sharedWatches=" + sharedWatches + " drops=" + drops + " maxHeldBytes="
                 + maxHeldBytes + " ignoredBases=" + dedicated.watch.ignoredBases;
     }
@@ -1321,7 +1370,7 @@ final class Verify8EndToEndModel {
         }
         for (ClientHost h : List.of(shared, dedicated)) {
             for (ModelWatch w : h.watches()) {
-                if (w.live) {
+                if (w.live && !w.appGone) {
                     w.checkConverged();
                 }
             }
