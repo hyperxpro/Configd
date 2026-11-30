@@ -256,7 +256,11 @@ wait for it.
 reading once 4096 events or changes, or the smaller of `HostileServerLimits.maxSnapshotTotalBytes` (default 512 MiB)
 and 64 MiB of them, wait for the application. It then stops acknowledging, and the server's slow-consumer ladder
 demotes the connection; nothing is dropped, and reading resumes once the application takes events again. A single
-base larger than that bound is still delivered whole. Lowering `maxSnapshotTotalBytes` lowers both bounds.
+base larger than that bound is still delivered whole. Lowering `maxSnapshotTotalBytes` lowers both bounds. A
+reactive subscriber that cancels, or whose `onNext` throws, takes nothing again: the client drops what it held for
+it and holds nothing more, so the connection keeps reading (a subscription's `view()` stays current). A watch's
+`cursor()` and persisted cursor then never move past an event the subscriber did not take; close the watch to end
+it.
 
 **Not built:** the disjoint sharded-edge topology (edges serving shard subsets, with the driver merging
 client-side over the same wire, more connections); per-watch flow control; the `prev_value` /
