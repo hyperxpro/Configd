@@ -55,7 +55,7 @@ class AzureKeyVaultCarrierAuthenticityTest {
     }
 
     private AzureKeyVaultProvider node(String aad) {
-        return Providers.withBearer(Providers.settings(kv.keyUrl(KEY), aad, Duration.ofSeconds(60)), BEARER);
+        return Providers.withBearer(Providers.settings(kv, KEY, aad, Duration.ofSeconds(60)), BEARER);
     }
 
     /** Everything a keys/read principal can do: wrap a K of its choice with the public key, seal its own secret. */
@@ -72,7 +72,7 @@ class AzureKeyVaultCarrierAuthenticityTest {
     private PublicKey publicKey() throws Exception {
         // The fake serves the same JWK a reader gets; go through the provider's own client to fetch it.
         try (AzureKeyVaultClient client = new AzureKeyVaultClient(
-                Providers.config(Providers.settings(kv.keyUrl(KEY), "node-A", Duration.ofSeconds(60))),
+                Providers.config(Providers.settings(kv, KEY, "node-A", Duration.ofSeconds(60))),
                 http -> new Providers.StaticBearer(BEARER))) {
             java.security.interfaces.RSAPublicKey p = client.publicKey(KeyVaultKeyId.parse(kid));
             return KeyFactory.getInstance("RSA").generatePublic(new RSAPublicKeySpec(p.getModulus(),
@@ -126,13 +126,14 @@ class AzureKeyVaultCarrierAuthenticityTest {
 
     @Test
     void theTrustBoundaryIsKeysSign() throws Exception {
-        // A principal Key Vault lets sign with the custody key can mint a carrier: this is the documented boundary,
-        // so keys/sign on that key belongs to the custody identities only.
+        // A principal Key Vault lets sign with a listed version of the custody key can mint a carrier: this is the
+        // documented boundary, so keys/sign on that key belongs to the custody identities only. (A principal that can
+        // only import a version cannot: its version is not listed. AzureKeyVaultVersionPinningTest.)
         byte[] chosen = "a signer-chosen custody secret!!".getBytes(StandardCharsets.US_ASCII);
         SealedCarrier unsigned = mintedFromThePublicKey(chosen, "node-A");
         byte[] sig;
         try (AzureKeyVaultClient signer = new AzureKeyVaultClient(
-                Providers.config(Providers.settings(kv.keyUrl(KEY), "node-A", Duration.ofSeconds(60))),
+                Providers.config(Providers.settings(kv, KEY, "node-A", Duration.ofSeconds(60))),
                 http -> new Providers.StaticBearer(BEARER))) {
             sig = signer.sign(KeyVaultKeyId.parse(kid), unsigned.signingDigest("node-A"));
         }

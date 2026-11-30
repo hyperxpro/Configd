@@ -59,7 +59,12 @@ class AzureKeyVaultVersionPinningTest {
     }
 
     private AzureKeyVaultProvider node(String keyId) {
-        return Providers.withBearer(Providers.settings(keyId, "node-A", Duration.ofSeconds(300)), NODE);
+        Map<String, String> m = Providers.settings(keyId, "node-A", Duration.ofSeconds(300));
+        if (!KeyVaultKeyId.parse(keyId).versioned()) {
+            // An unversioned key.id needs the versions a carrier may name; the operator listed the one it created.
+            m.put(Providers.P + "key.versions", KeyVaultKeyId.parse(v1).version());
+        }
+        return Providers.withBearer(m, NODE);
     }
 
     /**
@@ -125,7 +130,7 @@ class AzureKeyVaultVersionPinningTest {
         WrappedKey forged = mintedLocally(attackerVersion, attacker, chosen);
 
         int signsBefore = kv.calls("sign");
-        // Victim: the documented default, an unversioned key.id.
+        // Victim: the documented default, an unversioned key.id (with key.versions listing the version it created).
         try (KmsProvider victim = node(kv.keyUrl(KEY))) {
             assertRefused(victim, forged, chosen, "a carrier minted by a principal that only imported a key"
                     + " version (no keys/sign) unsealed, and the node adopted the attacker's chosen custody secret");

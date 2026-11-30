@@ -20,6 +20,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.regex.Pattern;
 
 /**
@@ -36,6 +38,7 @@ import java.util.regex.Pattern;
  */
 record AzureKeyVaultConfig(
         KeyVaultKeyId keyId,
+        Set<String> acceptedVersions,
         String aadContext,
         Duration timeout,
         Duration attemptTimeout,
@@ -47,11 +50,13 @@ record AzureKeyVaultConfig(
         boolean challengeResourceVerification,
         boolean instanceDiscovery,
         boolean jdkHostnameVerificationOff,
-        boolean jdkSecretLogging) {
+        boolean jdkSecretLogging,
+        boolean jdkTlsPlaintextDump) {
 
     static final String PREFIX = "configd.kms.azure.";
 
     static final String KEY_ID = "key.id";
+    static final String KEY_VERSIONS = "key.versions";
     static final String AAD_CONTEXT = "aad.context";
     static final String TIMEOUT_MS = "timeout.ms";
     static final String ATTEMPT_TIMEOUT_MS = "attempt.timeout.ms";
@@ -63,8 +68,9 @@ record AzureKeyVaultConfig(
     static final String INSTANCE_DISCOVERY = "identity.instance.discovery";
 
     /** Every key suffix this config reads (under {@link #PREFIX}). */
-    static final List<String> KEYS = List.of(KEY_ID, AAD_CONTEXT, TIMEOUT_MS, ATTEMPT_TIMEOUT_MS, ALLOW_INSECURE_HTTP,
-            PROXY_URL, TLS_CA_FILE, MANAGED_IDENTITY_CLIENT_ID, CHALLENGE_RESOURCE_VERIFICATION, INSTANCE_DISCOVERY);
+    static final List<String> KEYS = List.of(KEY_ID, KEY_VERSIONS, AAD_CONTEXT, TIMEOUT_MS, ATTEMPT_TIMEOUT_MS,
+            ALLOW_INSECURE_HTTP, PROXY_URL, TLS_CA_FILE, MANAGED_IDENTITY_CLIENT_ID, CHALLENGE_RESOURCE_VERIFICATION,
+            INSTANCE_DISCOVERY);
 
     /** Generous because a cold JVM's first SDK call spends seconds initialising on a CPU-starved node. */
     static final long DEFAULT_TIMEOUT_MS = 15_000L;
@@ -76,14 +82,22 @@ record AzureKeyVaultConfig(
     static final Pattern CLIENT_ID = Pattern.compile("[0-9A-Za-z-]{1,64}");
 
     AzureKeyVaultConfig {
+        acceptedVersions = Set.copyOf(acceptedVersions);
         caCertificates = List.copyOf(caCertificates);
+    }
+
+    /** Whether a carrier may name {@code version} of the configured key: exactly the versions the operator listed. */
+    boolean accepts(KeyVaultKeyId kid) {
+        return kid.sameKey(keyId) && kid.versioned()
+                && acceptedVersions.contains(kid.version().toLowerCase(Locale.ROOT));
     }
 
     @Override
     public String toString() {
         // Nothing here is secret (no credential is ever configured); spelled out so a future field cannot reach a
         // log line by way of the generated record toString.
-        return "AzureKeyVaultConfig[keyId=" + keyId + ", aadContext=" + aadContext + ", timeout=" + timeout
+        return "AzureKeyVaultConfig[keyId=" + keyId + ", acceptedVersions=" + new TreeSet<>(acceptedVersions)
+                + ", aadContext=" + aadContext + ", timeout=" + timeout
                 + ", attemptTimeout=" + attemptTimeout + ", allowInsecureHttp=" + allowInsecureHttp + ", proxy="
                 + (proxy == null ? "<none>" : origin(proxy)) + ", tlsCaFile=" + (caFile == null ? "<jdk default>"
                 : caFile + " (" + caCertificates.size() + " certificates)") + ", managedIdentityClientId="
@@ -105,9 +119,11 @@ record AzureKeyVaultConfig(
         } catch (IllegalArgumentException e) {
             throw new ConfigException(PREFIX + KEY_ID + " " + e.getMessage());
         }
+        Set<String> acceptedVersions = acceptedVersions(keyId, optional(cfg, KEY_VERSIONS).orElse(null));
         boolean hostnameOff = JdkHttpClientSwitches.hostnameVerificationDisabled(jvm);
         boolean secretLogging = JdkHttpClientSwitches.secretLoggingEnabled(jvm);
-        String refusal = jdkSwitchRefusal(hostnameOff, secretLogging, "Key Vault at " + keyId.vaultUrl(),
+        boolean tlsDump = JdkHttpClientSwitches.tlsPlaintextDumpEnabled(jvm);
+        String refusal = jdkSwitchRefusal(hostnameOff, secretLogging, tlsDump, "Key Vault at " + keyId.vaultUrl(),
                 keyId.loopback());
         if (refusal != null) {
             throw new ConfigException(refusal);
@@ -146,9 +162,42 @@ record AzureKeyVaultConfig(
                     + " is not one");
         }
         boolean instanceDiscovery = cfg.getBoolean(PREFIX + INSTANCE_DISCOVERY, true);
-        return new AzureKeyVaultConfig(keyId, aadContext, Duration.ofMillis(timeoutMs), Duration.ofMillis(attemptMs),
-                allowInsecureHttp, proxy, caFile, caCertificates, miClientId, verifyChallenge, instanceDiscovery,
-                hostnameOff, secretLogging);
+        return new AzureKeyVaultConfig(keyId, acceptedVersions, aadContext, Duration.ofMillis(timeoutMs),
+                Duration.ofMillis(attemptMs), allowInsecureHttp, proxy, caFile, caCertificates, miClientId,
+                verifyChallenge, instanceDiscovery, hostnameOff, secretLogging, tlsDump);
+    }
+
+    /**
+     * The key versions a carrier may name: the version {@code key.id} names, if any, and every version in
+     * {@code key.versions}. A carrier's signature proves only that a holder of the private half of the version it
+     * names sealed it, and anyone allowed to import a version (keys/import, BYOK) holds that version's private half
+     * without ever calling Key Vault. So the versions are pinned here, in configuration, which the data directory a
+     * carrier lives in cannot change. An unversioned key.id with no list would accept whatever version Key Vault
+     * holds, an imported one included, and is refused.
+     */
+    private static Set<String> acceptedVersions(KeyVaultKeyId keyId, String listed) {
+        Set<String> out = new java.util.HashSet<>();
+        if (keyId.versioned()) {
+            out.add(keyId.version().toLowerCase(Locale.ROOT));
+        }
+        if (listed != null) {
+            for (String v : listed.split(",", -1)) {
+                String version = v.trim().toLowerCase(Locale.ROOT);
+                if (!KeyVaultKeyId.VERSION.matcher(version).matches()) {
+                    throw new ConfigException(PREFIX + KEY_VERSIONS + " must be a comma-separated list of Key Vault"
+                            + " key versions (32 hex digits each), was '" + listed + "'");
+                }
+                out.add(version);
+            }
+        }
+        if (out.isEmpty()) {
+            throw new ConfigException(PREFIX + KEY_ID + " names no key version and " + PREFIX + KEY_VERSIONS
+                    + " is unset: list the versions of " + keyId + " that a carrier may name (every version in use;"
+                    + " after a rotation, add the new one), or name one version in " + PREFIX + KEY_ID + ". Accepting"
+                    + " any version would let anyone allowed to import a version into the key mint carriers this node"
+                    + " adopts");
+        }
+        return out;
     }
 
     /**
@@ -158,16 +207,25 @@ record AzureKeyVaultConfig(
      * ({@code ProviderHttpClient}), so the switch cannot weaken them; the provider still refuses to run custody in a
      * JVM configured that way, as a second line should a future JDK stop honouring the pin.
      */
-    static String jdkSwitchRefusal(boolean hostnameOff, boolean secretLogging, String endpoint, boolean loopback) {
+    static String jdkSwitchRefusal(boolean hostnameOff, boolean secretLogging, boolean tlsDump, String endpoint,
+                                   boolean loopback) {
         if (loopback) {
             return null;
         }
         if (secretLogging) {
             return "the JVM runs with -D" + JdkHttpClientSwitches.LOG + " naming a category (headers, all, content or"
-                    + " frames) that makes the JDK print every request header unredacted: the bearer token for "
-                    + endpoint + " would reach the log. Refusing to build the Azure Key Vault provider; restrict the"
-                    + " property to errors,requests (it is accepted with headers only when every endpoint is a literal"
-                    + " loopback host, as with an emulator)";
+                    + " frames), or -D" + JdkHttpClientSwitches.HPACK_LOG + "=NORMAL or EXTRA, which makes the JDK"
+                    + " print every request header unredacted: the bearer token for " + endpoint + " would reach the"
+                    + " log. Refusing to build the Azure Key Vault provider; restrict " + JdkHttpClientSwitches.LOG
+                    + " to errors,requests and remove " + JdkHttpClientSwitches.HPACK_LOG + " (they are accepted only"
+                    + " when every endpoint is a literal loopback host, as with an emulator)";
+        }
+        if (tlsDump) {
+            return "the JVM runs with -D" + JdkHttpClientSwitches.TLS_DEBUG + " set empty or naming all or plaintext,"
+                    + " which makes JSSE hex-dump the plaintext of every TLS record: the bearer token and the wrapped"
+                    + " key material for " + endpoint + " would reach the log. Refusing to build the Azure Key Vault"
+                    + " provider; use ssl:handshake to debug TLS (a dump is accepted only when every endpoint is a"
+                    + " literal loopback host, as with an emulator)";
         }
         if (hostnameOff) {
             return "the JVM runs with -D" + JdkHttpClientSwitches.DISABLE_HOSTNAME_VERIFICATION + ", which turns off"

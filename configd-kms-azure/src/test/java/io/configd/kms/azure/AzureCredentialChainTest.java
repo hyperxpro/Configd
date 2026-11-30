@@ -76,7 +76,7 @@ class AzureCredentialChainTest {
     }
 
     private AzureKeyVaultProvider provider() {
-        Map<String, String> m = Providers.settings(kv.keyUrl(KEY), "node-A", Duration.ofSeconds(30));
+        Map<String, String> m = Providers.settings(kv, KEY, "node-A", Duration.ofSeconds(30));
         // An emulated authority cannot be validated against Microsoft's instance-discovery service.
         m.put(AzureKeyVaultConfig.PREFIX + "identity.instance.discovery", "false");
         AzureKeyVaultConfig cfg = Providers.config(m);

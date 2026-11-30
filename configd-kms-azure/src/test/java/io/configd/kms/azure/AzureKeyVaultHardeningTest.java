@@ -79,7 +79,7 @@ class AzureKeyVaultHardeningTest {
         try (FakeKeyVault warm = new FakeKeyVault()) {
             warm.createKey(KEY);
             warm.accept(BEARER);
-            try (KmsProvider p = Providers.withBearer(Providers.settings(warm.keyUrl(KEY), "warm",
+            try (KmsProvider p = Providers.withBearer(Providers.settings(warm, KEY, "warm",
                     Duration.ofMillis(BACKEND_TIMEOUT_MS * 4)), BEARER)) {
                 p.unwrap(p.generateRootKey().wrapped());
             }
@@ -101,8 +101,18 @@ class AzureKeyVaultHardeningTest {
         }
     }
 
+    /**
+     * An unversioned {@code keyId} lists every version the fake holds for that key, as the operator who created them
+     * would; a key the fake does not hold (a relay to a hostile endpoint) gets a placeholder version.
+     */
     private Map<String, String> settings(String keyId, long timeoutMs) {
-        return Providers.settings(keyId, "node-A", Duration.ofMillis(timeoutMs));
+        Map<String, String> m = Providers.settings(keyId, "node-A", Duration.ofMillis(timeoutMs));
+        KeyVaultKeyId id = KeyVaultKeyId.parse(keyId);
+        if (!id.versioned()) {
+            m.put(Providers.P + "key.versions", kv != null && kv.holds(id.name()) ? kv.versions(id.name())
+                    : Providers.SOME_VERSION);
+        }
+        return m;
     }
 
     private AzureKeyVaultProvider provider() {
@@ -507,6 +517,35 @@ class AzureKeyVaultHardeningTest {
         String rotated = kv.rotate(KEY);
         try (KmsProvider p = provider()) {
             assertEquals(rotated, p.wrap(prov.rootKey()).keyId().reference(), "a re-seal follows the rotation");
+        }
+    }
+
+    /**
+     * The documented rotation procedure: rotate, then add the new version to key.versions. Until it is listed a seal
+     * under it is refused (the current version is one nobody listed), and every carrier sealed before keeps
+     * unsealing once it is.
+     */
+    @Test
+    void aRotatedVersionSealsOnlyOnceKeyVersionsListsItAndOlderCarriersKeepUnsealing() throws Exception {
+        WrappedKey beforeRotation;
+        try (KmsProvider p = provider()) {
+            beforeRotation = p.generateRootKey().wrapped();
+        }
+        String listedBefore = kv.versions(KEY);
+        String rotated = kv.rotate(KEY);
+        Map<String, String> stale = settings(kv.keyUrl(KEY), BACKEND_TIMEOUT_MS);
+        stale.put(Providers.P + "key.versions", listedBefore);
+        int wraps = kv.calls("wrapKey");
+        String msg = assertThrows(KmsUnavailableException.class,
+                () -> Providers.withBearer(stale, BEARER).generateRootKey()).getMessage();
+        assertTrue(msg.contains(rotated.substring(rotated.lastIndexOf('/') + 1)) && msg.contains("does not list"), msg);
+        assertEquals(wraps, kv.calls("wrapKey"), "nothing is wrapped under a version nobody listed");
+
+        try (KmsProvider p = provider()) { // key.versions now lists the rotated version too
+            WrappedKey afterRotation = p.generateRootKey().wrapped();
+            assertEquals(rotated, afterRotation.keyId().reference(), "new seals use the newly listed version");
+            p.unwrap(beforeRotation);
+            p.unwrap(afterRotation);
         }
     }
 

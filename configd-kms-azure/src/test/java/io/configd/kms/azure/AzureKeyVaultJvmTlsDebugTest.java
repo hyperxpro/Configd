@@ -32,17 +32,24 @@ class AzureKeyVaultJvmTlsDebugTest {
 
     private static final Pattern DUMP_LINE = Pattern.compile("^\\s*[0-9A-Fa-f]{4}: (.*)$");
 
+    /** A non-loopback vault, with a key version so that only the switch can refuse it. */
+    private static final Map<String, String> VAULT = Map.of(AzureKeyVaultConfig.PREFIX + "key.id",
+            "https://configd-review.vault.azure.net/keys/custody/" + Providers.SOME_VERSION);
+
     @Test
     void javaxNetDebugPlaintextIsRefusedLikeHeaderLogging() {
         for (String arg : List.of("-Djavax.net.debug=all", "-Djavax.net.debug=ssl:record:plaintext",
                 "-Djavax.net.debug=")) {
             assertThrows(io.configd.common.config.ConfigException.class,
-                    () -> AzureKeyVaultConfig.parse(new MapConfig(Map.of(AzureKeyVaultConfig.PREFIX + "key.id",
-                            "https://configd-review.vault.azure.net/keys/custody")), new KmsBootContext("n"),
+                    () -> AzureKeyVaultConfig.parse(new MapConfig(VAULT), new KmsBootContext("n"),
                             FixedSwitches.launchedWith(arg)),
                     arg + " dumps decrypted TLS records (bearer token, K) yet the provider builds for a"
                             + " non-loopback vault");
         }
+        // Control: the same config builds without the switch, and with a TLS debug setting that dumps no plaintext.
+        AzureKeyVaultConfig.parse(new MapConfig(VAULT), new KmsBootContext("n"), FixedSwitches.none());
+        AzureKeyVaultConfig.parse(new MapConfig(VAULT), new KmsBootContext("n"),
+                FixedSwitches.launchedWith("-Djavax.net.debug=ssl:handshake"));
     }
 
     @Test

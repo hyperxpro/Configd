@@ -19,6 +19,8 @@ import java.util.Map;
 final class Providers {
 
     static final String P = AzureKeyVaultConfig.PREFIX;
+    /** A well-formed key version, for config-only tests that never reach a vault. */
+    static final String SOME_VERSION = "0123456789abcdef0123456789abcdef";
 
     private Providers() {
     }
@@ -26,6 +28,16 @@ final class Providers {
     /** The settings a loopback fixture needs: its key, the test CA, and no challenge-resource check. */
     static Map<String, String> settings(String keyId, String aad, Duration timeout) {
         return settings(keyId, aad, timeout, TestTls.get().caPem);
+    }
+
+    /**
+     * The fake's {@code key} by its unversioned id, accepting every version it has now ({@link FakeKeyVault#versions}),
+     * as an operator who listed each version they created would.
+     */
+    static Map<String, String> settings(FakeKeyVault kv, String key, String aad, Duration timeout) {
+        Map<String, String> m = settings(kv.keyUrl(key), aad, timeout);
+        m.put(P + "key.versions", kv.versions(key));
+        return m;
     }
 
     static Map<String, String> settings(String keyId, String aad, Duration timeout, Path caPem) {

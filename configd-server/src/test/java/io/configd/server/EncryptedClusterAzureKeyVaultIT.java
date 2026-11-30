@@ -135,6 +135,7 @@ final class EncryptedClusterAzureKeyVaultIT {
             "configd.raft.netty.workerThreads",
             "configd.raft.autobalance.enabled",
             "configd.kms.azure.key.id",
+            "configd.kms.azure.key.versions",
             "configd.kms.azure.tls.ca.file",
             "configd.kms.azure.challenge.resource.verification",
             "configd.kms.azure.identity.instance.discovery",
@@ -291,6 +292,9 @@ final class EncryptedClusterAzureKeyVaultIT {
         System.setProperty("configd.raft.netty.workerThreads", "1");
         System.setProperty("configd.raft.autobalance.enabled", "false");
         System.setProperty("configd.kms.azure.key.id", keyUrl);
+        // The one version this test created: a carrier may name only a listed version.
+        System.setProperty("configd.kms.azure.key.versions",
+                keyVersionKid.substring(keyVersionKid.lastIndexOf('/') + 1));
         System.setProperty("configd.kms.azure.tls.ca.file", caBundle.toString());
         // Lowkey's challenge names "localhost" itself, which the SDK's subdomain check can never accept.
         System.setProperty("configd.kms.azure.challenge.resource.verification", "false");

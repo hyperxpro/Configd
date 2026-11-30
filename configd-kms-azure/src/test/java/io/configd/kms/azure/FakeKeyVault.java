@@ -81,6 +81,18 @@ final class FakeKeyVault implements AutoCloseable {
         return vaultUrl() + "/keys/" + name;
     }
 
+    /**
+     * Every version the key has now, comma-separated: what an operator who created (or rotated to) each of them lists
+     * in {@code key.versions}. A version added later, by an import say, is not in a list taken before it.
+     */
+    synchronized boolean holds(String name) {
+        return keys.containsKey(name);
+    }
+
+    synchronized String versions(String name) {
+        return String.join(",", keys.get(name).stream().map(Version::id).toList());
+    }
+
     /** Creates the key with one version; returns that version's kid. */
     synchronized String createKey(String name) {
         keys.put(name, new ArrayList<>());
