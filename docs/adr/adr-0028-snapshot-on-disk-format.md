@@ -3,12 +3,13 @@
 ## Status
 Accepted
 
-> **Where the current bytes live.** This ADR records the *decision* for the snapshot body format
-> and its three-form, skip-unknown-TLV trailer. The byte-authoritative description of that body as
-> it rides the wire - the reassembled `SNAPSHOT_CHUNK` payload and its trailer detection - is now in
-> [`rfc/driver-protocol/06-wire-framing.md`](../rfc/driver-protocol/06-wire-framing.md) §7 (F7-2),
-> validated against the codecs. Read the RFC for the layout; read this ADR for why it is shaped that
-> way. Where the two disagree, **the code (and the RFC) win**.
+> **Where the current bytes live.** This ADR records the *decision* for the durable snapshot body
+> (`ConfigStateMachine.snapshot()`: the Raft InstallSnapshot payload and the on-disk snapshot data) and
+> its magic-and-length trailer. The frozen byte layout is
+> [`frozen-format-v1.md`](../architecture/frozen-format-v1.md) §2.9. The edge snapshot body that a driver
+> receives in `SNAPSHOT_CHUNK` frames is a related but separate serializer, described in
+> [`rfc/driver-protocol/06-wire-framing.md`](../rfc/driver-protocol/06-wire-framing.md) §7 (F7-2). Where a
+> document and the code disagree, the code wins.
 
 ## Context
 
@@ -40,55 +41,39 @@ The snapshot byte sequence is:
   for each entry:
     [4-byte key length][key bytes (UTF-8)]
     [4-byte value length][value bytes]
-  [optional TLV trailer block]
+  [trailer: magic, length, payload]
 ```
 
-The trailer is **TLV with a magic prefix** so it can be evolved
-without breaking N-1 readers:
+The trailer starts with a magic, so a reader can tell it from entry bytes, and carries a length, so it
+can grow without breaking older readers:
 
 ```
   [4-byte magic   = 0xC0FD7A11]
-  [4-byte length  = number of payload bytes that follow]
-  [length-byte payload - currently a sequence of TLV records]
+  [4-byte length  = number of payload bytes that follow, 0 to 65,536]
+  [8-byte signing epoch, big-endian long]      (present when length >= 8; always written)
+  [length - 8 bytes reserved for later fields]
 ```
 
-Each record inside the payload is:
+The payload is untagged. Its first 8 bytes are the signing epoch. A reader takes them and skips the rest of
+the `length` bytes without interpreting them, so a later release can append a field there and a reader that
+predates it still loads the snapshot. `snapshot()` always writes `length = 8`. A reader refuses a trailer
+whose magic is missing, whose length is negative or above 65,536, or whose length runs past the buffer.
+The 65,536 cap also bounds what a later field can add: a trailer longer than that is refused by every reader
+that predates it.
 
-```
-  [2-byte type tag][4-byte value length][value bytes]
-```
+The edge snapshot body that drivers receive ([RFC 06](../rfc/driver-protocol/06-wire-framing.md) F7-2) uses
+the same magic with tagged records instead. It is a separate serializer (`EdgeSnapshotCodec`); the durable
+snapshot never carries tagged records.
 
-Defined tags:
+### Earlier forms
 
-| Tag    | Name           | Value                                |
-|--------|----------------|--------------------------------------|
-| 0x0001 | signing_epoch  | 8 bytes, big-endian long             |
-
-Future tags MUST use values >= 0x0002. Readers MUST skip unknown tags
-(forward-compatible) and MUST tolerate an absent trailer (legacy /
-backward-compatible). A snapshot with a recognized magic but a
-trailer length that runs past the buffer is rejected as corrupt.
-
-### Backward compatibility
-
-`restoreSnapshot()` accepts three byte forms:
-
-1. **Legacy (original):** body only, no trailer bytes after the last
-   entry. `signingEpoch` stays at the in-memory value.
-2. **Raw 8-byte trailer:** exactly `Long.BYTES` extra bytes after the
-   body, interpreted as `signingEpoch`. This was the first-cut trailer
-   format; `ConfigStateMachine` reads it as `buf.remaining() >= 8 =>
-   buf.getLong()`.
-3. **TLV trailer (this ADR):** magic `0xC0FD7A11` + length-prefixed
-   record block.
-
-A reader chooses by inspecting the trailer prefix: if the next four
-bytes equal the magic, decode TLV; if exactly 8 trailing bytes remain,
-decode the legacy raw long; otherwise treat as no trailer. The
-regression tests `legacyNoTrailerLoads`, `rawEpochTrailerStillLoads`,
-and `tlvTrailerLoadsAndPreservesEpoch` in
-`configd-config-store/src/test/java/io/configd/store/ConfigStateMachineTest.java`
-cover all three forms.
+Two earlier trailer forms existed before the frozen v1 format: no trailer at all, and a bare 8-byte epoch
+with no magic. The frozen v1 reader refuses both
+([`frozen-format-v1.md`](../architecture/frozen-format-v1.md) §2.9), because a snapshot must identify its
+trailer rather than be parsed by guessing from how many bytes remain. The regression tests
+`snapshotTrailerLegacyEmptyRejected`, `snapshotTrailerRaw8Rejected` and
+`snapshotTrailerUnknownTailTolerated` in
+`configd-config-store/src/test/java/io/configd/store/ConfigStateMachineTest.java` pin the three behaviours.
 
 ### Determinism / signing contract
 
@@ -117,7 +102,7 @@ To bound allocation under adversarial or corrupted input,
 - `keyLen < 0` or `> MAX_SNAPSHOT_KEY_LEN` (1 MiB)
 - `valueLen < 0` or `> MAX_SNAPSHOT_VALUE_LEN` (1 MiB, matches
   `CommandCodec.MAX_VALUE_SIZE`)
-- TLV trailer length running past the buffer end
+- a trailer length that is negative, above 65,536, or runs past the buffer end
 
 A rejected snapshot increments
 `configd_snapshot_install_failed_total` (via `StateMachineMetrics`).
@@ -141,8 +126,8 @@ corruption and would not catch the at-rest corruption case (the
 signing trailer + the legacy `signingEpoch` already detect torn
 trailers - a corrupted magic decodes as "no trailer"). If the on-disk
 snapshot store ever moves out of an integrity-checking filesystem, a
-trailer CRC tag (e.g. `0x0002 = crc32c_payload`) will be added under
-this ADR's evolution rule.
+CRC field will be appended to the trailer payload, after the signing
+epoch, under this ADR's evolution rule.
 
 ## Influenced by
 
@@ -155,11 +140,12 @@ this ADR's evolution rule.
 
 ## Reasoning
 
-The TLV-with-magic envelope is the smallest change that lets us add
+The magic-and-length envelope is the smallest change that lets us add
 fields (CRC, chunk index, format version, signing-key fingerprint)
-without ever breaking N-1 readers. The two prior-art forms (legacy /
-raw-epoch) remain decodable because operators already have snapshots
-on disk in those forms; rejecting them would force an offline migration.
+without breaking N-1 readers, as long as the trailer stays within the
+65,536-byte cap those readers enforce. The two earlier forms were
+refused when the format was frozen, so that no reader guesses a
+trailer from its length.
 
 ## Rejected alternatives
 
@@ -176,12 +162,14 @@ on disk in those forms; rejecting them would force an offline migration.
 
 ## Consequences
 
-- **Positive:** Format is forward-compatible. New fields (CRC,
-  chunking metadata, signing-key fingerprint) can be added without a
-  wire-version bump.
-- **Negative:** Two trailer forms must be supported in `restoreSnapshot`
-  for at least one major release after this ADR; the legacy raw-epoch
-  branch can be removed only after a full deprecation cycle.
+- **Positive:** Format is forward-compatible. Small new fields (CRC,
+  chunking metadata, signing-key fingerprint) can be appended to the
+  trailer payload without a wire-version bump.
+- **Negative:** A field whose size grows with the store, such as a
+  per-key version for every entry, does not fit: past the 65,536-byte
+  cap a reader that predates it refuses the snapshot. Such data needs a
+  new snapshot format version, gated as the upgrade contract requires
+  (`docs/architecture/upgrade-capability.md` C6, OQ-1).
 - **Risks and mitigations:** A bug in trailer parsing could silently
   drop `signingEpoch` and reopen the window where a stale edge replays
   pre-snapshot deltas under a re-issued low epoch. Mitigated by the
@@ -192,12 +180,12 @@ on disk in those forms; rejecting them would force an offline migration.
 ## Verification
 
 - **Testable via:** `configd-config-store/src/test/java/io/configd/store/ConfigStateMachineTest.java`
-  - specifically `legacyNoTrailerLoads`, `rawEpochTrailerStillLoads`,
-  `tlvTrailerLoadsAndPreservesEpoch`. The
+  - specifically `snapshotTrailerLegacyEmptyRejected`, `snapshotTrailerRaw8Rejected`,
+  `snapshotTrailerUnknownTailTolerated`. The
   `configd-consensus-core/src/test/java/io/configd/raft/SnapshotInstallSpecReplayerTest.java`
   cross-checks against the TLA+ `SnapshotInstallSpec` traces.
 - **Invalidated by:** any new field landing in the snapshot body
-  without a matching TLV record, or any reader that probes
+  outside the trailer payload, or any reader that probes
   `buf.remaining() >= N` for a hard-coded N instead of checking the
   magic prefix.
 - **Operator check:** after an `InstallSnapshot` round-trip, confirm
