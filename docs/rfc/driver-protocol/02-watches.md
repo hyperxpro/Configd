@@ -224,6 +224,10 @@ while the driver was away. A driver therefore keeps the two apart itself:
   as that shard's floor, and it never applies a base below the floor, nor treats a shard served `TAIL` at `0` as empty
   when its floor is above `0`. It reconnects instead, keeping the floors, so neither the application's state nor the
   reported cursor ever moves back (W3-6, W6-5). A `full_chain_verify` driver does this under W8-4a rule 10 and W8-4b.
+  A trusted-edge driver that resumes a position with `with_initial_snapshot` (an explicit resume, or a restart from a
+  persisted cursor) owes each `SNAPSHOT_FIRST` shard its base and holds the shard's events until it lands, so it
+  refuses a base below the resumed position the same way, rather than ignore it and leave the shard waiting for a
+  base that never lands.
 
 This needs no wire change: the server's reading of `0` is unchanged, and only the driver decides when to send it.
 *(This is etcd's `start_revision = 0` ⇒ "now" rule; `prior-art.md` §1.3. A driver that assumes `0` means
