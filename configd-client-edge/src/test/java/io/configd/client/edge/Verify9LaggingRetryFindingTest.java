@@ -7,7 +7,6 @@ import io.configd.client.RetryPolicy;
 import io.configd.distribution.wire.EdgeFrame;
 import io.configd.distribution.wire.EdgeFrameCodec;
 import io.configd.distribution.wire.WatchCursor;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -100,7 +99,6 @@ class Verify9LaggingRetryFindingTest {
     }
 
     @Test
-    @Tag("verify9-finding")
     void aDownEndpointDoesNotEndAWatchWhileTheOtherIsCatchingUp() throws Exception {
         RetryPolicy policy = new RetryPolicy(Duration.ofMillis(10), Duration.ofMillis(100), 2);
         KeyPair leader = StreamFixtures.ed25519();

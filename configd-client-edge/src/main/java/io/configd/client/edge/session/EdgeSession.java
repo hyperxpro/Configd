@@ -268,8 +268,11 @@ public final class EdgeSession implements AutoCloseable {
             // lagging node a snapshot transfer, so a fleet of clients must not retry it any faster than that. A
             // full_chain_verify watch that gets no base in time is ended by its staleness bound instead.
             // The refused connection's own lifetime proves nothing (a large base takes seconds to arrive), so only
-            // a stable connection that was not refused resets the count.
+            // a stable connection that was not refused resets the count. A refusal does show an endpoint alive and
+            // honest, so it clears the rapid failures: a down endpoint beside a lagging one must not end the watch,
+            // while an endpoint set that never answers still gives up.
             // The count stops at 62, where the delay has long been the policy's maximum, so it never overflows.
+            rapidFailures.set(0);
             int refusal = laggingRefusals.updateAndGet(n -> Math.min(n + 1, 62));
             scheduleAttempt(config.retryPolicy().backoff(refusal).toMillis());
             return;
