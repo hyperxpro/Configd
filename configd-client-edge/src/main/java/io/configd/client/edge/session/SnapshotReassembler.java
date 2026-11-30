@@ -18,6 +18,7 @@ public final class SnapshotReassembler {
 
     private final int maxChunks;
     private final long maxTotalBytes;
+    private final HostileServerLimits limits;
 
     private final List<EdgeFrame.SnapshotChunk> chunks = new ArrayList<>();
     private boolean inProgress;
@@ -29,6 +30,7 @@ public final class SnapshotReassembler {
     public SnapshotReassembler(HostileServerLimits limits) {
         this.maxChunks = limits.maxSnapshotChunks();
         this.maxTotalBytes = limits.maxSnapshotTotalBytes();
+        this.limits = limits;
     }
 
     public boolean inProgress() {
@@ -38,6 +40,11 @@ public final class SnapshotReassembler {
     /** The per-snapshot byte cap ({@link HostileServerLimits#maxSnapshotTotalBytes()}). */
     public long maxTotalBytes() {
         return maxTotalBytes;
+    }
+
+    /** The limits this reassembler enforces. */
+    public HostileServerLimits limits() {
+        return limits;
     }
 
     public long snapshotSeq() {

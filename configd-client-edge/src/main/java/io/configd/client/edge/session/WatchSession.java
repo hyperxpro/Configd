@@ -96,6 +96,8 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
 
     private final java.util.concurrent.CompletableFuture<Void> created = new java.util.concurrent.CompletableFuture<>();
     private final java.util.concurrent.CompletableFuture<Void> watchTerminal = new java.util.concurrent.CompletableFuture<>();
+    /** Sealed by {@link #close()} and when the session closes: no cursor write starts after either returns. */
+    private final PersistenceGate persistGate = new PersistenceGate();
     private final AtomicBoolean closed = new AtomicBoolean(false);
     /** Set by {@link #close()}: only then is a {@code WATCH_CANCELED(SERVER_SHUTDOWN)} the ack of our own cancel. */
     private final AtomicBoolean cancelRequested = new AtomicBoolean(false);
@@ -241,6 +243,8 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
         // Not under deliverLock: drain() holds it across the subscriber's onNext, and an onNext that waits for
         // another thread's close() must not deadlock. An event racing the app's own cancel is harmless.
         closed.set(true);
+        // A delivery that returns after this (an onNext or a poll on another thread) persists nothing.
+        persistGate.seal(limits.handshakeTimeoutMs());
         watchTerminal.complete(null); // a user cancel is a normal end
         EdgeConnection c = connection;
         if (c != null) {
@@ -404,10 +408,17 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
         }
     }
 
+    /**
+     * The session closed. A full_chain_verify watch first makes durable what the application was handed (bounded);
+     * then, in both modes, no cursor or epoch write starts any more, and one in flight is waited for (bounded).
+     */
     @Override
     public void onSessionClosed() {
         if (fullChain != null) {
             fullChain.awaitQuiescent();
+            fullChain.sealPersistence();
+        } else {
+            persistGate.seal(limits.handshakeTimeoutMs());
         }
     }
 
@@ -891,7 +902,7 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
             return;
         }
         try {
-            cursorStore.save(cursorKey, position);
+            persistGate.run(() -> cursorStore.save(cursorKey, position));
         } catch (RuntimeException e) {
             onWatchTerminal.accept(new UnavailableException("failed to persist the watch cursor: " + e.getMessage(),
                     e));
