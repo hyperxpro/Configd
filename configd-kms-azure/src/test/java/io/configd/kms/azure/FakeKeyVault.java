@@ -100,6 +100,16 @@ final class FakeKeyVault implements AutoCloseable {
         return kid(name, v);
     }
 
+    /**
+     * Key Vault's importKey (keys/import): adds a new current version whose key material the CALLER supplies, so the
+     * caller holds that version's private half. Returns its kid.
+     */
+    synchronized String importVersion(String name, KeyPair pair) {
+        String v = HexFormat.of().formatHex(java.security.SecureRandom.getSeed(16));
+        keys.get(name).add(new Version(v, pair, true));
+        return kid(name, v);
+    }
+
     synchronized void disable(String name, String version) {
         List<Version> vs = keys.get(name);
         for (int i = 0; i < vs.size(); i++) {
