@@ -40,6 +40,8 @@ import javax.net.ssl.TrustManagerFactory;
  *       context installed with {@code SSLContext.setDefault} is never used;</li>
  *   <li>hostname verification is pinned on in the client's SSL parameters, which the JDK keeps even when
  *       {@code -Djdk.internal.httpclient.disableHostnameVerification} is set;</li>
+ *   <li>the protocol is pinned to HTTP/1.1: the JDK's HPACK trace ({@code jdk.internal.httpclient.hpack.log.level})
+ *       prints every HTTP/2 header, the bearer token included, and HTTP/1.1 never reaches it;</li>
  *   <li>at the deadline every exchange is torn down ({@code shutdownNow}) and later sends are refused, so an
  *       abandoned retry never reaches the network.</li>
  * </ul>
@@ -60,6 +62,7 @@ final class ProviderHttpClient implements HttpClient, AutoCloseable {
                 : ProxySelector.of(InetSocketAddress.createUnresolved(cfg.proxy().getHost(), cfg.proxy().getPort()));
         SSLContext tls = sslContext(cfg);
         PinnedBuilder builder = new PinnedBuilder(java.net.http.HttpClient.newBuilder()
+                .version(java.net.http.HttpClient.Version.HTTP_1_1)
                 .proxy(proxy)
                 .sslContext(tls)
                 .sslParameters(JdkHttpClientSwitches.verifyingHostnames(tls))
@@ -124,6 +127,11 @@ final class ProviderHttpClient implements HttpClient, AutoCloseable {
 
     private static IOException deadlinePassed() {
         return new IOException("the operation deadline has passed");
+    }
+
+    /** The HTTP version the underlying JDK client is pinned to; for tests. */
+    java.net.http.HttpClient.Version httpVersion() {
+        return jdk.version();
     }
 
     /** Refuses new sends and aborts every in-flight exchange. Never blocks on the exchanges it cancels. */
@@ -191,7 +199,7 @@ final class ProviderHttpClient implements HttpClient, AutoCloseable {
 
         @Override
         public java.net.http.HttpClient.Builder version(java.net.http.HttpClient.Version version) {
-            delegate.version(version);
+            // Ignored: HTTP/1.1 is pinned before wrapping, out of reach of the JDK's HPACK header trace.
             return this;
         }
 

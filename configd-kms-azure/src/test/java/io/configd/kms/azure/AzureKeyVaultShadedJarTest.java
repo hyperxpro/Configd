@@ -104,7 +104,7 @@ class AzureKeyVaultShadedJarTest {
             System.setProperty("AZURE_TENANT_ID", TENANT);
             System.setProperty("AZURE_CLIENT_ID", CLIENT);
             System.setProperty("AZURE_AUTHORITY_HOST", entra.authorityHost().toString());
-            Map<String, String> settings = Providers.settings(kv.keyUrl(KEY), "node-shaded",
+            Map<String, String> settings = Providers.settings(kv, KEY, "node-shaded",
                     java.time.Duration.ofSeconds(60));
             settings.put(AzureKeyVaultConfig.PREFIX + "identity.instance.discovery", "false");
             try (URLClassLoader loader = bothProviders()) {
@@ -130,6 +130,7 @@ class AzureKeyVaultShadedJarTest {
             String key = lowkey.createKey("configd-shaded");
             Map<String, String> settings = Providers.settings(key, "node-shaded", java.time.Duration.ofSeconds(60),
                     lowkey.caPem());
+            settings.put(AzureKeyVaultConfig.PREFIX + "key.versions", lowkey.versions("configd-shaded"));
             System.setProperty("AZURE_FEDERATED_TOKEN_FILE", lowkey.writeAssertion(dir).toString());
             System.setProperty("AZURE_TENANT_ID", LowkeyVaultFixture.TENANT);
             System.setProperty("AZURE_CLIENT_ID", LowkeyVaultFixture.CLIENT);

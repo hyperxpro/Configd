@@ -25,7 +25,8 @@ public final class TlsDebugProbe {
         System.out.println("WRAP-DONE");
         try {
             AzureKeyVaultConfig.parse(new MapConfig(Map.of(AzureKeyVaultConfig.PREFIX + "key.id",
-                    "https://configd-review.vault.azure.net/keys/custody")), new KmsBootContext("n"));
+                    "https://configd-review.vault.azure.net/keys/custody/" + Providers.SOME_VERSION)),
+                    new KmsBootContext("n"));
             System.out.println("GUARD-ACCEPTED");
         } catch (io.configd.common.config.ConfigException e) {
             System.out.println("GUARD-REFUSED");

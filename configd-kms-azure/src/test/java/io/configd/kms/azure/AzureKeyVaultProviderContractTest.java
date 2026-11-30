@@ -13,6 +13,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -50,8 +51,11 @@ class AzureKeyVaultProviderContractTest extends KmsProviderContract {
         }
     }
 
-    private KmsProvider provider(String keyId, String aad, String bearer, Duration timeout) {
-        return Providers.withBearer(Providers.settings(keyId, aad, timeout), bearer);
+    /** {@code versions}: the key versions a carrier may name, as the operator lists them in key.versions. */
+    private KmsProvider provider(String keyId, String versions, String aad, String bearer, Duration timeout) {
+        Map<String, String> m = Providers.settings(keyId, aad, timeout);
+        m.put(Providers.P + "key.versions", versions);
+        return Providers.withBearer(m, bearer);
     }
 
     @Override
@@ -61,29 +65,29 @@ class AzureKeyVaultProviderContractTest extends KmsProviderContract {
 
     @Override
     protected KmsProvider provider() {
-        return provider(kv.keyUrl(KEY), "node-A", BEARER, BACKEND_TIMEOUT);
+        return provider(kv.keyUrl(KEY), kv.versions(KEY), "node-A", BEARER, BACKEND_TIMEOUT);
     }
 
     @Override
     protected KmsProvider wrongContextProvider() {
-        return provider(kv.keyUrl(KEY), "node-B", BEARER, BACKEND_TIMEOUT);
+        return provider(kv.keyUrl(KEY), kv.versions(KEY), "node-B", BEARER, BACKEND_TIMEOUT);
     }
 
     @Override
     protected KmsProvider wrongKeyProvider() {
-        return provider(kv.keyUrl(OTHER_KEY), "node-A", BEARER, BACKEND_TIMEOUT);
+        return provider(kv.keyUrl(OTHER_KEY), kv.versions(OTHER_KEY), "node-A", BEARER, BACKEND_TIMEOUT);
     }
 
     @Override
     protected KmsProvider badCredentialProvider() {
-        return provider(kv.keyUrl(KEY), "node-A", UNKNOWN_BEARER, BACKEND_TIMEOUT);
+        return provider(kv.keyUrl(KEY), kv.versions(KEY), "node-A", UNKNOWN_BEARER, BACKEND_TIMEOUT);
     }
 
     @Override
     protected KmsProvider providerAt(URI endpoint) throws IOException {
         TlsRelay relay = new TlsRelay(endpoint);
         relays.add(relay);
-        return provider(relay.uri() + "/keys/" + KEY, "node-A", BEARER, TIMEOUT);
+        return provider(relay.uri() + "/keys/" + KEY, Providers.SOME_VERSION, "node-A", BEARER, TIMEOUT);
     }
 
     @Override

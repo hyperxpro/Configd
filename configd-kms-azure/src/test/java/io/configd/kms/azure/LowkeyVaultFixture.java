@@ -55,6 +55,7 @@ final class LowkeyVaultFixture implements AutoCloseable {
     private final HttpClient admin;
     private final FakeEntra entra;
     private final String assertion;
+    private final java.util.Map<String, java.util.List<String>> versions = new java.util.HashMap<>();
 
     private LowkeyVaultFixture(GenericContainer<?> container, Forward forward, URI vault, Path caPem, HttpClient admin,
                                FakeEntra entra, String assertion) {
@@ -129,14 +130,27 @@ final class LowkeyVaultFixture implements AutoCloseable {
 
     /** Creates an RSA key and returns its unversioned identifier. */
     String createKey(String name) throws IOException, InterruptedException {
-        post("/keys/" + name + "/create", "{\"kty\":\"RSA\",\"key_size\":2048,"
-                + "\"key_ops\":[\"wrapKey\",\"unwrapKey\",\"sign\",\"verify\",\"encrypt\",\"decrypt\"]}");
+        record(name, post("/keys/" + name + "/create", "{\"kty\":\"RSA\",\"key_size\":2048,"
+                + "\"key_ops\":[\"wrapKey\",\"unwrapKey\",\"sign\",\"verify\",\"encrypt\",\"decrypt\"]}"));
         return vault + "/keys/" + name;
     }
 
     /** Adds a version; returns its kid. */
     String rotate(String name) throws IOException, InterruptedException {
-        return post("/keys/" + name + "/rotate", "");
+        return record(name, post("/keys/" + name + "/rotate", ""));
+    }
+
+    /** Every version this fixture created for {@code name}, comma-separated: what an operator lists in key.versions. */
+    synchronized String versions(String name) {
+        return String.join(",", versions.getOrDefault(name, java.util.List.of()));
+    }
+
+    private synchronized String record(String name, String kid) {
+        if (kid == null) {
+            throw new IllegalStateException("Lowkey Vault reported no kid for " + name);
+        }
+        versions.computeIfAbsent(name, n -> new java.util.ArrayList<>()).add(kid.substring(kid.lastIndexOf('/') + 1));
+        return kid;
     }
 
     private String post(String path, String json) throws IOException, InterruptedException {
