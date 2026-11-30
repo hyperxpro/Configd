@@ -100,6 +100,12 @@ public final class FanOutSessionCore {
     /** Session-thread-only: while true, the drain does not run (null = never held). */
     private BooleanSupplier drainHold;
 
+    /**
+     * Session-thread-only: asked right after a NOTIFY is accepted, whether the sink put anything on the wire for it.
+     * Null = always (the single-subscriber path).
+     */
+    private BooleanSupplier notifyDelivered;
+
     private SessionState state = SessionState.STREAMING;
     private boolean subscribed;
     private boolean snapshotFirstRequired;
@@ -242,6 +248,16 @@ public final class FanOutSessionCore {
      * finishes a catch-up and heartbeats, but does not drain. The watch driver holds a shard's drain while the shard
      * owes a watch its own base, so a base owed at a cutover goes out before the drain moves on.
      */
+    /**
+     * Installs the probe that says whether a NOTIFY the sink accepted reached a subscriber (session thread, before the
+     * first tick). A multiplexing sink accepts a NOTIFY that matches none of its watches and sends nothing; the drain
+     * still moves past it, but it is not data in flight and not ack lag, since the client was sent nothing it could
+     * acknowledge.
+     */
+    void setNotifyDelivered(BooleanSupplier delivered) {
+        this.notifyDelivered = delivered;
+    }
+
     void holdDrainWhile(BooleanSupplier hold) {
         this.drainHold = hold;
     }
@@ -482,6 +498,11 @@ public final class FanOutSessionCore {
                 // unboundedly, never drop silently).
                 demote(DemotionEvent.REASON_TRANSPORT_BLOCK);
                 return true;
+            }
+            if (notifyDelivered != null && !notifyDelivered.getAsBoolean()) {
+                cursor = batchMaxSeq;
+                lastAdvertisedCoveredS = Math.max(lastAdvertisedCoveredS, batchMaxSeq);
+                continue;
             }
             inFlightFrameMaxSeq.addLast(batchMaxSeq);
             cursor = batchMaxSeq;

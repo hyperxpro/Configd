@@ -356,6 +356,10 @@ class WatchMultiplexSinkTest {
             return true; // accepted (a real driver would emit the coalesced WATCH_PROGRESS)
         }
 
+        @Override
+        public void onWatchTold(long watchId, int gid) {
+        }
+
         record ShardCreated(int gid, long latestSeq, EdgeFrame.Mode mode) {
         }
     }

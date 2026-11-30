@@ -118,6 +118,10 @@ class FullChainSignCostMeasureTest {
                             public boolean onIdleProgress(long serverNowMillis) {
                                 return true;
                             }
+
+                            @Override
+                            public void onWatchTold(long watchId, int gid) {
+                            }
                         });
                 sink.setWatchConnection(true);
                 sink.setChainSigning(signer, 1L);
