@@ -59,6 +59,8 @@ class ClusterStateHashConvergenceTest {
     /** How long one accepted proposal may stay undecided before it is proposed again. */
     private static final long ATTEMPT_MS = 10_000;
     private static final long POLL_MS = 50;
+    /** Above the server's 256 KiB maxBatchBytes, so an AppendEntries batch never carries it after another entry. */
+    private static final int LARGE_VALUE_BYTES = 320 * 1024;
 
     private static final String[] PROPS = {
             "configd.raft.encryption.enabled",
@@ -135,6 +137,13 @@ class ClusterStateHashConvergenceTest {
         for (String k : List.of("Aa", "BB", "AaAa", "AaBB", "BBAa", "BBBB", "cfg/�", "cfg/😀")) {
             commit(servers, lagging, k, "v:" + k);
         }
+        // The leaders keep queueing AppendEntries to the stopped node, and the transport delivers them when it
+        // returns, so it could rebuild its whole log from them. It cannot get past this entry that way. A frame
+        // to a peer that never answers starts at a fixed prevLogIndex: the last index the node acknowledged, for
+        // the leader it stopped under, or a later leader's election index, whose next entry is that leader's
+        // no-op. A batch always carries its first entry but stops before one that would exceed maxBatchBytes
+        // (256 KiB), and this entry follows small ones, so no queued frame carries it.
+        propose(servers, lagging, CommandCodec.encodePut("blob/large", new byte[LARGE_VALUE_BYTES]), "blob/large");
         commitDelete(servers, lagging, "Aa");
         commit(servers, lagging, "Aa", "v:Aa-again");
 
@@ -186,11 +195,15 @@ class ClusterStateHashConvergenceTest {
             RaftLog log = node.log();
             Map<String, String> contents = new TreeMap<>();
             sm.store().snapshot().data().forEach((k, v) ->
-                    contents.put(k, new String(v.value(), StandardCharsets.UTF_8) + "@" + v.version()));
+                    contents.put(k, render(v.value()) + "@" + v.version()));
             return new NodeView(index, node.role(), node.currentTerm(), log.commitIndex(), log.lastApplied(),
                     log.lastIndex(), log.snapshotIndex(), sm.signingEpoch(), sm.sequenceCounter(),
                     sm.stateMachineHashHex(), sha256HexOfPayload(sm.snapshot()), contents);
         });
+    }
+
+    private static String render(byte[] value) {
+        return value.length <= 64 ? new String(value, StandardCharsets.UTF_8) : "<" + value.length + " bytes>";
     }
 
     private static List<NodeView> viewsOf(ConfigdServer[] servers, int excluded) throws Exception {
