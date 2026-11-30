@@ -78,9 +78,12 @@ final class VaultTransitClient implements AutoCloseable {
         // request's timing and size for https://. There is deliberately no proxy key either.
         // Always an explicit context: without one the client takes SSLContext.getDefault(), which any code in the JVM
         // can replace with a trust-all one. The parameters pin hostname verification, which the JDK keeps even under
-        // -Djdk.internal.httpclient.disableHostnameVerification.
+        // -Djdk.internal.httpclient.disableHostnameVerification. HTTP/1.1: the default (HTTP/2) negotiates h2 with a
+        // Vault that offers it, and the JDK's HPACK trace (jdk.internal.httpclient.hpack.log.level) prints every
+        // encoded header, the X-Vault-Token included; pinning the version keeps that trace off this client's path.
         SSLContext tls = cfg.caFile() != null ? buildSslContext(cfg.caFile()) : jdkDefaultTrust();
         this.http = HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_1_1)
                 .connectTimeout(cfg.timeout())
                 .proxy(HttpClient.Builder.NO_PROXY)
                 .sslContext(tls)
@@ -477,6 +480,11 @@ final class VaultTransitClient implements AutoCloseable {
         } catch (Exception e) {
             throw new VaultException("failed to build TLS context from CA file " + caFile + ": " + e.getMessage(), e);
         }
+    }
+
+    /** The HTTP version this client is pinned to; for tests. */
+    HttpClient.Version httpVersion() {
+        return http.version();
     }
 
     @Override

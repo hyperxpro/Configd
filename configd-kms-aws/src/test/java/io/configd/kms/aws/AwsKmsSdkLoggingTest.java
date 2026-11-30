@@ -24,23 +24,21 @@ import java.util.logging.LogRecord;
 import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Independent review PoC. Unlike the Azure Key Vault provider, which silences its SDK's own loggers
- * ({@code AzureSdkLogging}) precisely because "azure-core logs an HTTP failure's message ... before throwing it",
- * the AWS KMS provider installs no equivalent guard and no refusal. With java.util.logging turned up to FINE/ALL (the
+ * From the independent review (round 2), inverted once fixed. With java.util.logging turned up to FINE/ALL (the
  * ordinary way to debug SDK calls, the AWS analogue of {@code jdk.httpclient.HttpClient.log=headers}) the STS session
- * token, a reusable credential, is written to the log by TWO loggers (observed in this run):
+ * token, a reusable credential, used to be written to the log by TWO loggers:
  * <ul>
  *   <li>{@code software.amazon.awssdk.http.auth.aws.internal.signer.DefaultV4RequestSigner}: its DEBUG canonical
  *       request includes the signed {@code x-amz-security-token} header;</li>
  *   <li>{@code sun.net.www.protocol.http.HttpURLConnection}: the JDK logs every request header at FINE
  *       ({@code HttpURLConnection.writeRequests}), so the url-connection client leaks it too.</li>
  * </ul>
- * The test asserts the leak (it PASSES on 69ee9f2, demonstrating the finding).
+ * The provider now switches both off for every operation ({@code AwsSdkLogging}), so neither writes the token,
+ * however the logging was configured before the operation.
  */
-class AwsKmsSdkRequestLoggingTest {
+class AwsKmsSdkLoggingTest {
 
     private static final String SESSION_TOKEN =
             "FAKE-STS-SESSION-TOKEN-REUSABLE-CREDENTIAL-abcdefghijklmnop0123456789";
@@ -99,7 +97,7 @@ class AwsKmsSdkRequestLoggingTest {
     }
 
     @Test
-    void theAwsSdkRequestLoggerLeaksTheSessionTokenBecauseTheProviderDoesNotSilenceIt() throws Exception {
+    void neitherTheSdkSignerNorTheJdkHeaderTraceLogsTheSessionToken() throws Exception {
         Map<String, String> m = new HashMap<>();
         m.put("configd.kms.aws.key.id", keyArn);
         m.put("configd.kms.aws.region", AwsKmsProviderContractTest.REGION);
@@ -119,11 +117,10 @@ class AwsKmsSdkRequestLoggingTest {
         // Which loggers carried the token (names only; the token itself is a fixture value).
         captured.stream().filter(s -> s.contains(SESSION_TOKEN)).map(s -> s.substring(0, s.indexOf(' ')))
                 .distinct().forEach(name -> System.out.println("TOKEN-LOGGED-BY " + name));
-        // Sanity: the SDK did log something (the switch had an effect at all).
-        assertFalse(captured.isEmpty(), "no SDK log records were captured; the switch had no effect");
-        assertTrue(log.contains(SESSION_TOKEN),
-                "the AWS SDK request logger did NOT contain the session token; "
-                        + "sample of what it logged:\n" + sample(log));
+        // Sanity: the handler captured records (the provider's own endpoint line, at least).
+        assertFalse(captured.isEmpty(), "no log records were captured; the handler was not installed");
+        assertFalse(log.contains(SESSION_TOKEN),
+                "the STS session token reached the log; sample of what was logged:\n" + sample(log));
     }
 
     private static String sample(String log) {

@@ -276,6 +276,31 @@ class VaultConfigTest {
         VaultConfig.parse(new MapConfig(m), CTX, live(prop, "headers"));
     }
 
+    @Test
+    void aTlsPlaintextDumpRefusesTheProviderUnlessVaultIsLoopback() {
+        String prop = JdkHttpClientSwitches.TLS_DEBUG;
+        for (JdkHttpClientSwitches.Sources on : List.of(live(prop, "all"), live(prop, ""),
+                launched("-D" + prop + "=ssl:record:plaintext"), launched("-D" + prop))) {
+            String msg = assertThrows(ConfigException.class,
+                    () -> VaultConfig.parse(new MapConfig(minimal()), CTX, on)).getMessage();
+            assertTrue(msg.contains("-D" + prop) && msg.contains("X-Vault-Token"), msg);
+        }
+        VaultConfig.parse(new MapConfig(minimal()), CTX, live(prop, "ssl:handshake"));
+        Map<String, String> m = minimal();
+        m.put("configd.kms.vault.address", "https://127.0.0.1:8200");
+        VaultConfig.parse(new MapConfig(m), CTX, live(prop, "all"));
+    }
+
+    @Test
+    void theClientIsPinnedToHttp11SoTheHpackHeaderTraceNeverSeesItsHeaders() {
+        Map<String, String> m = minimal();
+        m.put("configd.kms.vault.address", "http://127.0.0.1:8200");
+        try (VaultTransitClient client = new VaultTransitClient(VaultConfig.parse(new MapConfig(m), CTX,
+                switches(List.of(), Map.of())))) {
+            assertEquals(java.net.http.HttpClient.Version.HTTP_1_1, client.httpVersion());
+        }
+    }
+
     private static JdkHttpClientSwitches.Sources live(String name, String value) {
         return switches(List.of(), Map.of(name, value));
     }
