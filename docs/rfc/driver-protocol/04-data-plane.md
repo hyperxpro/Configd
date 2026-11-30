@@ -162,7 +162,7 @@ bytes verbatim; it does not interpret, transcode, or validate value content.
 
 | Header | Value | Meaning |
 |---|---|---|
-| `X-Config-Version` | a decimal `uint64` (:266) | the **key's version** — a value drawn from the per-shard applied-mutation sequence (the seq of the key's last write; **not** a per-key counter — D6) |
+| `X-Config-Version` | a decimal `uint64` (:266) | the **key's version** — a value drawn from the per-shard applied-mutation sequence (at least the seq of the key's last write, higher after a snapshot restore — D6-2a; **not** a per-key counter — D6) |
 | `X-Consistency` | `linearizable` \| `stale` (:267) | how this response was **requested**, not a per-read proof (D3-2a) |
 | `X-Strong-Read` | `true` (present **only** for a strong-read key, :268–270) | this key was force-served linearizably (D3-5) |
 
@@ -359,10 +359,21 @@ A driver **MUST** read each from its stated place: `seq` from the write **body**
 **D6-2 (they are the same per-shard sequence).** Per the implementation, both are the **same monotonic
 per-shard applied-mutation sequence**. When a write applies, the store assigns the key's version to **be** the
 applied-mutation sequence of that write (`VersionedConfigStore.put(key, value, sequence)` stores
-`version = sequence`; `get` returns that version). Therefore a `PUT` that returns `seq=N` means an immediate
-**linearizable** `GET` of that key (or one served by the leader) returns **`X-Config-Version: N`**, until the
-key is next written. (A default **stale** `GET` MAY lag and return a version `< N` or `404` — D6-4.) The names
-differ (`seq` vs. version) but the number space is **one**.
+`version = sequence`; `get` returns that version). The names differ (`seq` vs. version) but the number space is
+**one**.
+
+**D6-2a (a snapshot restore raises a read's version).** A snapshot does not carry per-key versions. A node that
+restores one, by InstallSnapshot or by restarting from its on-disk snapshot, gives every key it restored the
+snapshot's sequence as its version, which is at least the `seq` of that key's last write. Its replicas can
+therefore report different versions for the same unchanged key, and a key's version can rise without a write
+when a restored node starts serving or becomes leader. So a `PUT` that returns `seq=N` means a **linearizable**
+`GET` of that key returns `X-Config-Version` **at least** `N` until the key is next written: exactly `N` on a node
+that applied the write itself, possibly more on one that restored a snapshot taken after it. (A default **stale**
+`GET` MAY lag and return a version `< N` or `404` — D6-4.) A driver **MUST** treat a read's version as at least
+the `seq` of the key's last write, and **MUST NOT** conclude from a changed version alone that the value
+changed. The same holds for the edge node's `X-Configd-Version`: an edge hydrated from a snapshot, as every fresh or
+restarted edge is, gives each key in it the snapshot's sequence. Read-your-writes detection (D6-4) is unaffected,
+because a raised version still means the read reflects every write up to that sequence.
 
 **D6-3 (per-shard, not per-key, not global).** The sequence is monotonic **per shard** (per Raft group), and is
 **strictly increasing across all writes that shard applies** — not per-key, and **not** ordered across shards.
@@ -512,7 +523,10 @@ stolen token.
 
 **D11-4 (named forward extensions — fail closed).** The following are **named** v1 omissions a driver **MUST
 NOT** assume: a `list` endpoint (D9-1); a "read at version ≥ N" / bounded-staleness read parameter (D6-4); a
-**conditional write** (`If-Match` on `X-Config-Version` / CAS) — v1 `put` is unconditional LWW (D4-3); a
+**conditional write** (`If-Match` on `X-Config-Version` / CAS) — v1 `put` is unconditional LWW (D4-3). A
+conditional write or CAS keyed on a read's version **MUST NOT** ship until snapshots carry per-key versions under a
+new, gated snapshot format version (upgrade contract C6, OQ-1): until then a restored node's raised versions
+(D6-2a) would make such a write fail, or succeed, against a version no write produced; a
 **batch** multi-key write (the proposer guards cross-shard batches but the HTTP path is single-key); a
 structured-JSON response body (D2-5). A driver **MUST** fail closed on a status/header/parameter it does not
 recognize (§1 A1.3 fail-closed-on-unknown).

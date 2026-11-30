@@ -148,7 +148,7 @@ boundary. See [known limitations §2](../operations/known-limitations.md#watches
 
 | Status | When | Headers |
 |---|---|---|
-| `200` | Found; body = raw value bytes | `X-Configd-Version` (value version), `X-Configd-Cursor` (store version) |
+| `200` | Found; body = raw value bytes | `X-Configd-Version` (value version: at least the key's last write, the snapshot's sequence for a key the edge hydrated; RFC 04 D6-2a), `X-Configd-Cursor` (store version) |
 | `400` | Missing key, or malformed `X-Configd-Cursor` request header | |
 | `404` | Key not present | `X-Configd-Cursor` |
 | `404` | Key outside this edge's subscribed slice | `X-Configd-Refused: not-subscribed` |

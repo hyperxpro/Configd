@@ -378,6 +378,27 @@ is more than 500 ms behind, and `/health/ready` reports not ready past 5 s.
 - **Endpoints at different epochs.** An edge configured with endpoints that serve different epochs, as during a
   rolling topology change, re-hydrates each time it fails over from one epoch to the other.
 
+## Per-key versions after a snapshot restore
+
+A snapshot carries each key's value but not the sequence of the write that set it. A node that restores a snapshot,
+by InstallSnapshot or by restarting from its on-disk snapshot, gives every key it restored the snapshot's sequence
+as its version. An edge that hydrates from a snapshot, as every fresh or restarted edge does, does the same. So the
+version a read returns (`X-Config-Version` from a server, `X-Configd-Version` from an edge) is at least the sequence
+of the key's last write, and can be higher (RFC 04 D6-2a).
+
+- **Replicas can disagree on a key's version.** Two nodes holding the same value for a key can report different
+  versions for it, and a key's version can rise with no write when a restored node starts serving reads or becomes
+  leader. Compare values, not versions, to detect that a key changed.
+- **Read-your-writes still works.** A read whose version is at least a write's `seq` reflects that write, because the
+  restored state includes every write up to the snapshot's sequence.
+- **No conditional writes until this is fixed.** Version 1 has no CAS or `If-Match` write (RFC 04 D11-4). One must not
+  ship until snapshots carry per-key versions under a new, gated snapshot format version: the frozen v1 snapshot
+  trailer is capped at 64 KiB, which cannot hold a version per key for a large store, and a larger trailer would be
+  refused by every node that predates it (`upgrade-capability.md` C6 and C7, OQ-1).
+
+The state hash (`configd_state_machine_hash`) does not cover per-key versions, so it agrees across replicas whose
+values agree.
+
 ## Authorization: LIST is a reserved capability
 
 The authorization model keeps a `LIST` value in `AclService.Permission` alongside `READ`, `WRITE`,
