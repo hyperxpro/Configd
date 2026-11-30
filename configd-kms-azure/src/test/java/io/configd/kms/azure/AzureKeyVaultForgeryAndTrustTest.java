@@ -115,7 +115,7 @@ class AzureKeyVaultForgeryAndTrustTest {
 
             // 5. Victim node boots with its own identity and configuration.
             AzureKeyVaultProvider victim = Providers.withBearer(
-                    Providers.settings(kv.keyUrl(KEY), "node-A", Duration.ofSeconds(60)), NODE_BEARER);
+                    Providers.settings(kv, KEY, "node-A", Duration.ofSeconds(60)), NODE_BEARER);
             RootKey root;
             try {
                 root = victim.unwrap(forged);
@@ -130,6 +130,58 @@ class AzureKeyVaultForgeryAndTrustTest {
     }
 
     /**
+     * The same forgery in the signed format, so that it reaches the signature check rather than the format check: the
+     * carrier names the genuine, listed key version, and the attacker, holding no private half of it, signs with a key
+     * of its own. Without the signature check this carrier unseals to the attacker's secret.
+     */
+    @Test
+    void aSignedFormatCarrierMintedFromThePublicKeyAloneDoesNotUnseal() throws Exception {
+        try (FakeKeyVault kv = new FakeKeyVault()) {
+            kv.createKey(KEY);
+            kv.accept(NODE_BEARER);
+            kv.accept(READER_BEARER);
+            HttpClient http = HttpClient.newBuilder().sslContext(trustingFixtureCa()).build();
+            HttpResponse<String> r = http.send(HttpRequest.newBuilder(URI.create(kv.keyUrl(KEY) + "?api-version=7.6"))
+                    .header("Authorization", "Bearer " + READER_BEARER).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, r.statusCode(), r.body());
+            Map<String, String> jwk = fields(r.body());
+            String kid = jwk.get("kid");
+            PublicKey pub = KeyFactory.getInstance("RSA").generatePublic(new RSAPublicKeySpec(
+                    new BigInteger(1, Base64.getUrlDecoder().decode(jwk.get("n"))),
+                    new BigInteger(1, Base64.getUrlDecoder().decode(jwk.get("e")))));
+            byte[] k = new byte[32];
+            Arrays.fill(k, (byte) 0x4b);
+            byte[] chosenSecret = "attacker-chosen custody secret!!".getBytes(StandardCharsets.US_ASCII);
+            Cipher rsa = Cipher.getInstance("RSA/ECB/OAEPPadding");
+            rsa.init(Cipher.ENCRYPT_MODE, pub, new OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256,
+                    PSource.PSpecified.DEFAULT));
+            SealedCarrier unsigned = SealedCarrier.seal(KeyVaultKeyId.parse(kid), rsa.doFinal(k), k, new byte[12],
+                    chosenSecret, "node-A");
+            java.security.KeyPairGenerator g = java.security.KeyPairGenerator.getInstance("RSA");
+            g.initialize(2048);
+            SealedCarrier forged = unsigned.withSignature(SealedCarrierTest.ps256(g.generateKeyPair(),
+                    unsigned.signedMessage("node-A")));
+            int unwrapsBefore = kv.calls("unwrapKey:any");
+
+            AzureKeyVaultProvider victim = Providers.withBearer(
+                    Providers.settings(kv, KEY, "node-A", Duration.ofSeconds(60)), NODE_BEARER);
+            RootKey root;
+            try {
+                root = victim.unwrap(new WrappedKey(new KeyId(AzureKeyVaultProvider.TYPE, kid, 1), forged.encode(),
+                        Map.of()));
+            } catch (KmsUnavailableException refused) {
+                assertTrue(refused.getMessage().contains("signature does not verify"), refused.getMessage());
+                assertEquals(unwrapsBefore, kv.calls("unwrapKey:any"), "refused before anything was unwrapped");
+                return;
+            }
+            fail("a signed-format carrier minted with nothing but the key's PUBLIC JWK unsealed, and the node adopted"
+                    + " the attacker's chosen custody secret (adopted == chosen: "
+                    + Arrays.equals(root.withMaterial(byte[]::clone), chosenSecret) + ")");
+        }
+    }
+
+    /**
      * Any code in the JVM can call {@code SSLContext.setDefault(trustAll)}. That must not make the provider send its
      * bearer token and K to a server no trust anchor vouches for: without tls.ca.file the provider builds its own
      * context from the JDK's default anchors (ProviderHttpClient.sslContext), never the installed default.
@@ -140,7 +192,7 @@ class AzureKeyVaultForgeryAndTrustTest {
         try (FakeKeyVault kv = new FakeKeyVault()) {
             kv.createKey(KEY);
             kv.accept(NODE_BEARER);
-            Map<String, String> settings = Providers.settings(kv.keyUrl(KEY), "node-A", Duration.ofSeconds(60));
+            Map<String, String> settings = Providers.settings(kv, KEY, "node-A", Duration.ofSeconds(60));
             settings.remove(Providers.P + "tls.ca.file"); // production default: JDK trust
 
             // Control: the fixture's self-signed certificate is not in the JDK trust store, so this must fail at TLS.

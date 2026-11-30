@@ -29,7 +29,7 @@ class AzureKeyVaultConfigTest {
     private static final String VERSION = "0123456789abcdef0123456789abcdef";
 
     private static Map<String, String> minimal() {
-        return new HashMap<>(Map.of(P + "key.id", KEY));
+        return new HashMap<>(Map.of(P + "key.id", KEY, P + "key.versions", VERSION));
     }
 
     private static AzureKeyVaultConfig parse(Map<String, String> m) {
@@ -92,6 +92,42 @@ class AzureKeyVaultConfigTest {
         assertNull(cfg.caFile());
         assertTrue(cfg.challengeResourceVerification());
         assertTrue(cfg.instanceDiscovery());
+    }
+
+    @Test
+    void anUnversionedKeyIdNeedsTheVersionsACarrierMayName() {
+        Map<String, String> m = minimal();
+        m.remove(P + "key.versions");
+        String msg = refusal(m);
+        assertTrue(msg.contains(P + "key.versions") && msg.contains("import"), msg);
+        for (String blank : new String[]{"", " "}) {
+            m.put(P + "key.versions", blank);
+            assertTrue(refusal(m).contains("is unset"), "a blank list reads as unset: '" + blank + "'");
+        }
+        for (String bad : new String[]{"0123", VERSION + ",", VERSION + ";" + VERSION, "g" + VERSION.substring(1)}) {
+            m.put(P + "key.versions", bad);
+            assertTrue(refusal(m).startsWith(P + "key.versions must be"), "'" + bad + "'");
+        }
+        String other = "fedcba9876543210fedcba9876543210";
+        m.put(P + "key.versions", " " + VERSION.toUpperCase(Locale.ROOT) + " , " + other);
+        assertEquals(java.util.Set.of(VERSION, other), parse(m).acceptedVersions(), "trimmed, case-folded");
+    }
+
+    @Test
+    void aVersionedKeyIdIsAcceptedAndKeyVersionsAddsTheOlderOnes() {
+        Map<String, String> m = new HashMap<>(Map.of(P + "key.id", KEY + "/" + VERSION));
+        AzureKeyVaultConfig pinned = parse(m);
+        assertEquals(java.util.Set.of(VERSION), pinned.acceptedVersions());
+        KeyVaultKeyId mine = KeyVaultKeyId.parse(KEY + "/" + VERSION);
+        assertTrue(pinned.accepts(mine));
+        assertFalse(pinned.accepts(KeyVaultKeyId.parse(KEY + "/fedcba9876543210fedcba9876543210")),
+                "another version of the same key");
+        assertFalse(pinned.accepts(KeyVaultKeyId.parse(KEY)), "no version at all");
+        assertFalse(pinned.accepts(KeyVaultKeyId.parse("https://configd-prod.vault.azure.net/keys/other/" + VERSION)),
+                "the same version string under another key");
+        m.put(P + "key.versions", "fedcba9876543210fedcba9876543210");
+        assertTrue(parse(m).accepts(KeyVaultKeyId.parse(KEY + "/fedcba9876543210fedcba9876543210")),
+                "a rotated-away version a carrier still names");
     }
 
     @Test
@@ -246,6 +282,34 @@ class AzureKeyVaultConfigTest {
         Map<String, String> emulator = minimal();
         emulator.put(P + "key.id", "https://127.0.0.1:8443/keys/configd-root");
         AzureKeyVaultConfig.parse(new MapConfig(emulator), CTX, FixedSwitches.live(prop, "headers"));
+    }
+
+    @Test
+    void aTlsPlaintextDumpOrAnHttp2HeaderTraceRefusesTheProviderUnlessTheVaultIsLoopback() {
+        String debug = io.configd.common.kms.JdkHttpClientSwitches.TLS_DEBUG;
+        String hpack = io.configd.common.kms.JdkHttpClientSwitches.HPACK_LOG;
+        for (FixedSwitches on : new FixedSwitches[]{FixedSwitches.live(debug, "all"),
+                FixedSwitches.launchedWith("-D" + debug + "=ssl:record:plaintext"), FixedSwitches.live(debug, "")}) {
+            String msg = assertThrows(ConfigException.class,
+                    () -> AzureKeyVaultConfig.parse(new MapConfig(minimal()), CTX, on)).getMessage();
+            assertTrue(msg.contains("-D" + debug) && msg.contains("plaintext"), msg);
+        }
+        String msg = assertThrows(ConfigException.class, () -> AzureKeyVaultConfig.parse(new MapConfig(minimal()), CTX,
+                FixedSwitches.launchedWith("-D" + hpack + "=NORMAL"))).getMessage();
+        assertTrue(msg.contains(hpack) && msg.contains("bearer token"), msg);
+        AzureKeyVaultConfig.parse(new MapConfig(minimal()), CTX, FixedSwitches.live(debug, "ssl:handshake"));
+        Map<String, String> emulator = minimal();
+        emulator.put(P + "key.id", "https://127.0.0.1:8443/keys/configd-root");
+        AzureKeyVaultConfig.parse(new MapConfig(emulator), CTX, FixedSwitches.live(debug, "all"));
+        AzureKeyVaultConfig.parse(new MapConfig(emulator), CTX, FixedSwitches.live(hpack, "EXTRA"));
+    }
+
+    @Test
+    void theProvidersClientIsPinnedToHttp11SoTheHpackHeaderTraceNeverSeesItsHeaders() {
+        try (ProviderHttpClient http = ProviderHttpClient.create(parse(minimal()))) {
+            assertEquals(java.net.http.HttpClient.Version.HTTP_1_1, http.httpVersion(),
+                    "azure-core may ask its builder for any version; the provider's builder keeps HTTP/1.1");
+        }
     }
 
     @Test

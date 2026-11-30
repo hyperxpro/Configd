@@ -125,7 +125,7 @@ final class AmbientIdentity {
             throw new AzureKeyVaultException("the Entra ID authority host from " + origin + " " + problem);
         }
         String refusal = AzureKeyVaultConfig.jdkSwitchRefusal(cfg.jdkHostnameVerificationOff(),
-                cfg.jdkSecretLogging(), "the Entra ID authority host from " + origin,
+                cfg.jdkSecretLogging(), cfg.jdkTlsPlaintextDump(), "the Entra ID authority host from " + origin,
                 isLoopbackHost(URI.create(authority.trim()).getHost()));
         if (refusal != null) {
             throw new AzureKeyVaultException(refusal);
@@ -184,9 +184,11 @@ final class AmbientIdentity {
                     + problem);
         }
         URI uri = URI.create(endpoint.trim());
-        // Hostname verification only matters over TLS; header logging prints the identity header over either.
-        String refusal = AzureKeyVaultConfig.jdkSwitchRefusal(
-                cfg.jdkHostnameVerificationOff() && "https".equalsIgnoreCase(uri.getScheme()), cfg.jdkSecretLogging(),
+        // Hostname verification and the TLS plaintext dump only matter over TLS; header logging prints the identity
+        // header over either.
+        boolean https = "https".equalsIgnoreCase(uri.getScheme());
+        String refusal = AzureKeyVaultConfig.jdkSwitchRefusal(cfg.jdkHostnameVerificationOff() && https,
+                cfg.jdkSecretLogging(), cfg.jdkTlsPlaintextDump() && https,
                 "the " + source + " managed-identity endpoint from " + origin, isLoopbackHost(uri.getHost()));
         if (refusal != null) {
             throw new AzureKeyVaultException(refusal);

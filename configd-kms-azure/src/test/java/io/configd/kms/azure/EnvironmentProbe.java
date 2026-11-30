@@ -90,8 +90,8 @@ public final class EnvironmentProbe {
     private static void guard(String property, String keyId) {
         System.clearProperty(property);
         try {
-            AzureKeyVaultConfig.parse(new MapConfig(Map.of(AzureKeyVaultConfig.PREFIX + "key.id", keyId)),
-                    new KmsBootContext("n"));
+            AzureKeyVaultConfig.parse(new MapConfig(Map.of(AzureKeyVaultConfig.PREFIX + "key.id", keyId,
+                    AzureKeyVaultConfig.PREFIX + "key.versions", Providers.SOME_VERSION)), new KmsBootContext("n"));
             System.out.println("GUARD-ACCEPTED");
         } catch (io.configd.common.config.ConfigException e) {
             System.out.println("GUARD-REFUSED " + e.getMessage());
@@ -122,7 +122,8 @@ public final class EnvironmentProbe {
         } catch (java.io.IOException e) {
             System.out.println("CONTROL-REFUSED " + e.getClass().getName());
         }
-        Map<String, String> settings = Providers.settings(url + "/keys/k", "n", java.time.Duration.ofSeconds(30),
+        Map<String, String> settings = Providers.settings(url + "/keys/k/" + Providers.SOME_VERSION, "n",
+                java.time.Duration.ofSeconds(30),
                 java.nio.file.Path.of(caPem));
         // A loopback vault, which the refusal exempts: this mode tests the client's pin, not the refusal.
         AzureKeyVaultConfig cfg = AzureKeyVaultConfig.parse(new MapConfig(settings), new KmsBootContext("n"));

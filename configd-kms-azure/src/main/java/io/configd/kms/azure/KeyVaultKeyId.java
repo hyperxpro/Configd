@@ -18,7 +18,7 @@ record KeyVaultKeyId(String host, int port, String name, String version) {
     /** Key Vault object names: 1-127 alphanumerics and dashes. */
     private static final Pattern NAME = Pattern.compile("[0-9A-Za-z-]{1,127}");
     /** Key Vault versions are 32 hex digits (Lowkey Vault mints the same shape). */
-    private static final Pattern VERSION = Pattern.compile("[0-9a-fA-F]{32}");
+    static final Pattern VERSION = Pattern.compile("[0-9a-fA-F]{32}");
     private static final Pattern IPV4_LOOPBACK = Pattern.compile("127\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}");
     static final int MAX_CHARS = 512;
 

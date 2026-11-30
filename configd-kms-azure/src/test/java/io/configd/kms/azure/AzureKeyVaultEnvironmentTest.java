@@ -182,7 +182,7 @@ class AzureKeyVaultEnvironmentTest {
             Map<String, String> env = new java.util.HashMap<>(hostileEnvironment());
             env.put("IDENTITY_ENDPOINT", "http://127.0.0.1:" + mi.getAddress().getPort() + "/msi/token");
             env.put("IDENTITY_HEADER", header);
-            String out = run(env, "roundtrip", kv.keyUrl(KEY), TestTls.get().caPem.toString());
+            String out = run(env, "roundtrip", kid, TestTls.get().caPem.toString());
             assertTrue(out.contains("ROUNDTRIP-OK"), out);
             assertTrue(issued.get() >= 1, "the token came from the App Service managed-identity endpoint");
             assertEquals(1, kv.calls("unwrapKey"), "Key Vault accepted the managed-identity token");

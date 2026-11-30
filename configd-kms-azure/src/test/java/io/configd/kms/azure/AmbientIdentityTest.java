@@ -35,6 +35,7 @@ class AmbientIdentityTest {
     private AzureKeyVaultConfig cfg(boolean allowInsecureHttp) {
         Map<String, String> m = new HashMap<>();
         m.put(AzureKeyVaultConfig.PREFIX + "key.id", "https://configd.vault.azure.net/keys/configd-root");
+        m.put(AzureKeyVaultConfig.PREFIX + "key.versions", Providers.SOME_VERSION);
         m.put(AzureKeyVaultConfig.PREFIX + "allow.insecure.http", Boolean.toString(allowInsecureHttp));
         return Providers.config(m);
     }
@@ -184,9 +185,28 @@ class AmbientIdentityTest {
         assertTrue(refusal(cfg).contains("Entra ID authority host"));
     }
 
+    @Test
+    void aTlsPlaintextDumpRefusesHttpsTokenEndpointsButNotPlainHttpOnes() {
+        AzureKeyVaultConfig cfg = loopbackVaultUnder(FixedSwitches.live(
+                io.configd.common.kms.JdkHttpClientSwitches.TLS_DEBUG, "all"));
+        // IMDS is plain http: no TLS record to dump, so the switch cannot expose its token request.
+        AmbientIdentity.resolve(cfg, surroundings);
+        env.put("IDENTITY_ENDPOINT", "https://identity.example/msi/token");
+        env.put("IDENTITY_HEADER", "app-service-header");
+        String msg = refusal(cfg);
+        assertTrue(msg.contains("App Service managed-identity endpoint") && msg.contains("plaintext"), msg);
+        env.remove("IDENTITY_ENDPOINT");
+        env.remove("IDENTITY_HEADER");
+        env.put("AZURE_FEDERATED_TOKEN_FILE", "/tokens/t");
+        env.put("AZURE_TENANT_ID", TENANT);
+        env.put("AZURE_CLIENT_ID", CLIENT);
+        assertTrue(refusal(cfg).contains("Entra ID authority host"), refusal(cfg));
+    }
+
     private static AzureKeyVaultConfig loopbackVaultUnder(FixedSwitches jvm) {
         Map<String, String> m = new HashMap<>();
         m.put(AzureKeyVaultConfig.PREFIX + "key.id", "https://127.0.0.1:8443/keys/configd-root");
+        m.put(AzureKeyVaultConfig.PREFIX + "key.versions", Providers.SOME_VERSION);
         return AzureKeyVaultConfig.parse(new MapConfig(m), new io.configd.common.kms.KmsBootContext("n"), jvm);
     }
 
@@ -198,7 +218,8 @@ class AmbientIdentityTest {
     @Test
     void theConfiguredClientIdWinsForManagedIdentity() {
         env.put("AZURE_CLIENT_ID", CLIENT);
-        Map<String, String> m = Providers.settings("https://configd.vault.azure.net/keys/k", "a", Duration.ofSeconds(5));
+        Map<String, String> m = Providers.settings("https://configd.vault.azure.net/keys/k/" + Providers.SOME_VERSION, "a",
+                Duration.ofSeconds(5));
         m.remove(AzureKeyVaultConfig.PREFIX + "challenge.resource.verification");
         m.put(AzureKeyVaultConfig.PREFIX + "managed.identity.client.id", TENANT);
         assertEquals(TENANT, AmbientIdentity.resolve(Providers.config(m), surroundings).managedIdentity().clientId());

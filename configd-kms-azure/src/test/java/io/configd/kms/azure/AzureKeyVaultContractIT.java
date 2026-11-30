@@ -73,8 +73,11 @@ class AzureKeyVaultContractIT extends KmsProviderContract {
         }
     }
 
-    private static KmsProvider provider(String keyId, String aad, Path tokenFile, Duration timeout, Path ca) {
+    /** {@code versions}: the key versions a carrier may name, as the operator lists them in key.versions. */
+    private static KmsProvider provider(String keyId, String versions, String aad, Path tokenFile, Duration timeout,
+                                        Path ca) {
         Map<String, String> m = Providers.settings(keyId, aad, timeout, ca);
+        m.put(AzureKeyVaultConfig.PREFIX + "key.versions", versions);
         m.put(AzureKeyVaultConfig.PREFIX + "identity.instance.discovery", "false");
         AzureKeyVaultConfig cfg = Providers.config(m);
         Map<String, String> props = new HashMap<>(Map.of(
@@ -103,29 +106,32 @@ class AzureKeyVaultContractIT extends KmsProviderContract {
 
     @Override
     protected KmsProvider provider() {
-        return provider(key, "node-A", assertion, BACKEND_TIMEOUT, lowkey.caPem());
+        return provider(key, lowkey.versions("configd-root"), "node-A", assertion, BACKEND_TIMEOUT, lowkey.caPem());
     }
 
     @Override
     protected KmsProvider wrongContextProvider() {
-        return provider(key, "node-B", assertion, BACKEND_TIMEOUT, lowkey.caPem());
+        return provider(key, lowkey.versions("configd-root"), "node-B", assertion, BACKEND_TIMEOUT, lowkey.caPem());
     }
 
     @Override
     protected KmsProvider wrongKeyProvider() {
-        return provider(otherKey, "node-A", assertion, BACKEND_TIMEOUT, lowkey.caPem());
+        return provider(otherKey, lowkey.versions("configd-other"), "node-A", assertion, BACKEND_TIMEOUT,
+                lowkey.caPem());
     }
 
     @Override
     protected KmsProvider badCredentialProvider() {
-        return provider(key, "node-A", foreignAssertion, BACKEND_TIMEOUT, lowkey.caPem());
+        return provider(key, lowkey.versions("configd-root"), "node-A", foreignAssertion, BACKEND_TIMEOUT,
+                lowkey.caPem());
     }
 
     @Override
     protected KmsProvider providerAt(URI endpoint) throws IOException {
         TlsRelay relay = new TlsRelay(endpoint);
         closeables.add(relay);
-        return provider(relay.uri() + "/keys/configd-root", "node-A", assertion, TIMEOUT, lowkey.caPem());
+        return provider(relay.uri() + "/keys/configd-root", Providers.SOME_VERSION, "node-A", assertion, TIMEOUT,
+                lowkey.caPem());
     }
 
     @Override
@@ -136,7 +142,8 @@ class AzureKeyVaultContractIT extends KmsProviderContract {
         echoing.accept("lowkey-ignores-this-bearer-0001");
         echoing.echoAfterAuth("wrapKey");
         echoing.echoAfterAuth("unwrapKey");
-        return provider(echoing.keyUrl("configd-root"), "node-A", assertion, BACKEND_TIMEOUT, lowkey.caPem());
+        return provider(echoing.keyUrl("configd-root"), echoing.versions("configd-root"), "node-A", assertion,
+                BACKEND_TIMEOUT, lowkey.caPem());
     }
 
     @Override

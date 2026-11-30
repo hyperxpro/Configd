@@ -151,6 +151,14 @@ final class AzureKeyVaultClient implements AutoCloseable {
                 stage = "getKey";
                 target = currentVersion();
             }
+            if (!cfg.accepts(target)) {
+                // Sealing under it would write a carrier this node then refuses; it is also the first sign of a version
+                // nobody listed, such as one imported into the key.
+                throw new AzureKeyVaultException("the current version of " + cfg.keyId() + " is " + target.version()
+                        + ", which " + AzureKeyVaultConfig.PREFIX + AzureKeyVaultConfig.KEY_VERSIONS + " does not list:"
+                        + " if the key was rotated, add the new version there (keeping every version a carrier names);"
+                        + " if nobody rotated it, find out who added that version before listing it");
+            }
             stage = "wrapKey";
             WrapResult r = crypto(target).wrapKey(ALGORITHM, k, Context.NONE);
             KeyVaultKeyId kid = reported("wrapKey", r.getKeyId());

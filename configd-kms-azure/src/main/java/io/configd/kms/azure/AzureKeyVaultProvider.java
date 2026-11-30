@@ -36,11 +36,21 @@ import javax.crypto.AEADBadTagException;
  * not oracles for each other, so sharing the key costs no known security, at the price of the single-purpose-key
  * guidance in NIST SP 800-57.
  *
+ * <h2>Why the versions are pinned</h2>
+ * The signature proves that a holder of the private half of the version the carrier names sealed it. Key Vault
+ * signs only for principals allowed keys/sign, but a principal allowed to import a version (keys/import, BYOK)
+ * chose that version's key pair and holds its private half, so it can sign locally without ever calling Key Vault.
+ * Key Vault reports nothing that tells an imported version from a generated one. A carrier may therefore name only a
+ * version the configuration lists ({@code key.id}'s version and {@code key.versions}), checked before any request,
+ * and sealing refuses a current version the list does not name. The list lives in configuration, outside the data
+ * directory a planted carrier is written to.
+ *
  * <h2>Carrier</h2>
  * {@link KeyId#reference()} is the versioned key identifier ({@code kid}) Key Vault reports for the wrap, also
- * recorded inside the blob. Unseal names exactly that version, so a rotation (which adds a version) needs no action
- * here, but disabling or purging an old version makes every carrier sealed under it unopenable until that version is
- * enabled again: the server never re-seals a carrier on its own.
+ * recorded inside the blob. Unseal names exactly that version. A rotation adds a version, which an unversioned
+ * {@code key.id} seals under only once {@code key.versions} lists it. Disabling or purging an old version, or
+ * dropping it from the list, makes every carrier sealed under it unopenable until that version is enabled and listed
+ * again: the server never re-seals a carrier on its own.
  * The keyring term stays {@value #CUSTODY_TERM}: a Key Vault version is a 32-hex-digit string, not an integer.
  *
  * <h2>healthCheck</h2>
@@ -152,6 +162,14 @@ public final class AzureKeyVaultProvider implements KmsProvider {
             throw refused("the carrier was sealed under " + carrier.kid() + ", but " + AzureKeyVaultConfig.PREFIX
                     + AzureKeyVaultConfig.KEY_ID + " is " + cfg.keyId() + ": a carrier only unseals with the key that"
                     + " sealed it (re-seal it to move custody to another key or vault)");
+        }
+        if (!cfg.accepts(carrier.kid())) {
+            // Before any request: the signature proves only that a holder of this version's private half sealed the
+            // carrier, and whoever imported a version holds its private half without ever calling Key Vault.
+            throw refused("the carrier names version " + carrier.kid().version() + " of " + cfg.keyId() + ", which is"
+                    + " not one this node accepts (" + AzureKeyVaultConfig.PREFIX + AzureKeyVaultConfig.KEY_ID + " and "
+                    + AzureKeyVaultConfig.PREFIX + AzureKeyVaultConfig.KEY_VERSIONS + "): list it only if that version"
+                    + " was created in Key Vault for this key's custody");
         }
         byte[] k = null;
         byte[] secret = null;
