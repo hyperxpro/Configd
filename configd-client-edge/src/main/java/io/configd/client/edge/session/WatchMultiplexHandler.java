@@ -28,13 +28,15 @@ public final class WatchMultiplexHandler implements InboundFrameHandler {
         // Keep the shared sequence ahead of the id the host already minted while dedicated (avoid a collision).
         watchIdSeq.updateAndGet(cur -> Math.max(cur, watch.watchId() + 1));
         all.add(watch);
-        watch.shareOn(err -> terminateOne(watch, err), id -> byWatchId.put(id, watch), watchIdSeq::getAndIncrement);
+        watch.shareOn(err -> terminateOne(watch, err), id -> byWatchId.put(id, watch), watchIdSeq::getAndIncrement,
+                this::inFlightTransfers);
         byWatchId.put(watch.watchId(), watch); // its id was already assigned while dedicated
     }
 
     public void add(WatchSession watch) {
         all.add(watch);
-        watch.shareOn(err -> terminateOne(watch, err), id -> byWatchId.put(id, watch), watchIdSeq::getAndIncrement);
+        watch.shareOn(err -> terminateOne(watch, err), id -> byWatchId.put(id, watch), watchIdSeq::getAndIncrement,
+                this::inFlightTransfers);
         EdgeConnection c = connection;
         if (c != null) {
             watch.onConnected(c);
@@ -125,6 +127,20 @@ public final class WatchMultiplexHandler implements InboundFrameHandler {
 
     int liveWatchCount() {
         return all.size();
+    }
+
+    /**
+     * Every hosted watch's in-flight transfers: RFC 02 W5-10 bounds the bytes of all of one connection's transfers
+     * together. Derived from the watches' own reassemblers rather than counted, so a transfer that completes or is
+     * abandoned, a watch that is closed or ended, and a connection that fails (each watch drops its transfers) all
+     * stop holding bytes without a release step that could be missed. Reader thread.
+     */
+    private Iterable<SnapshotReassembler> inFlightTransfers() {
+        List<SnapshotReassembler> inFlight = new java.util.ArrayList<>();
+        for (WatchSession w : all) {
+            inFlight.addAll(w.inFlightTransfers());
+        }
+        return inFlight;
     }
 
     private void terminateOne(WatchSession watch, ConfigdException error) {
