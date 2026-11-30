@@ -13,7 +13,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * own position). See the model for the oracle. The dedicated watch here does not ask for its initial state on every
  * start: with that flag it wedges ({@code Verify8EndToEndWatchModelFindingTest}, finding V8-1). Nor does it cancel the
  * drain owner of a live shared connection: that wedges or quarantines its siblings (V8-5, which this model found at
- * seed 9317895; {@code Verify8OwnerlessCatchUpFindingTest}).
+ * seed 9317895; {@code Verify8OwnerlessCatchUpFindingTest}), and it keeps every connection's queue larger than its
+ * live watches: one idle heartbeat's progress burst larger than the queue closes the connection or starves owed bases
+ * (V8-7, found at seed 9317927; {@code Verify8ProgressBurstFindingTest}).
  *
  * <p>{@code -Dverify8.seeds=N} runs more seeds, {@code -Dverify8.seed=S} starts elsewhere.
  */

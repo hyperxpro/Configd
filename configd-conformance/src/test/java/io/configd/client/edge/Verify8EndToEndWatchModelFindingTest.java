@@ -11,8 +11,9 @@ import org.junit.jupiter.api.Timeout;
  * or restart whose cursor has no 0 component, the watch resumes its position with {@code with_initial_snapshot}; a
  * lagging replica answers with a base below that position, {@code WatchSession.handleWatchSnapshotEnd} ignores it
  * without releasing the shard it owes, and every later commit of the shard on that connection is dropped. At quiescence
- * the application lacks the shard's later commits. Seed 9317904 (i = 16): a plain reconnect to the lagging replica B
- * leaves shard 1 at 8 while the store is at 15. The run uses the server's default {@code ackLagDemoteSeqs} (8192):
+ * the application lacks the shard's later commits. With the default seeds the first failure is seed 9317903 (shard 2
+ * held at 17 while the store moved on); the first model version failed at seed 9317904, a plain reconnect to the
+ * lagging replica B leaving shard 1 at 8 while the store was at 15. The run uses the server's default {@code ackLagDemoteSeqs} (8192):
  * with the model's small random bound the server's ack-lag demotion re-snapshots the wedged shard within a few commits
  * and hides the wedge, which in production takes 8192 commits of the shard, or forever when another shard keeps the
  * connection-level ack moving. The deterministic reproduction, clause, consequence and fix direction are in

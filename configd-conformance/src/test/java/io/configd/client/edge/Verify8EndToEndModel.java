@@ -287,7 +287,10 @@ final class Verify8EndToEndModel {
         Conn(Node node, ClientHost host) throws Exception {
             this.node = node;
             this.host = host;
-            this.capacity = 4 + rng.nextInt(36);
+            // Above the most live watches a run creates (8): one idle heartbeat offers one WATCH_PROGRESS per live
+            // watch at once, and a burst larger than the queue closes the connection (finding V8-7,
+            // Verify8ProgressBurstFindingTest), which this model would otherwise report again and again.
+            this.capacity = 12 + rng.nextInt(28);
             Map<Integer, CommitNotificationSource> sources = new LinkedHashMap<>();
             Map<Integer, ReplaySource> replays = new LinkedHashMap<>();
             int[] gids = new int[N];
@@ -800,6 +803,9 @@ final class Verify8EndToEndModel {
         }
 
         void addWatch() throws Exception {
+            if (watches.stream().filter(w -> w.live).count() >= 8) {
+                return; // see Conn.capacity (V8-7)
+            }
             WatchTarget t = randomTarget();
             if (rng.nextBoolean()) {
                 t = t.with(WatchTarget.Flag.WITH_INITIAL_SNAPSHOT);
@@ -1316,6 +1322,15 @@ final class Verify8EndToEndModel {
             idle = appDeliveries() == before ? idle + 1 : 0;
             checkCursors();
             throwFailures();
+        }
+        if (DEBUG) {
+            for (ClientHost h : List.of(shared, dedicated)) {
+                if (h.conn != null) {
+                    note(h.name + " driver:" + Verify8DriverSeam.describe(h.conn.driver) + " wire=" + h.conn.wire.size()
+                            + "/" + h.conn.capacity + " stores=" + h.conn.node.applied[0] + "," + h.conn.node.applied[1]
+                            + "," + h.conn.node.applied[2]);
+                }
+            }
         }
         for (ClientHost h : List.of(shared, dedicated)) {
             for (ModelWatch w : h.watches()) {
