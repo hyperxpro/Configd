@@ -42,6 +42,20 @@ final class AwsCredentialsChain implements AwsCredentialsProvider, SdkAutoClosea
     }
 
     static AwsCredentialsChain create(SdkHttpClient http, AwsKmsConfig cfg) {
+        return create(http, cfg, AmbientEndpoint.process());
+    }
+
+    static AwsCredentialsChain create(SdkHttpClient http, AwsKmsConfig cfg, AmbientEndpoint.Surroundings env) {
+        // The container and instance-metadata steps connect on the SDK's own HttpURLConnection, outside the
+        // provider's pinned TLS: over plain http to their link-local or loopback addresses that pins nothing anyway,
+        // but over https it would trust whatever the JVM-wide defaults say.
+        AmbientEndpoint.credentialEndpointOverTls(env).ifPresent(f -> {
+            throw new AwsKmsException("the AWS credential endpoint from " + f.origin() + " is https: the SDK fetches"
+                    + " it on its own HttpURLConnection with the JVM-wide default TLS socket factory and hostname"
+                    + " verifier, which any code in the JVM can replace with trust-all ones and this provider cannot pin."
+                    + " Refusing to send credentials-endpoint tokens over it; use the plain-http link-local endpoint"
+                    + " ECS or EKS provides, or another credential source");
+        });
         List<AwsCredentialsProvider> providers = new ArrayList<>();
         providers.add(SystemPropertyCredentialsProvider.create());
         providers.add(EnvironmentVariableCredentialsProvider.create());

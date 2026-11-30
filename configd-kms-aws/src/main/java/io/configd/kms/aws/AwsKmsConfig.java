@@ -2,6 +2,7 @@ package io.configd.kms.aws;
 
 import io.configd.common.config.ConfigException;
 import io.configd.common.config.ConfigSource;
+import io.configd.common.kms.JdkHttpClientSwitches;
 import io.configd.common.kms.KmsBootContext;
 
 import java.io.IOException;
@@ -106,6 +107,15 @@ record AwsKmsConfig(
     }
 
     static AwsKmsConfig parse(ConfigSource cfg, KmsBootContext ctx) {
+        return parse(cfg, ctx, JdkHttpClientSwitches.process());
+    }
+
+    /**
+     * @param jvm where the JDK reads its JVM-wide TLS debug and HttpURLConnection capture switches (launch arguments,
+     *            the live property, {@code net.properties}: it reads them once); injectable so tests never set the
+     *            real ones
+     */
+    static AwsKmsConfig parse(ConfigSource cfg, KmsBootContext ctx, JdkHttpClientSwitches.Sources jvm) {
         Objects.requireNonNull(ctx, "ctx");
         String keyId = require(cfg, KEY_ID);
         String regionInKeyId = regionOf(keyId);
@@ -133,6 +143,10 @@ record AwsKmsConfig(
             endpoint = URI.create(rawEndpoint.get());
             warnIfInsecure(endpoint, PREFIX + ENDPOINT);
         }
+        String refusal = jvmSwitchRefusal(jvm, endpoint);
+        if (refusal != null) {
+            throw new ConfigException(refusal);
+        }
         URI proxy = optional(cfg, PROXY_URL).map(AwsKmsConfig::validateProxy).orElse(null);
         long timeoutMs = cfg.getLong(PREFIX + TIMEOUT_MS, DEFAULT_TIMEOUT_MS);
         if (timeoutMs <= 0 || timeoutMs > MAX_TIMEOUT_MS) {
@@ -155,6 +169,36 @@ record AwsKmsConfig(
         List<X509Certificate> caCertificates = caFile == null ? List.of() : loadCertificates(caFile);
         return new AwsKmsConfig(keyId, region, endpoint, allowInsecureHttp, proxy, Duration.ofMillis(timeoutMs),
                 Duration.ofMillis(attemptMs), aadContext, caFile, caCertificates);
+    }
+
+    /**
+     * Why the provider will not run under the JVM's JDK switches, or {@code null}. Both print what a request carries:
+     * the SigV4 {@code Authorization} header, an STS session token ({@code x-amz-security-token}) and, on Encrypt,
+     * the custody secret. {@value JdkHttpClientSwitches#TLS_DEBUG} hex-dumps every TLS record's plaintext;
+     * {@value JdkHttpClientSwitches#CAPTURE_RULES} copies matching {@code HttpURLConnection} exchanges, https
+     * included, to files in plaintext. Both are accepted only for a configured literal loopback endpoint (an
+     * emulator). {@code java.net.http}'s switches do not concern this provider, which uses {@code HttpURLConnection}.
+     */
+    static String jvmSwitchRefusal(JdkHttpClientSwitches.Sources jvm, URI endpoint) {
+        if (endpoint != null && isLoopbackHost(endpoint.getHost())) {
+            return null;
+        }
+        String target = endpoint == null ? "AWS KMS" : origin(endpoint);
+        if (JdkHttpClientSwitches.tlsPlaintextDumpEnabled(jvm)) {
+            return "the JVM runs with -D" + JdkHttpClientSwitches.TLS_DEBUG + " set empty or naming all or plaintext,"
+                    + " which makes JSSE hex-dump the plaintext of every TLS record: the request signature, any STS"
+                    + " session token and the custody secret for " + target + " would reach the log. Refusing to build"
+                    + " the AWS KMS provider; use ssl:handshake to debug TLS (a dump is accepted only for a literal"
+                    + " loopback " + PREFIX + ENDPOINT + ")";
+        }
+        if (JdkHttpClientSwitches.urlConnectionCaptureEnabled(jvm)) {
+            return "the JVM runs with -D" + JdkHttpClientSwitches.CAPTURE_RULES + " (or sets it in net.properties),"
+                    + " which makes HttpURLConnection copy matching exchanges, https included, to files in plaintext:"
+                    + " the request signature, any STS session token, the credentials-endpoint tokens and the custody"
+                    + " secret for " + target + " could be captured. Refusing to build the AWS KMS provider; remove it"
+                    + " (it is accepted only for a literal loopback " + PREFIX + ENDPOINT + ")";
+        }
+        return null;
     }
 
     private static List<X509Certificate> loadCertificates(Path file) {

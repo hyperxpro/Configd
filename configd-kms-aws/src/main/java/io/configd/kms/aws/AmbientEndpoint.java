@@ -1,10 +1,13 @@
 package io.configd.kms.aws;
 
+import software.amazon.awssdk.core.SdkSystemSetting;
 import software.amazon.awssdk.profiles.Profile;
 import software.amazon.awssdk.profiles.ProfileFile;
 import software.amazon.awssdk.profiles.ProfileFileSystemSetting;
+import software.amazon.awssdk.profiles.ProfileProperty;
 
 import java.net.URI;
+import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.function.Supplier;
@@ -165,6 +168,33 @@ final class AmbientEndpoint {
             throw new AwsKmsException(origin + " must be true or false");
         }
         return profile(env).flatMap(p -> p.booleanProperty(IGNORE_PROFILE_PROPERTY)).orElse(false);
+    }
+
+    /**
+     * The container-credentials or instance-metadata endpoint the SDK's credential chain would fetch over https, if
+     * either does: {@code aws.containerCredentialsFullUri} / {@code AWS_CONTAINER_CREDENTIALS_FULL_URI}, and
+     * {@code aws.ec2MetadataServiceEndpoint} / {@code AWS_EC2_METADATA_SERVICE_ENDPOINT} / the profile's
+     * {@code ec2_metadata_service_endpoint}, each in the SDK's order. The SDK fetches them on its own
+     * {@code HttpURLConnection}, which takes the JVM-wide default TLS socket factory and hostname verifier
+     * ({@code HttpsURLConnection.setDefaultSSLSocketFactory}, {@code setDefaultHostnameVerifier},
+     * {@code SSLContext.setDefault}); the SDK offers no way to hand it the provider's pinned trust, and a replaced
+     * default socket factory cannot be detected (the JDK returns a fresh factory object on every call).
+     */
+    static Optional<Found> credentialEndpointOverTls(Surroundings env) {
+        SdkSystemSetting container = SdkSystemSetting.AWS_CONTAINER_CREDENTIALS_FULL_URI;
+        SdkSystemSetting imds = SdkSystemSetting.AWS_EC2_METADATA_SERVICE_ENDPOINT;
+        List<Optional<Found>> effective = List.of(
+                first(() -> property(env, container.property()),
+                        () -> variable(env, container.environmentVariable())),
+                first(() -> property(env, imds.property()),
+                        () -> variable(env, imds.environmentVariable()),
+                        () -> profileProperty(env, ProfileProperty.EC2_METADATA_SERVICE_ENDPOINT)));
+        for (Optional<Found> f : effective) {
+            if (f.isPresent() && f.get().value().trim().toLowerCase(Locale.ROOT).startsWith("https:")) {
+                return f;
+            }
+        }
+        return Optional.empty();
     }
 
     private static Optional<Found> property(Surroundings env, String name) {
