@@ -75,6 +75,12 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
 
     private final ConcurrentHashMap<Integer, Long> cursor = new ConcurrentHashMap<>();
     private final Map<Integer, SnapshotReassembler> catchUp = new ConcurrentHashMap<>();
+    /**
+     * Every in-flight transfer on this watch's connection, which the W5-10 byte bound covers together: this watch's
+     * own on a dedicated connection, every hosted watch's on a shared one (see {@link #shareOn}).
+     */
+    private volatile java.util.function.Supplier<Iterable<SnapshotReassembler>> connectionTransfers =
+            this::inFlightTransfers;
     /** The topology epoch the cursor belongs to: the start cursor's, or the one a STALE_TOPOLOGY named. */
     private volatile long topologyEpoch = WatchCursor.INITIAL_TOPOLOGY_EPOCH;
     /**
@@ -278,16 +284,33 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
      * created yet starts from-now, and one already created asks for its bases again on every reconnect (see the class
      * comment), and it routes its own terminals to {@code perWatchTerminator} — which
      * ends only this watch and leaves the connection + sibling watches alive — instead of failing the
-     * whole connection.
+     * whole connection. Its transfer chunks are bounded together with every sibling's, by {@code connectionTransfers}.
      */
     public void shareOn(java.util.function.Consumer<ConfigdException> perWatchTerminator,
                         java.util.function.LongConsumer watchIdSink,
-                        java.util.function.LongSupplier watchIdMinter) {
+                        java.util.function.LongSupplier watchIdMinter,
+                        java.util.function.Supplier<Iterable<SnapshotReassembler>> connectionTransfers) {
         requireTrustedEdge("share a connection");
         this.resetCursorOnConnect = true;
         this.onWatchTerminal = perWatchTerminator;
         this.onWatchIdAssigned = watchIdSink;   // register the (fresh) watch_id BEFORE the WATCH_CREATE is sent
         this.watchIdMinter = watchIdMinter;     // mint from the connection-shared sequence (unique per connection)
+        this.connectionTransfers = connectionTransfers;
+    }
+
+    /** As above, bounding only this watch's own transfers: for a host that runs no other watch on the connection. */
+    public void shareOn(java.util.function.Consumer<ConfigdException> perWatchTerminator,
+                        java.util.function.LongConsumer watchIdSink,
+                        java.util.function.LongSupplier watchIdMinter) {
+        shareOn(perWatchTerminator, watchIdSink, watchIdMinter, this::inFlightTransfers);
+    }
+
+    /**
+     * This watch's in-flight transfers, which hold bytes until they complete, are abandoned, or the connection ends;
+     * none once the watch is closed, since it takes no transfer frame after that. Reader thread.
+     */
+    java.util.Collection<SnapshotReassembler> inFlightTransfers() {
+        return closed.get() ? List.of() : catchUp.values();
     }
 
     /** Ends only this watch's consumer (reactive subscriber / awaitCreated) without touching the connection. */
@@ -503,6 +526,11 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
             fullChain.post(new FullChainWatch.Frame(null, frame));
             return;
         }
+        if (closed.get() && (frame instanceof EdgeFrame.WatchSnapshotBegin
+                || frame instanceof EdgeFrame.WatchSnapshotChunk || frame instanceof EdgeFrame.WatchSnapshotEnd)) {
+            catchUp.clear(); // a closed watch takes no transfer, so it holds none of the connection's budget
+            return;
+        }
         try {
             switch (frame) {
                 case EdgeFrame.WatchCreated wc -> handleWatchCreated(wc);
@@ -512,7 +540,8 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
                         new EdgeFrame.SnapshotBegin(b.snapshotSeq(), b.chunkCount(), b.totalBytes()));
                 case EdgeFrame.WatchSnapshotChunk c -> {
                     SnapshotReassembler r = reassemblerFor(c.gid());
-                    SnapshotReassembler.requireConnectionBudget(catchUp.values(), limits, c.bytes().length);
+                    SnapshotReassembler.requireConnectionBudget(connectionTransfers.get(), limits,
+                            c.bytes().length);
                     r.chunk(new EdgeFrame.SnapshotChunk(c.index(), c.bytes()));
                 }
                 case EdgeFrame.WatchSnapshotEnd e -> handleWatchSnapshotEnd(e);
