@@ -43,7 +43,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * ignores bookmarks; server side, skip shards whose base is owed when building a watch's progress vector.
  *
  * <p><b>Fixed (client half).</b> The trusted watch ignores a {@code WATCH_PROGRESS} component for a shard whose base
- * is owed, and never publishes or persists a position above 0 for such a shard.
+ * is owed and hands over no commit of it before the base, so such a shard is never published or persisted above the
+ * position held before the base was asked for.
  */
 @Timeout(60)
 class Verify7TrustedWatchFindingTest {
