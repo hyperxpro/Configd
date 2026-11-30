@@ -143,6 +143,11 @@ final class FakeKeyVault implements AutoCloseable {
         scripted.put(op, response);
     }
 
+    /** Back to the fake's own answers for {@code op}. */
+    void unscript(String op) {
+        scripted.remove(op);
+    }
+
     void challengeResource(String resource) {
         this.challengeResource = resource;
     }
