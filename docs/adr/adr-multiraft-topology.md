@@ -162,6 +162,19 @@ than a number every deployment runs at.
 - (-) Node add/remove requires a manual reshard, and absent vnodes or a `movedir`-style mechanism,
   "manual reshard" is a full-keyspace rehash with no online-move tooling - plausibly a downtime
   re-bootstrap of up to 10^9 keys. A documented, tested reshard procedure has not been written yet.
+  Whatever it becomes, it owes watch drivers two things (RFC 02 W8-4d): a new topology epoch, so drivers
+  re-hydrate rather than resume old positions on new shards, and, for `full_chain_verify` watches, signing
+  epochs that carry over. Each group's state machine counts its signing epoch from 0 (`ConfigStateMachine`, carried only by
+  its own snapshots), and a driver keeps its per-`gid` epoch high-water across a topology change, so every
+  group of the new epoch must start signing above the highest epoch any old group reached; a group that
+  restarts lower has every delta and base refused by such a watch. The server never serves a topology
+  change itself: it mints the epoch (`TopologyDescriptor.INITIAL_EPOCH`) once per data directory and
+  refuses to start with a changed N. A reshard done as a redeploy on fresh data directories restarts the
+  topology epoch, every position and every signing epoch at their initial values, so drivers see no
+  topology change at all: a watch resumed from an old position is served nothing until the new shard's
+  positions pass it, and a driver cannot tell that from a lagging node. Until the procedure mints a higher
+  topology epoch and carries the signing epochs over, clients must discard their persisted cursors when
+  the cluster is redeployed.
 - (-) A node leading many shards loses them all on crash, which can trigger a correlated election storm
   across its led shards; coalesced heartbeats and per-shard staggered election timeouts mitigate this,
   and it needs dedicated chaos testing (see Verification Extension).

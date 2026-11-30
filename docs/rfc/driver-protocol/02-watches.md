@@ -490,6 +490,12 @@ server sends exactly one. *(The per-shard mode vector is why the
 connection-level `SUBSCRIBE_OK(latestSeq, Mode)` — a single scalar mode — cannot serve a multi-shard watch:
 shards resume independently, so one may `TAIL` while another needs `SNAPSHOT_FIRST`.)*
 
+The server's outbound queue is bounded, so it can be full when a `WATCH_CREATED` or a `WATCH_CANCELED` is due. The
+server **MUST NOT** drop either for that reason: it holds the frame and sends it ahead of every later data frame of the
+connection, and sends the frames it held in the order it produced them. A server that cannot hold any more closes the
+connection with `ERROR_CLOSE(SERVER_SHUTDOWN)` instead; the reference server does so once it holds twice its
+per-connection cap of live watches.
+
 ### 5.4 `WATCH_EVENT` (server→client)
 
 ```
@@ -549,6 +555,10 @@ A bookmark component is bounded on **both** sides:
   `latestSeq == cursor` clamp `StalenessTracker.recordFrontier` already encodes (it advances the frontier
   only where the edge's applied cursor has caught up to `latestSeq`) — it **MUST NOT** forward the raw
   `HEARTBEAT.latestSeq`, which can be **ahead** of what the edge verified and filtered.
+- **Owed bases.** A component is a position the watch holds. While the watch is owed a shard's base (a
+  `SNAPSHOT_FIRST` shard, or a catch-up of that shard sent to or owed to the watch) and its `WATCH_SNAPSHOT_END` has
+  not been sent, the server **MUST NOT** include a component for that shard; the frame carries the watch's other
+  shards.
 
 *(`WATCH_PROGRESS` MAY ride the connection-level `HEARTBEAT` for an all-idle connection under the clamp
 above; the per-watch `WATCH_PROGRESS` is the normative bookmark. The clamp machinery already exists —
@@ -562,9 +572,10 @@ WATCH_CANCEL payload:
 ```
 
 **W5-8.** Cancels the watch. The server **MUST** stop emitting frames for that `watch_id` after it
-processes the cancel; the client **MUST** tolerate in-flight frames for a just-canceled `watch_id` until it
-observes a quiescence (which is why a `watch_id` is **not** reused, W2-8). The connection and other watches
-are unaffected. A server-initiated terminal close is `WATCH_CANCELED` (§5.7), not `WATCH_CANCEL`.
+processes the cancel, including the rest of a catch-up substream it was sending under that `watch_id`; the client
+**MUST** tolerate in-flight frames for a just-canceled `watch_id` until it observes a quiescence (which is why a
+`watch_id` is **not** reused, W2-8). The connection and other watches are unaffected. A server-initiated terminal
+close is `WATCH_CANCELED` (§5.7), not `WATCH_CANCEL`.
 
 ### 5.7 `WATCH_CANCELED` (server→client — terminal per-watch close)
 
@@ -610,7 +621,12 @@ WATCH_SNAPSHOT_END   payload:  [ watch_id:u64 ][ gid:u32 ][ snapshot_seq:u64 ]
 transfer a **prefix-filtered snapshot of that one shard** as a `WATCH_SNAPSHOT_BEGIN` → `*_CHUNK` →
 `*_END` substream tagged `(watch_id, gid)`, backpressure-paced, with **cutover only after `END`** — then
 resume **tailing that shard from `snapshot_seq`**. The snapshot is **prefix-filtered** to the watch's
-target (ADR-0020), so a watcher receives only its target's keys, not the whole shard. **Only the lagging
+target (ADR-0020), so a watcher receives only its target's keys, not the whole shard. A substream is sent only to a
+watch that covers the shard (W2-8). When the watches of one connection share a drain per shard, the drain's own
+catch-up goes to the watch that started the drain, if that watch is live and covers the shard, and every other watch
+that covers the shard is sent a base of its own. So is a watch that joins while the catch-up is in progress, if the
+catch-up lands past the position its `WATCH_CREATED` named, since the drain resumes from the catch-up's position.
+**Only the lagging
 shard's substream snapshots; the other shards' substreams MUST continue uninterrupted** (the cursor-vector
 payoff vs etcd's whole-watch cancel; W6-3, `configd-analysis.md` §8). A driver **MUST** apply the chunks
 in order, **MUST NOT** act on a partial snapshot before `END`, and on `END` **MUST** set
@@ -645,12 +661,14 @@ the events that delivered them. The reference driver emits a `WatchEvent` of kin
 A shard with no data has no snapshot to send: asked for its base, it is served `TAIL` at `latest_seq = 0`, and its
 base is the empty state at `0`. A trusted-edge driver delivers that empty base when `WATCH_CREATED` names the shard,
 whenever its `WATCH_CREATE` set `with_initial_snapshot` (the application's initial-state request or the driver's own
-re-bootstrap). A `full_chain_verify` driver cannot take an unsigned `TAIL` as proof, so a shard that owes a base with
-floor `0` (W8-4a rule 10) has it from the first verifying proof that its state at `0` was empty: a verified delta
-from version `0` (the empty base is delivered before the delta), or a verified signed progress statement at
-`latestSeq = 0` (W8-4c), which a serving node signs only for a shard it holds at version `0` and which no one can
-replay to another connection. A shard whose floor is above `0` never takes an empty base: its serving node is behind
-it (W3-4a).
+re-bootstrap). Whether a shard holds data is its store's answer, not its buffer's: a buffer that has recorded nothing
+and does not yet know where its history starts (just after a restart, or a snapshot install that moved the store)
+proves nothing, so a shard whose store is at `V > 0` is `SNAPSHOT_FIRST` at `V`, never `TAIL` at `0`. A
+`full_chain_verify` driver cannot take an unsigned `TAIL` as proof, so a shard that owes a base with floor `0` (W8-4a
+rule 10) has it from the first verifying proof that its state at `0` was empty: a verified delta from version `0` (the
+empty base is delivered before the delta), or a verified signed progress statement at `latestSeq = 0` (W8-4c), which a
+serving node signs only for a shard it holds at version `0` and which no one can replay to another connection. A shard
+whose floor is above `0` never takes an empty base: its serving node is behind it (W3-4a).
 
 A topology change (W8-4d) can renumber shards and move a key to another `gid`. When the driver moves to a new epoch,
 it delivers an empty base for every shard it held in the old epoch that the new epoch does not have, and it delivers
@@ -1209,7 +1227,11 @@ one epoch's floors or cursor to another epoch's shards. A driver follows a topol
   takes the signed set as its new covered set, and owes every shard of it a base with floor `0`. Until then the old
   epoch's positions stay as they were, so a forged refusal that sends the driver to an epoch no node serves costs a
   reconnect and never loses a floor;
-- the signing-epoch high-waters (rule 7) are replay floors rather than positions and are kept;
+- the signing-epoch high-waters (rule 7) are replay floors rather than positions and are kept. A serving tier that
+  moves to a new topology epoch therefore **MUST** have every shard of the new epoch sign above the highest signing
+  epoch any shard of the old epoch reached: a driver holds the new epoch's `gid` to the high-water it kept for the old
+  epoch's `gid` and refuses every delta (rule 5) and base (W8-4b) signed below it, so the watch would never catch up
+  on that shard;
 - until the new coverage verifies, the cursor the driver reports and persists stays the old epoch's, so a resume from
   it is refused `STALE_TOPOLOGY` again and re-hydrates, rather than resuming from-now. From then on it is the new
   epoch's, with every shard that still owes its base at `0`, which a resume re-hydrates too (W3-4a); the empty bases
