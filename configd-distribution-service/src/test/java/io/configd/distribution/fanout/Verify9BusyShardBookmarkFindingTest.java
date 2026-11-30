@@ -109,6 +109,24 @@ class Verify9BusyShardBookmarkFindingTest {
     }
 
     /**
+     * The cadence counts what the watch was told: a watch sent an event of its only shard every 100 ms already holds
+     * its position there, so it is owed no bookmark (W5-7 bookmarks an otherwise-idle watch).
+     */
+    @Test
+    void aWatchStreamingEventsIsNotAlsoBookmarked() {
+        Verify9Conn c = new Verify9Conn(1, 0L, FanOutConfig.defaults(), SlowConsumerPolicyConfig.defaults());
+        c.create(1L, "/a/", false);
+        for (long t = 0; t < 5_000L; t += SWEEP_MS) {
+            if (t % 100 == 0) {
+                c.commit(0, "/a/k");
+            }
+            c.sweep(SWEEP_MS);
+        }
+        assertEquals(50L, c.held.get(1L).get(0), "precondition: the watch got every event");
+        assertEquals(0L, c.progressFor(1L), "a watch told its position by an event every 100 ms was also bookmarked");
+    }
+
+    /**
      * Per shard too: a two-shard watch that streams events on shard 0 hears nothing of shard 1, whose commits it does
      * not match; it is bookmarked for shard 1 all the same, so its shard-1 position follows the drain.
      */
