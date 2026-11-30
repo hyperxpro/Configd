@@ -7,7 +7,11 @@ package io.configd.distribution.fanout;
  * @param queueWarnWindowMs    how long the outbound queue must stay at/above the
  *                             {@code queueWarnPct} threshold before HEALTHY-to-SLOW
  *                             ({@code edge.fanout.policy.queueWarnWindowMs}, default 10_000;
- *                             metric {@code edge_fanout_slow_transitions_total})
+ *                             metric {@code edge_fanout_slow_transitions_total}). Also the
+ *                             stall window: a connection whose transport has accepted nothing
+ *                             for this long while it was offered frames counts one distress
+ *                             demotion per window, so a client that stops reading is still
+ *                             quarantined
  * @param demoteLimit          distress demotions ({@code ack_lag} / {@code queue_overflow} /
  *                             {@code transport_block}) within {@code demoteWindowMs} that
  *                             trip QUARANTINED ({@code edge.fanout.policy.demoteLimit},

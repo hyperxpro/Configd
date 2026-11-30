@@ -134,7 +134,7 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
     private final TransportSink dataSink = new TransportSink() {
         @Override
         public boolean offer(EdgeFrame frame) {
-            return flushControl() && transportSink.offer(frame);
+            return flushControl() && offerToTransport(frame);
         }
 
         @Override
@@ -306,6 +306,18 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
     private boolean gapReportedThisSweep;
 
     /**
+     * Session-thread-only, for {@link #checkStalledReader}: the transport accepted a frame since the last sweep looked;
+     * the sweep time it last did; it refused a frame since then; and when a stall was last reported.
+     */
+    private boolean transportAccepted;
+
+    private long lastTransportAcceptMillis;
+
+    private boolean transportRefusedSinceAccept;
+
+    private long lastStallReportMillis = Long.MIN_VALUE;
+
+    /**
      * The governor identity (cert principal over mTLS; wire edgeId over plaintext). Set by the
      * reader at SUBSCRIBE, read by the session thread - {@code null} until subscribed, and a
      * demotion is impossible before the subscribe command has run.
@@ -420,6 +432,7 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
                 Math.min(1_000L, governor.config().queueWarnWindowMs() / 2));
         this.warnThreshold = config.queueWarnThresholdFrames();
         this.lastAckSeen = cores.get(primaryGid).lastAckedSeq();
+        this.lastTransportAcceptMillis = clock.currentTimeMillis();
     }
 
     /**
@@ -1135,7 +1148,7 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
      * revocation is never lost; the control frames keep their own order.
      */
     private void offerControl(EdgeFrame frame) {
-        if (flushControl() && transportSink.offer(frame)) {
+        if (flushControl() && offerToTransport(frame)) {
             return;
         }
         pendingControl.addLast(frame);
@@ -1146,10 +1159,55 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
         }
     }
 
+    /** Offers one frame to the transport, noting for {@link #checkStalledReader} whether it took it. */
+    private boolean offerToTransport(EdgeFrame frame) {
+        boolean accepted = transportSink.offer(frame);
+        if (accepted) {
+            transportAccepted = true;
+            transportRefusedSinceAccept = false;
+        } else {
+            transportRefusedSinceAccept = true;
+        }
+        return accepted;
+    }
+
+    /**
+     * A client that stops reading leaves its outbound queue full: a busy shard's core demotes once (with the other
+     * cores of the same sweep, one distress event, V8-4) and then sits in catch-up re-offering a notice the transport
+     * refuses, and an idle shard's sends only bookmarks it refuses, so the ladder alone would never reach QUARANTINED
+     * and the connection would hold its session, queue and drains for good. A transport that has accepted
+     * nothing for the governor's {@code queueWarnWindowMs} while it was offered frames is therefore one more distress
+     * event, and one more each window it stays so; three within {@code demoteWindowMs} (the default
+     * {@code demoteLimit}) quarantine the identity. A client that reads at all, however slowly, never trips it.
+     */
+    private void checkStalledReader(long nowMillis) {
+        if (transportAccepted) {
+            lastTransportAcceptMillis = nowMillis;
+            transportAccepted = false;
+        }
+        String id = governorIdentity;
+        long window = governor.config().queueWarnWindowMs();
+        if (!transportRefusedSinceAccept || id == null || distressReportedThisSweep
+                || nowMillis - lastTransportAcceptMillis < window
+                || (lastStallReportMillis != Long.MIN_VALUE && nowMillis - lastStallReportMillis < window)) {
+            return;
+        }
+        lastStallReportMillis = nowMillis;
+        distressReportedThisSweep = true;
+        DemotionEvent event = new DemotionEvent(aggregateCursor(), aggregateAcked(),
+                DemotionEvent.REASON_TRANSPORT_BLOCK);
+        SlowConsumerGovernor.ConsumerState state = governor.onDemotion(id, event, nowMillis);
+        if (state == SlowConsumerGovernor.ConsumerState.QUARANTINED
+                || state == SlowConsumerGovernor.ConsumerState.UNHEALTHY) {
+            teardownHook.accept(ErrorCode.QUARANTINED, "slow-consumer policy: " + state + " (the client has read "
+                    + "nothing for " + (nowMillis - lastTransportAcceptMillis) + " ms)");
+        }
+    }
+
     /** Re-offers the held control frames in order; true iff none is held any more. */
     private boolean flushControl() {
         while (!pendingControl.isEmpty()) {
-            if (!transportSink.offer(pendingControl.peekFirst())) {
+            if (!offerToTransport(pendingControl.peekFirst())) {
                 return false;
             }
             pendingControl.pollFirst();
@@ -1504,6 +1562,7 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
         }
         emitDueBookmarks(nowMillis);
         maybeEmitSignedProgress(nowMillis);
+        checkStalledReader(nowMillis);
     }
 
     /**

@@ -1,0 +1,95 @@
+package io.configd.distribution.fanout;
+
+import io.configd.distribution.wire.ErrorCode;
+import org.junit.jupiter.api.Test;
+
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * RFC 02 W8-6: a client that stops reading is a consumer that does not keep up, and the slow-consumer ladder must end
+ * in QUARANTINED for it, at any shard count. Its outbound queue stays full, so a busy shard's core demotes once and then
+ * waits in catch-up behind a refused notice, and an idle shard sends only bookmarks the transport refuses; neither is a
+ * further demotion, so without more the connection held its session, queue and drains for good (at three shards and
+ * up, before V8-4, the first congested sweep counted three times and quarantined by accident). The driver counts a
+ * transport that has accepted nothing for {@code queueWarnWindowMs} while it was offered frames as one more distress
+ * event per window. Driven with {@link Verify9Conn}: a 64-frame queue, as the reference transports use.
+ */
+class StalledReaderTest {
+
+    private static final long WINDOW_MS = SlowConsumerPolicyConfig.defaults().queueWarnWindowMs();
+
+    /** Runs a healthy client for 5 s, then one that reads nothing; returns ms from the stop to the teardown, or -1. */
+    private static long stopReading(Verify9Conn c, boolean busy, long maxMs) {
+        int shards = c.gids.length;
+        for (int i = 0; i < 500; i++) {
+            if (busy) {
+                for (int g = 0; g < shards; g++) {
+                    c.commit(g, "/k" + g);
+                }
+            }
+            c.sweep(10);
+        }
+        assertEquals(List.of(), c.teardowns, "precondition: a healthy client is not torn down");
+        c.readPerSweep = 0;
+        long stoppedAt = c.clock.now();
+        while (c.clock.now() - stoppedAt < maxMs && c.teardowns.isEmpty()) {
+            if (busy) {
+                for (int g = 0; g < shards; g++) {
+                    c.commit(g, "/k" + g);
+                }
+            }
+            c.sweep(10);
+        }
+        return c.teardowns.isEmpty() ? -1 : c.clock.now() - stoppedAt;
+    }
+
+    private static Verify9Conn conn(int shards) {
+        Verify9Conn c = new Verify9Conn(shards, 0L, FanOutConfig.defaults(), SlowConsumerPolicyConfig.defaults());
+        c.queueFrames = 64;
+        c.create(1L, "", false);
+        return c;
+    }
+
+    @Test
+    void aClientThatStopsReadingOnABusyShardIsQuarantined() {
+        for (int shards : new int[]{1, 2, 3}) {
+            Verify9Conn c = conn(shards);
+            long after = stopReading(c, true, 120_000L);
+            assertTrue(after > 0, shards + " shard(s): a client that read nothing for 120 s was never torn down");
+            assertEquals(ErrorCode.QUARANTINED, c.teardowns.get(0), shards + " shard(s)");
+            assertTrue(after <= 3 * WINDOW_MS, shards + " shard(s): torn down only after " + after + " ms");
+        }
+    }
+
+    @Test
+    void aClientThatStopsReadingOnAnIdleConnectionIsQuarantined() {
+        Verify9Conn c = conn(1);
+        long after = stopReading(c, false, 180_000L);
+        assertTrue(after > 0, "a client that read nothing for 180 s on an idle connection was never torn down");
+        assertEquals(ErrorCode.QUARANTINED, c.teardowns.get(0));
+    }
+
+    /** A pause shorter than the window (a GC pause, a slow consumer catching up) is not a stall. */
+    @Test
+    void aClientThatPausesForLessThanTheWindowIsNotQuarantined() {
+        Verify9Conn c = conn(1);
+        for (int i = 0; i < 500; i++) {
+            c.commit(0, "/k0");
+            c.sweep(10);
+        }
+        c.readPerSweep = 0;
+        for (long t = 0; t < WINDOW_MS - 2_000; t += 10) {
+            c.commit(0, "/k0");
+            c.sweep(10);
+        }
+        c.readPerSweep = Integer.MAX_VALUE;
+        for (int i = 0; i < 6_000; i++) { // 60 s reading again
+            c.commit(0, "/k0");
+            c.sweep(10);
+        }
+        assertEquals(List.of(), c.teardowns, "a client that paused for " + (WINDOW_MS - 2_000) + " ms was torn down");
+    }
+}
