@@ -565,6 +565,36 @@ class AzureKeyVaultHardeningTest {
                 + " carrier's signature");
     }
 
+    /**
+     * Defence in depth: a getKey answer that reports the carrier's version disabled, or reports no enabled state, is
+     * refused locally, before the carrier is verified against it and before any unwrapKey, whatever Key Vault would
+     * have done with the unwrap.
+     */
+    @Test
+    void aVersionKeyVaultReportsDisabledIsRefusedBeforeUnwrap() throws Exception {
+        KmsProvider.Provisioned prov;
+        try (KmsProvider p = provider()) {
+            prov = p.generateRootKey();
+        }
+        String kid = prov.wrapped().keyId().reference();
+        String enabled = kv.getKeyJson(KEY, kid.substring(kid.lastIndexOf('/') + 1));
+        for (String body : List.of(
+                enabled.replace("\"attributes\":{\"enabled\":true}", "\"attributes\":{\"enabled\":false}"),
+                enabled.replace(",\"attributes\":{\"enabled\":true}", ""))) {
+            assertFalse(body.equals(enabled), "harness: the scripted answer differs from the genuine one");
+            kv.script("getKey", new FakeKeyVault.Scripted(200, body, Map.of()));
+            int unwraps = kv.calls("unwrapKey:any");
+            String msg = assertThrows(KmsUnavailableException.class, () -> provider().unwrap(prov.wrapped()))
+                    .getMessage();
+            assertTrue(msg.contains("disabled"), msg);
+            assertEquals(unwraps, kv.calls("unwrapKey:any"), "no unwrapKey under a version reported disabled");
+        }
+        kv.unscript("getKey");
+        try (KmsProvider p = provider()) {
+            p.unwrap(prov.wrapped()); // control: the genuine, enabled answer unseals
+        }
+    }
+
     @Test
     void disablingTheSealingVersionBricksUnsealUntilReSealed() throws Exception {
         KmsProvider.Provisioned prov;

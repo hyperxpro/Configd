@@ -126,6 +126,8 @@ final class AzureKeyVaultClient implements AutoCloseable {
         this.cfg = cfg;
         AzureSdkLogging.silence();
         warmUp();
+        // Again: the warm-up is where a fresh JVM first creates the SDK's loggers, with their configured levels.
+        AzureSdkLogging.silence();
         ProviderHttpClient h = null;
         try {
             h = ProviderHttpClient.create(cfg);
@@ -247,6 +249,13 @@ final class AzureKeyVaultClient implements AutoCloseable {
             if (!KeyType.RSA.equals(kty) && !KeyType.RSA_HSM.equals(kty)) {
                 throw new AzureKeyVaultException("the key " + kid + " is not an RSA key (RSA or RSA-HSM)");
             }
+            // Key Vault refuses unwrapKey under a disabled version anyway; refusing here, before the carrier is
+            // verified against it, fails closed whatever a later request would have done.
+            if (key.getProperties() == null || !Boolean.TRUE.equals(key.getProperties().isEnabled())) {
+                throw new AzureKeyVaultException("Key Vault reports " + kid + " as disabled (or reports no enabled"
+                        + " state): a carrier sealed under a disabled version is not unsealed. Enable that version"
+                        + " again to unseal it");
+            }
             byte[] n = key.getKey() == null ? null : key.getKey().getN();
             byte[] e = key.getKey() == null ? null : key.getKey().getE();
             if (n == null || e == null || n.length < SealedCarrier.MIN_RSA_BYTES - 1) {
@@ -322,7 +331,11 @@ final class AzureKeyVaultClient implements AutoCloseable {
             throw deadlineExceeded(api);
         }
         AzureSdkLogging.silence();
-        FutureTask<T> task = new FutureTask<>(op::get);
+        FutureTask<T> task = new FutureTask<>(() -> {
+            // On the thread that sends, for a logger the SDK created since the last call.
+            AzureSdkLogging.silence();
+            return op.get();
+        });
         Thread.ofVirtual().name("configd-kms-azure-" + api).start(task);
         try {
             return task.get(remaining, TimeUnit.NANOSECONDS);
