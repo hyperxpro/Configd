@@ -80,10 +80,13 @@ class Verify7SharedDrainModelTest {
             progressBeforeBase += run.progressBeforeBase + run.progressAhead;
         }
         // The faults this model exists for were exercised, so a pass is not vacuous.
-        assertTrue(bases > 0 && siblingBases > 0 && installs > 0 && restarts > 0 && demotions > 0
-                        && progressBeforeBase > 0,
+        assertTrue(bases > 0 && siblingBases > 0 && installs > 0 && restarts > 0 && demotions > 0,
                 "bases=" + bases + " siblingBases=" + siblingBases + " installs=" + installs + " restarts=" + restarts
-                        + " demotions=" + demotions + " progressBeforeBase=" + progressBeforeBase);
+                        + " demotions=" + demotions);
+        // V7-2: these counted the driver's bookmarks naming a shard whose base was still owed. With the bases above
+        // exercised, an honest server sends none (W5-7, W6-1).
+        assertEquals(0, progressBeforeBase, "bookmarks naming a shard whose base was owed, or passing matching "
+                + "commits the watch was not sent");
     }
 
     // ---- the genuine history -------------------------------------------------------------------------------------

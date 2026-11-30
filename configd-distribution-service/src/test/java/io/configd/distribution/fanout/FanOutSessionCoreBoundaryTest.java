@@ -80,7 +80,7 @@ class FanOutSessionCoreBoundaryTest {
         FanOutBuffer buf = new FanOutBuffer(64);
         // batchMaxBytes chosen so about 2 notifications fit per frame.
         FanOutConfig cfg = new FanOutConfig(64, 80, 64, 2200, 8_192L, 250L, 5L, 1_048_576);
-        FanOutSessionCore s = session(buf, replayAt(4), cfg);
+        FanOutSessionCore s = session(buf, replayAt(0), cfg);
         s.onSubscribe(sub(0)); // on the empty buffer: TAIL
         for (long i = 1; i <= 4; i++) {
             buf.publish(put(i, 1000));
@@ -110,7 +110,7 @@ class FanOutSessionCoreBoundaryTest {
     void cursorAckReleaseIsInclusiveAtTheBoundary() {
         FanOutBuffer buf = new FanOutBuffer(64);
         FanOutConfig cfg = new FanOutConfig(16, 80, 1, 262_144, 8_192L, 250L, 5L, 1_048_576);
-        FanOutSessionCore s = session(buf, replayAt(3), cfg);
+        FanOutSessionCore s = session(buf, replayAt(0), cfg);
         s.onSubscribe(sub(0)); // on the empty buffer: TAIL
         for (long i = 1; i <= 3; i++) buf.publish(put(i, 1));
         s.tick(clock.now());
@@ -130,7 +130,7 @@ class FanOutSessionCoreBoundaryTest {
         // queueFrames 5, warn percentage 80, giving threshold 4 frames; batchMax 1.
         FanOutConfig cfg = new FanOutConfig(5, 80, 1, 262_144, 8_192L, 250L, 5L, 1_048_576);
         CountingMetrics metrics = new CountingMetrics();
-        FanOutSessionCore s = new FanOutSessionCore(buf, replayAt(4), sink, cfg, metrics, clock);
+        FanOutSessionCore s = new FanOutSessionCore(buf, replayAt(0), sink, cfg, metrics, clock);
         s.onSubscribe(sub(0)); // on the empty buffer: TAIL
         for (long i = 1; i <= 4; i++) buf.publish(put(i, 1));
         s.tick(clock.now()); // streams 4 frames, hitting threshold 4, producing one warning

@@ -11,6 +11,13 @@ import io.configd.distribution.CommitNotificationSource.Result;
 import io.configd.distribution.FanOutBuffer;
 import io.configd.distribution.ReplaySource;
 import io.configd.distribution.SnapshotReplaySource;
+import io.configd.distribution.StateMachineReplaySource;
+import io.configd.distribution.fanout.FanOutConfig;
+import io.configd.distribution.fanout.FanOutSessionCore;
+import io.configd.distribution.fanout.FanOutSessionMetrics;
+import io.configd.distribution.fanout.TransportSink;
+import io.configd.distribution.wire.EdgeFrame;
+import io.configd.distribution.wire.ErrorCode;
 import io.configd.observability.MetricsRegistry;
 import io.configd.store.CommandCodec;
 import io.configd.store.Compactor;
@@ -140,6 +147,56 @@ class ShardedFanOutTest {
         assertTrue(buffer.readSince(1).isGap(), "commits 2..5 arrived by snapshot, not through the ring");
         assertFalse(buffer.readSince(5).isGap());
         assertEquals(5L, buffer.latestSeq());
+    }
+
+    /**
+     * RFC 02 W5-10a / W6-1 on the production wiring: a follower whose ring never recorded a commit installs a
+     * snapshot at 5. The state machine swaps its store first and raises the ring's floor in a snapshot listener, so a
+     * session subscribing in between sees an empty ring with no floor over a store at 5. Its base request must still
+     * be a snapshot at 5, never TAIL at 0 (which a client applies as the shard's empty base). The session runs inside
+     * a listener registered ahead of the fan-out's, which is exactly that window.
+     */
+    @Test
+    void aBaseRequestBetweenTheInstallAndTheFloorRaiseIsASnapshotOfTheStore() {
+        List<ConfigdServer.RaftGroupRuntime> leader = runtimes(1);
+        ConfigStateMachine leaderSm = leader.get(0).stateMachine();
+        for (long i = 1; i <= 5; i++) {
+            leaderSm.apply(i, 1, CommandCodec.encodePut("k" + i, bytes("v" + i)));
+        }
+        byte[] snapshotAt5 = leaderSm.snapshot();
+
+        List<ConfigdServer.RaftGroupRuntime> follower = runtimes(1);
+        ConfigStateMachine sm = follower.get(0).stateMachine();
+        AtomicReference<FanOutBuffer> ring = new AtomicReference<>();
+        AtomicReference<String> inWindow = new AtomicReference<>();
+        List<EdgeFrame> sent = new ArrayList<>();
+        sm.addSnapshotListener(() -> {
+            FanOutBuffer b = ring.get();
+            inWindow.set("floor=" + b.historyFloor() + " ring=" + b.latestSeq() + " store="
+                    + sm.store().currentVersion());
+            TransportSink sink = new TransportSink() {
+                @Override
+                public boolean offer(EdgeFrame frame) {
+                    return sent.add(frame);
+                }
+
+                @Override
+                public void close(ErrorCode code, String message) {
+                }
+            };
+            new FanOutSessionCore(b, new StateMachineReplaySource(sm::signedSnapshot), sink, FanOutConfig.defaults(),
+                    FanOutSessionMetrics.NOOP, Clock.system())
+                    .onSubscribe(new EdgeFrame.Subscribe(true, List.of(), 0L, -1L, "edge-1"));
+        });
+        ring.set(ConfigdServer.registerShardedFanOut(follower, Clock.system(), droppedCounter(), CAP)
+                .buffers().get(0));
+        sm.restoreSnapshot(snapshotAt5);
+
+        assertEquals("floor=0 ring=-1 store=5", inWindow.get(), "precondition: the session ran in the window");
+        EdgeFrame.SubscribeOk ok = (EdgeFrame.SubscribeOk) sent.get(0);
+        assertEquals(EdgeFrame.Mode.SNAPSHOT_FIRST, ok.mode(), "a shard holding data at 5 was answered " + ok);
+        assertEquals(5L, ok.latestSeq());
+        assertEquals(5L, ring.get().historyFloor(), "and the floor rose after it");
     }
 
     @Test

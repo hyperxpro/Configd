@@ -86,4 +86,25 @@ class RestartedRingSubscribeTest {
             }
         }
     }
+
+    /**
+     * RFC 02 W5-10a / W6-1 in the window between a snapshot install and the history floor it raises: the ring has
+     * recorded nothing and has no floor yet, but the store is at 3. TAIL at 0 would be the shard's empty base, so the
+     * store decides: a cursor below it is a snapshot, the frontier is 3, and a cursor at it tails.
+     */
+    @Test
+    void anUnrecordedRingOverAStoreThatHoldsDataNeverAnswersTailAtZero() {
+        FanOutBuffer neverRecorded = new FanOutBuffer(64);
+
+        EdgeFrame.SubscribeOk fresh = subscribeAt(neverRecorded, 3, 0);
+        assertEquals(EdgeFrame.Mode.SNAPSHOT_FIRST, fresh.mode(), "a cursor-0 SUBSCRIBE to a shard whose store is at 3");
+        assertEquals(3L, fresh.latestSeq(), "the frontier is the store's, not an empty ring's -1");
+        assertEquals(EdgeFrame.Mode.SNAPSHOT_FIRST, subscribeAt(neverRecorded, 3, 2).mode(),
+                "commit 3 is in the store, and the ring will never hold it");
+        assertEquals(EdgeFrame.Mode.TAIL, subscribeAt(neverRecorded, 3, 3).mode(), "a cursor at the store tails");
+
+        EdgeFrame.SubscribeOk empty = subscribeAt(neverRecorded, 0, 0);
+        assertEquals(EdgeFrame.Mode.TAIL, empty.mode(), "a shard that holds nothing is still TAIL at 0 (W5-10a)");
+        assertEquals(-1L, empty.latestSeq());
+    }
 }

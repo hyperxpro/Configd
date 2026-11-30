@@ -97,6 +97,9 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
 
     private static final ShardResolver SINGLE_SHARD = target -> new int[]{0};
 
+    /** The snapshot filter of a shard whose drain owner is not served there: its catch-up goes to no watch. */
+    private static final java.util.function.Predicate<String> NO_KEY = key -> false;
+
     private final Map<Integer, CommitNotificationSource> sources;
 
     private final Map<Integer, ReplaySource> replaySources;
@@ -121,6 +124,36 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
     private final long topologyEpoch;
 
     private final TransportSink transportSink;
+
+    /**
+     * The transport as every data frame sees it: the router's control frames refused by the bounded transport
+     * ({@link #pendingControl}) go out first, and while one is still refused a data frame is refused too, exactly as if
+     * the transport's queue were full. Every core and multiplex sink, and the coalesced and signed progress, offer
+     * through it; only {@link #offerControl} offers to {@link #transportSink} directly.
+     */
+    private final TransportSink dataSink = new TransportSink() {
+        @Override
+        public boolean offer(EdgeFrame frame) {
+            return flushControl() && transportSink.offer(frame);
+        }
+
+        @Override
+        public void close(ErrorCode code, String message) {
+            flushControl();
+            transportSink.close(code, message);
+        }
+    };
+
+    /**
+     * Session-thread-only: the router's control frames ({@code WATCH_CREATED}, the W8-4d coverage statement, every
+     * {@code WATCH_CANCELED}) the transport refused, oldest first. They are never dropped: a {@code WATCH_CREATED} must
+     * be the first frame of its watch (W5-5) and a revocation must reach the client (W7-7), and the driver's state has
+     * already moved on (the watch is registered, or removed). They are re-offered ahead of any data frame.
+     */
+    private final java.util.ArrayDeque<EdgeFrame> pendingControl = new java.util.ArrayDeque<>();
+
+    /** Session-thread-only: the control backlog passed {@link #MAX_PENDING_CONTROL_FRAMES} and the teardown was asked. */
+    private boolean controlOverflowed;
 
     private final SlowConsumerGovernor governor;
     private final FanOutConfig config;
@@ -192,6 +225,14 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
     static final int MAX_WATCH_IDS_PER_CONNECTION = 16_384;
 
     /**
+     * Max control frames held for a transport that keeps refusing them. A revocation sweep of every live watch plus
+     * a create for each fits; past it the client is sending requests and not reading their answers, and the
+     * connection is closed {@code SERVER_SHUTDOWN} (a transport-level close: the driver reconnects) rather than
+     * holding an unbounded backlog. Package-private so the boundary test drives it at the real value.
+     */
+    static final int MAX_PENDING_CONTROL_FRAMES = 2 * MAX_LIVE_WATCHES_PER_CONNECTION;
+
+    /**
      * Cadence (ms) for the governor's time-driven HEALTHY->SLOW evaluation while a session's queue
      * is at/above warn - coarse on purpose (the policy windows are tens of seconds; the busy loop
      * pays at most one {@code long} comparison per iteration). Capped below the warn window so a
@@ -236,7 +277,10 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
      */
     private boolean progressEmittedThisSweep;
 
-    /** Session-thread-only: an owed base put a frame on the wire since the loop last looked (loop progress). */
+    /**
+     * Session-thread-only: an owed base or a held control frame put a frame on the wire since the loop last looked
+     * (loop progress).
+     */
     private boolean basesProgressed;
 
     /**
@@ -384,7 +428,7 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
             return;
         }
         FilteringReplaySource frs = new FilteringReplaySource(replaySources.get(g));
-        WatchMultiplexSink sink = new WatchMultiplexSink(transportSink, watchRegistry, g, this);
+        WatchMultiplexSink sink = new WatchMultiplexSink(dataSink, watchRegistry, g, this);
         FanOutSessionCore core = new FanOutSessionCore(sources.get(g), frs, sink, config, metrics,
                 clock, event -> onDemotionEvent(g, event));
         cores.put(g, core);
@@ -678,7 +722,7 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
         // decode. The refusal names this node's epoch in its `oldest` vector (RFC 02 W5-9), so a driver
         // that has no cursor of it (a fresh one starts at INITIAL_TOPOLOGY_EPOCH) learns where to re-hydrate.
         if (create.cursor().topologyEpoch() != topologyEpoch) {
-            transportSink.offer(new EdgeFrame.WatchCanceled(watchId, ErrorCode.STALE_TOPOLOGY,
+            offerControl(new EdgeFrame.WatchCanceled(watchId, ErrorCode.STALE_TOPOLOGY,
                     WatchCursor.fromNow(topologyEpoch),
                     "watch cursor is from topology epoch " + create.cursor().topologyEpoch() + " (current "
                             + topologyEpoch + "); drop the cursor and re-hydrate"));
@@ -738,7 +782,7 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
             seedAllCores(create, target, coveredGids);
             emitCoalescedWatchCreated(watchId, coveredGids);
             if (coverage != null) {
-                transportSink.offer(coverage); // directly after WATCH_CREATED, ahead of every frame of the watch
+                offerControl(coverage); // directly after WATCH_CREATED, ahead of every frame of the watch
             }
         } else {
             // A subsequent watch rides the shared per-shard drains: acknowledge immediately,
@@ -870,9 +914,13 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
             // The drain-owner's target is BOTH this shard's snapshot content filter
             // (FilteringReplaySource - a narrow watch never receives the whole store) AND its
             // WATCH_SNAPSHOT_* tag. A non-covered shard seeds from its tip (TAIL) and so does not
-            // snapshot at subscribe; its rare later re-snapshot is filtered to the drain-owner target
-            // and empty for a key not on that shard (the shared-drain boundary, per-shard).
-            filteringReplaySources.get(g).setTarget(firstTarget);
+            // snapshot at subscribe; its rare later re-snapshot is not the owner's to receive (W2-8), so
+            // it is built empty and not sent, and every sibling on the shard gets its own base instead.
+            if (covered) {
+                filteringReplaySources.get(g).setTarget(firstTarget);
+            } else {
+                filteringReplaySources.get(g).setPredicate(NO_KEY);
+            }
             sinks.get(g).setSnapshotOwner(create.watchId());
             long coreCursor = coreCursorFor(create, g, covered);
             core.onSubscribe(new EdgeFrame.Subscribe(true, List.of(), coreCursor, -1L, edgeIdentity));
@@ -893,16 +941,26 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
      */
     private long coreCursorFor(EdgeFrame.WatchCreate create, int g, boolean covered) {
         if (!covered) {
-            return Math.max(0L, sources.get(g).latestSeq());
+            return shardPosition(g);
         }
         if (create.withInitialSnapshot()) {
             return 0L;
         }
         long requested = startCursorS(create.cursor(), g);
         if (requested == 0L) {
-            return Math.max(0L, sources.get(g).latestSeq());
+            return shardPosition(g);
         }
         return requested;
+    }
+
+    /**
+     * Shard {@code g}'s current position: its buffer's, or the store's while the buffer has recorded nothing and has
+     * no history floor yet. A snapshot install moves the store before the state machine's listener raises the floor
+     * (RFC 02 W6-1), and in that window the buffer alone would place a from-now drain at 0, below the state it holds.
+     */
+    private long shardPosition(int g) {
+        long latest = sources.get(g).latestSeq();
+        return latest >= 0L ? latest : Math.max(0L, replaySources.get(g).replayFromSnapshot().seq());
     }
 
     /**
@@ -922,7 +980,7 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
             }
             shards.add(sm);
         }
-        transportSink.offer(new EdgeFrame.WatchCreated(watchId, shards));
+        offerControl(new EdgeFrame.WatchCreated(watchId, shards));
     }
 
     /**
@@ -932,7 +990,9 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
      * {@code with_initial_snapshot} (an application's initial-state request, or a driver re-bootstrapping a watch on
      * its shared connection after a gap) is owed a base of every covered shard that holds data: SNAPSHOT_FIRST, and
      * the shard's decorator sends it its own filtered base before it gets any of that shard's commits (W5-10, W5-10a).
-     * A shard that has never been written is TAIL at 0, which is its empty base.
+     * A shard that has never been written is TAIL at 0, which is its empty base. A from-now watch that joins a shard
+     * whose drain is mid catch-up is owed a base if the catch-up lands past its {@code latest_seq}: the drain resumes
+     * from there, and the commits in between went only into the drain owner's snapshot.
      */
     private void emitSubsequentWatchCreated(EdgeFrame.WatchCreate create, int[] coveredGids) {
         WatchRegistry.WatchEntry entry = watchRegistry.get(create.watchId());
@@ -948,10 +1008,13 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
                 }
                 continue;
             }
-            long latest = Math.max(0L, sources.get(g).latestSeq());
-            shards.add(new EdgeFrame.ShardMode(g, latest, EdgeFrame.Mode.TAIL));
+            long position = shardPosition(g);
+            shards.add(new EdgeFrame.ShardMode(g, position, EdgeFrame.Mode.TAIL));
+            if (cores.get(g).state() == FanOutSessionCore.SessionState.CATCHUP) {
+                sinks.get(g).joinedMidCatchUp(entry, position);
+            }
         }
-        transportSink.offer(new EdgeFrame.WatchCreated(create.watchId(), shards));
+        offerControl(new EdgeFrame.WatchCreated(create.watchId(), shards));
     }
 
     /**
@@ -967,8 +1030,22 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
             // Orderly per-watch close. The ErrorCode taxonomy has no dedicated "canceled" code, so
             // SERVER_SHUTDOWN (9) doubles as the orderly-close code here. The connection and other
             // watches survive.
-            transportSink.offer(new EdgeFrame.WatchCanceled(
+            offerControl(new EdgeFrame.WatchCanceled(
                     cancel.watchId(), ErrorCode.SERVER_SHUTDOWN, null, "canceled"));
+            onWatchRemoved(removed);
+        }
+    }
+
+    /**
+     * A removed drain owner's later catch-ups go to no watch (W5-8): its shards stop building them from its target,
+     * and their frames are not sent ({@link WatchMultiplexSink}).
+     */
+    private void onWatchRemoved(WatchRegistry.WatchEntry removed) {
+        WatchMultiplexSink primary = sinks.get(primaryGid);
+        if (primary != null && primary.snapshotOwner() == removed.watchId()) {
+            for (FilteringReplaySource frs : filteringReplaySources.values()) {
+                frs.setPredicate(NO_KEY);
+            }
         }
     }
 
@@ -1007,17 +1084,47 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
         // create used, now against the reloaded ACL snapshot (fail-closed on any throwable).
         for (WatchRegistry.WatchEntry e : List.copyOf(watchRegistry.liveEntries())) {
             if (!authorize(e.target())) {
-                transportSink.offer(new EdgeFrame.WatchCanceled(e.watchId(),
+                offerControl(new EdgeFrame.WatchCanceled(e.watchId(),
                         ErrorCode.NOT_AUTHORIZED, null,
                         "watch revoked: ACL policy no longer grants READ ∧ WATCH over the target"));
                 watchRegistry.cancel(e.watchId());
+                onWatchRemoved(e);
             }
         }
     }
 
     /** Emits a per-watch terminal reject directly (bypassing translation) - no data frame precedes it. */
     private void rejectWatch(long watchId, ErrorCode code, String message) {
-        transportSink.offer(new EdgeFrame.WatchCanceled(watchId, code, null, message));
+        offerControl(new EdgeFrame.WatchCanceled(watchId, code, null, message));
+    }
+
+    /**
+     * Offers one router control frame, behind any still held. A refused one is held and re-offered ahead of every
+     * data frame ({@link #dataSink}), so a watch is never served before its {@code WATCH_CREATED} and a cancel or
+     * revocation is never lost; the control frames keep their own order.
+     */
+    private void offerControl(EdgeFrame frame) {
+        if (flushControl() && transportSink.offer(frame)) {
+            return;
+        }
+        pendingControl.addLast(frame);
+        if (pendingControl.size() > MAX_PENDING_CONTROL_FRAMES && !controlOverflowed) {
+            controlOverflowed = true;
+            teardownHook.accept(ErrorCode.SERVER_SHUTDOWN, "the client is not reading: "
+                    + pendingControl.size() + " watch control frames refused by the outbound queue");
+        }
+    }
+
+    /** Re-offers the held control frames in order; true iff none is held any more. */
+    private boolean flushControl() {
+        while (!pendingControl.isEmpty()) {
+            if (!transportSink.offer(pendingControl.peekFirst())) {
+                return false;
+            }
+            pendingControl.pollFirst();
+            basesProgressed = true;
+        }
+        return true;
     }
 
     /**
@@ -1124,13 +1231,15 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
      * clamp is structural - the component IS the drained cursor, never the raw buffer tip). An
      * idle-but-healthy shard's component advances over non-matching commits (the core drains the whole
      * shard); a lagging shard's freezes while {@code server_now} advances - quiet distinguishable from
-     * lagging. A refused offer is the shared-fate backpressure: return false so the
-     * triggering core reads it as transport-gone (the prior close-on-refused-heartbeat behavior).
+     * lagging. A shard whose base the watch is still owed has no component (W5-7, W6-1): the drained
+     * cursor is not a position the watch holds until the base is on the wire. A refused offer is the
+     * shared-fate backpressure: return false so the triggering core reads it as transport-gone (the
+     * prior close-on-refused-heartbeat behavior).
      */
     private boolean emitCoalescedProgress(long serverNowMillis) {
         for (WatchRegistry.WatchEntry e : watchRegistry.liveEntries()) {
-            WatchCursor cursor = progressVector(e.coveredGids());
-            if (!transportSink.offer(new EdgeFrame.WatchProgress(e.watchId(), cursor, serverNowMillis))) {
+            WatchCursor cursor = progressVector(e);
+            if (!dataSink.offer(new EdgeFrame.WatchProgress(e.watchId(), cursor, serverNowMillis))) {
                 return false;
             }
         }
@@ -1138,13 +1247,30 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
     }
 
     /** The per-covered-shard drained-cursor vector (ascending gid => strict-ascending invariant). */
-    private WatchCursor progressVector(int[] coveredGids) {
+    private WatchCursor progressVector(WatchRegistry.WatchEntry e) {
+        int[] coveredGids = e.coveredGids();
         List<WatchCursor.Component> comps = new ArrayList<>(coveredGids.length);
         for (int g : coveredGids) {
+            if (baseOwed(e.watchId(), g)) {
+                continue;
+            }
             long drainedS = Math.max(0L, cores.get(g).cursor());
             comps.add(new WatchCursor.Component(g, drainedS));
         }
         return new WatchCursor(topologyEpoch, comps);
+    }
+
+    /**
+     * Whether {@code watchId} is owed a base of shard {@code g} not yet fully on the wire: its own from the shard's
+     * sink, or, as the drain owner, the catch-up the shard's core is in the middle of.
+     */
+    private boolean baseOwed(long watchId, int g) {
+        WatchMultiplexSink sink = sinks.get(g);
+        if (sink.owesBase(watchId)) {
+            return true;
+        }
+        return sink.snapshotOwner() == watchId
+                && cores.get(g).state() == FanOutSessionCore.SessionState.CATCHUP;
     }
 
     private void broadcastCursorAck(long seq) {
@@ -1261,6 +1387,7 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
      */
     void sweep(long nowMillis) {
         progressEmittedThisSweep = false;
+        flushControl();
         for (int g : allGids) {
             FanOutSessionCore core = cores.get(g);
             if (core == null) {
@@ -1321,7 +1448,7 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
                 continue;
             }
             byte[] body = new ChainAttestation.SignedProgress(latest, epoch, nowMillis, sig).encodeValue();
-            if (!transportSink.offer(new EdgeFrame.WatchSnapshotChunk(entry.watchId(), g,
+            if (!dataSink.offer(new EdgeFrame.WatchSnapshotChunk(entry.watchId(), g,
                     ChainAttestation.PROGRESS_CHUNK_INDEX, body))) {
                 break; // backpressure: the next round retries; staleness is the driver's to judge
             }

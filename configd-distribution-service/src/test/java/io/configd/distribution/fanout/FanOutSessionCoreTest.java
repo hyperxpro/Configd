@@ -111,7 +111,7 @@ class FanOutSessionCoreTest {
         // promotes a cursor-0 subscriber to SNAPSHOT_FIRST instead of TAIL, which would
         // change the behavior this test exercises.
         FanOutBuffer buffer = new FanOutBuffer(64);
-        FanOutSessionCore s = session(buffer, snapshotAt(5), FanOutConfig.defaults());
+        FanOutSessionCore s = session(buffer, snapshotAt(0), FanOutConfig.defaults());
         s.onSubscribe(subscribe(0));
         for (long i = 1; i <= 5; i++) {
             buffer.publish(put(i, "k" + i, "v" + i));
@@ -133,7 +133,7 @@ class FanOutSessionCoreTest {
     void batchMaxNotificationsSplitsIntoMultipleFrames() {
         FanOutBuffer buffer = new FanOutBuffer(64);
         FanOutConfig cfg = new FanOutConfig(64, 80, 3 /* batchMax=3 */, 262_144, 8_192L, 250L, 5L, 1_048_576);
-        FanOutSessionCore s = session(buffer, snapshotAt(10), cfg);
+        FanOutSessionCore s = session(buffer, snapshotAt(0), cfg);
         // Subscribing on the empty buffer selects TAIL, so the publishes below stream
         // live instead of triggering the snapshot heuristic.
         s.onSubscribe(subscribe(0));
@@ -245,7 +245,7 @@ class FanOutSessionCoreTest {
     void cursorAckReleasesInFlightFramesBelowThreshold() {
         FanOutBuffer buffer = new FanOutBuffer(256);
         FanOutConfig cfg = new FanOutConfig(8, 80, 1, 262_144, 8_192L, 250L, 5L, 1_048_576);
-        FanOutSessionCore s = session(buffer, snapshotAt(3), cfg);
+        FanOutSessionCore s = session(buffer, snapshotAt(0), cfg);
         // Subscribing on the empty buffer yields TAIL, since decideMode treats an empty
         // buffer as caught up.
         s.onSubscribe(subscribe(0));
