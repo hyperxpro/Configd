@@ -697,7 +697,7 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
             }
         }
         if (behind != null) {
-            failConnection(lagging(behind));
+            refuseLagging(behind);
             return;
         }
         // At the epoch the watch now holds, so an empty base for a shard a reshard dropped is above the old epoch's
@@ -780,14 +780,14 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
             // The base this connection owes the shard, below the position resumed: its events are held for the base,
             // so ignoring it would stop the shard for the rest of the connection. A lagging node; the position held
             // stays the cursor, and the reconnect asks for the base again.
-            failConnection(lagging("its base of shard " + Integer.toUnsignedString(e.gid()) + " is at S=" + seq
-                    + ", but this watch resumed the shard at S=" + known));
+            refuseLagging("its base of shard " + Integer.toUnsignedString(e.gid()) + " is at S=" + seq
+                    + ", but this watch resumed the shard at S=" + known);
             return;
         }
         long floor = floors.getOrDefault(e.gid(), 0L);
         if (seq < floor) {
-            failConnection(lagging("its base of shard " + Integer.toUnsignedString(e.gid()) + " is at S=" + seq
-                    + ", but this watch already held the shard at S=" + floor));
+            refuseLagging("its base of shard " + Integer.toUnsignedString(e.gid()) + " is at S=" + seq
+                    + ", but this watch already held the shard at S=" + floor);
             return;
         }
         // The snapshot is prefix-filtered to the target, so it is the target's whole state within the shard: hand it
@@ -955,11 +955,15 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
 
     /**
      * A serving node behind a position this watch already held (replication lag) is honest, so this is retryable,
-     * and it fails the connection rather than only this watch: another endpoint is what serves it.
+     * and it fails the connection rather than only this watch: another endpoint is what serves it. The session
+     * retries such a refusal until a node has caught up, without spending its reconnect budgets on it.
      */
-    private static UnavailableException lagging(String why) {
-        return new UnavailableException("the serving node is behind this watch: " + why
-                + "; it is not applied, so the application never moves back (W3-6), and the watch reconnects");
+    private void refuseLagging(String why) {
+        EdgeConnection c = connection;
+        if (c != null) {
+            c.failLagging(new UnavailableException("the serving node is behind this watch: " + why
+                    + "; it is not applied, so the application never moves back (W3-6), and the watch reconnects"));
+        }
     }
 
     private void failConnection(ConfigdException error) {

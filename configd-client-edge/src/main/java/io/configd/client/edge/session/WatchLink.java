@@ -14,6 +14,11 @@ interface WatchLink {
     /** Tears the connection down; its terminal reaches the handler exactly once (a no-op after the first). */
     void fail(ConfigdException error);
 
+    /** As {@link #fail}, for a serving node behind what the client already holds (see {@link EdgeConnection}). */
+    default void failLagging(ConfigdException error) {
+        fail(error);
+    }
+
     void armIdleDeadline();
 
     void pinVersion(byte version);

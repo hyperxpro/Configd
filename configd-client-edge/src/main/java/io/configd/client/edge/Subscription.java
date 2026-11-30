@@ -383,9 +383,10 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
                 // The SUBSCRIBE asked from 0, so TAIL replays from genesis into the empty view. A server that holds
                 // data answers 0 with a snapshot, so TAIL while the floor is above 0 means it holds nothing we had.
                 if (cursor > 0) {
-                    throw new GapUnrecoverableException("the server answered TAIL from 0 (frontier "
+                    refuseLagging(new GapUnrecoverableException("the server answered TAIL from 0 (frontier "
                             + ok.latestSeq() + ") below this subscription's floor " + cursor
-                            + "; an empty view needs a snapshot at or above it");
+                            + "; an empty view needs a snapshot at or above it"));
+                    return;
                 }
                 viewHydrated = true;
             }
@@ -415,8 +416,9 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
             if (!viewHydrated) {
                 // Nothing to keep here (a lagging replica): ask again, possibly of another endpoint.
                 forceRebootstrap = true;
-                throw new GapUnrecoverableException("snapshot at " + snapshot.version()
-                        + " is below this subscription's floor " + cursor + "; re-subscribing");
+                refuseLagging(new GapUnrecoverableException("snapshot at " + snapshot.version()
+                        + " is below this subscription's floor " + cursor + "; re-subscribing"));
+                return;
             }
             // The view holds a complete state at the floor; this server's tail links to it once it passes it, and
             // the deltas up to it are redeliveries.
@@ -612,6 +614,14 @@ public final class Subscription implements InboundFrameHandler, Flow.Publisher<C
         EdgeConnection c = connection;
         if (c != null) {
             c.fail(error);
+        }
+    }
+
+    /** The serving node is behind the floor: the session retries until a node has caught up, never giving up. */
+    private void refuseLagging(ConfigdException refusal) {
+        EdgeConnection c = connection;
+        if (c != null) {
+            c.failLagging(refusal);
         }
     }
 

@@ -854,9 +854,11 @@ persists its cursor (F10-1a), and the persisted cursor is its **floor** across r
 from a snapshot below the floor, **MUST NOT** apply a `NOTIFY` to a view that has no base, and **MUST** treat a
 `TAIL` answer to a cursor-0 `SUBSCRIBE` as a hydration only when the floor is `0`, since a server that holds data at
 or above a non-zero floor answers with a snapshot. In each refused case the driver re-subscribes later (another
-attempt, or another endpoint) rather than expose a view older than one it already applied. A driver whose view holds
-no state refuses a snapshot below its floor by re-subscribing at once, since that server may never send anything it
-can use; a driver whose view is hydrated at the floor keeps the connection and drops each `NOTIFY` delta whose
+attempt, or another endpoint) rather than expose a view older than one it already applied, backing off up to the
+regular maximum delay, with jitter, and never counting these refusals toward giving up, as a watch does (§02
+W3-4a). A driver whose view holds no state refuses a snapshot below its floor by re-subscribing at once, since
+that server may never send anything it can use; a driver whose view is hydrated at the floor keeps the connection
+and drops each `NOTIFY` delta whose
 `toVersion` it already holds before verifying it (a redelivery is never a verification failure, §02 W6-1), so the
 lagging server's tail links to the view once it passes it. A `TAIL` from `0` replays from genesis; the subscription
 is hydrated once its cursor reaches the `latestSeq` of that `SUBSCRIBE_OK`. Once the view is hydrated, a reconnect
@@ -996,7 +998,8 @@ F6-1…F6-9; a watch driver additionally needs §02 + F7.
 - [ ] Hand **every applied hydration snapshot** to the application as a **replacement** of the subscription's
       state, with an explicit signal, even an empty one (F6-6b).
 - [ ] A view that is not persisted re-hydrates from **cursor 0** after a restart; the persisted cursor is a
-      **floor** (no snapshot below it, no `TAIL` answer to `0` above a zero floor), never the resume (F10-1f).
+      **floor** (no snapshot below it, no `TAIL` answer to `0` above a zero floor), never the resume; a refusal is
+      retried with backoff and never counts toward giving up (F10-1f).
 - [ ] Persist the subscription's **topology epoch** with its cursor and send it in every `SUBSCRIBE`; after a
       `STALE_TOPOLOGY` re-subscribe from `0`, and adopt the epoch a snapshot's TLV `0x0003` names, dropping the
       old epoch's floor (F5-3).

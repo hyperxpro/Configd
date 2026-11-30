@@ -746,13 +746,22 @@ final class FullChainWatch {
 
     /** Hands the live connection's end to the session, which reconnects (backoff) or gives up. */
     private void retry(ConfigdException error, boolean rebootstrap) {
+        retry(error, rebootstrap, false);
+    }
+
+    /** As above; {@code lagging}: the serving node is behind this watch, which the session never gives up on. */
+    private void retry(ConfigdException error, boolean rebootstrap, boolean lagging) {
         WatchLink conn = currentConn();
         if (rebootstrap) {
             rebootstrapOwed = true;
         }
         state = rebootstrap && conn != null ? new RebootstrapPending(conn) : new Backoff();
         if (conn != null) {
-            conn.fail(error);
+            if (lagging) {
+                conn.failLagging(error);
+            } else {
+                conn.fail(error);
+            }
         }
     }
 
@@ -1270,7 +1279,7 @@ final class FullChainWatch {
         if (seq < seqFloor || a.signingEpoch() < epochFloor) {
             retry(new UnavailableException("base for " + where + " (signing epoch " + a.signingEpoch()
                     + ") is below what this client already holds for the shard (position " + seqFloor
-                    + ", epoch " + epochFloor + "): a stale or replayed base is never applied (W8-4b)"), true);
+                    + ", epoch " + epochFloor + "): a stale or replayed base is never applied (W8-4b)"), true, true);
             return;
         }
         floors.remove(e.gid());
