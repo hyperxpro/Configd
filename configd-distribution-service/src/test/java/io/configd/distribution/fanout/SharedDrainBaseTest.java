@@ -252,6 +252,42 @@ class SharedDrainBaseTest {
     }
 
     /**
+     * W5-7 (owed bases) for the drain owner itself: while a shard's catch-up for the watch that positioned the drain
+     * is on its way (here its chunks wait on the transport), that watch's bookmark names no component for the shard,
+     * since the drained cursor is no position the watch holds yet; once the catch-up's END is on the wire it does.
+     */
+    @Test
+    void noBookmarkNamesTheDrainOwnersShardWhileItsCatchUpIsOnItsWay() {
+        setup(2, 64);
+        shards[1].put("/g1/b", "b1"); // shard 0 never written: TAIL at 0; shard 1 holds data: SNAPSHOT_FIRST
+        out.refuse(f -> f instanceof EdgeFrame.WatchSnapshotChunk);
+        feed(full(1, EdgeFrame.WATCH_FLAG_WITH_INITIAL_SNAPSHOT));
+        assertEquals(List.of(new EdgeFrame.ShardMode(0, 0L, EdgeFrame.Mode.TAIL),
+                new EdgeFrame.ShardMode(1, 1L, EdgeFrame.Mode.SNAPSHOT_FIRST)), createdOf(1).shards());
+        sweep(); // shard 1's catch-up begins and its chunk waits; shard 0 anchors its idle cadence
+        clock.advance(FanOutConfig.defaults().heartbeatMs() + 1);
+        sweep(); // shard 0's idle heartbeat: a bookmark goes out mid catch-up
+        List<EdgeFrame.WatchProgress> during = progressOf(1);
+        assertTrue(!during.isEmpty(), "precondition: a bookmark went out while the catch-up was on its way");
+        assertTrue(out.sentOfType(EdgeFrame.WatchSnapshotEnd.class).isEmpty(), "precondition: no END yet");
+        for (EdgeFrame.WatchProgress p : during) {
+            assertEquals(List.of(new WatchCursor.Component(0, 0L)), p.cursor().components(),
+                    "a bookmark named the shard whose catch-up its drain owner has not got yet: " + p.cursor());
+        }
+
+        out.refuse(null);
+        sweep(); // the catch-up finishes
+        assertEquals(Map.of(1, 1L), App.of(out.sent(), 1).baseSeqs);
+        int before = progressOf(1).size();
+        clock.advance(FanOutConfig.defaults().heartbeatMs() + 1);
+        sweep();
+        List<EdgeFrame.WatchProgress> after = progressOf(1);
+        assertTrue(after.size() > before, "precondition: a later bookmark");
+        assertEquals(List.of(new WatchCursor.Component(0, 0L), new WatchCursor.Component(1, 1L)),
+                after.get(after.size() - 1).cursor().components(), "after its END the shard is named again");
+    }
+
+    /**
      * W6-1 on a shared drain: a watch that joins while the shard's drain is mid catch-up (its demotion notice waits on
      * a full transport) would be acked TAIL at the shard's latest, yet the drain then jumps to the catch-up's
      * position and a commit in between goes only to the drain owner, inside its snapshot. The joiner is owed a base
