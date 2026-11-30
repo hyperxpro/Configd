@@ -124,6 +124,39 @@ class CatchUpAckDeadlineTest {
                 >= 2, "watch 2 was not sent its base again after the drain re-snapshotted");
     }
 
+    /**
+     * The same reset where no base follows the swallowed cutover: shard 1's catch-up was served to the drain owner (the
+     * whole store), never acknowledged, and re-sent at its deadline; the owner then leaves, and the only other watch is
+     * a key on shard 0, so the re-sent catch-up goes to no watch and no base of shard 1 is owed. The demotion set what
+     * counts as delivered back to the acknowledged position, so the old catch-up does not stay delivered past its
+     * deadline and the shard does not demote on every sweep.
+     */
+    @Test
+    void aCatchUpResentToNoWatchWithNoBaseOwedDoesNotDemoteAgain() {
+        Verify9Conn c = new Verify9Conn(2, 0L, FanOutConfig.defaults(), SlowConsumerPolicyConfig.defaults(),
+                t -> t.targetKind() == EdgeFrame.WATCH_TARGET_KEY ? new int[]{0} : new int[]{0, 1});
+        ConfigSnapshot s1 = c.stores.get(1);
+        c.stores.put(1, new ConfigSnapshot(s1.data().put("/b/g1",
+                new VersionedValue(bytes("x"), 9_000L, 0L)), 9_000L, 0L));
+        c.rings.get(1).startAfter(9_000L);
+        c.acking = false; // the catch-up is never acknowledged
+        c.create(1L, "", true);
+        c.createKey(2L, "/a/g0");
+        for (int i = 0; i < 50; i++) {
+            c.sweep(10);
+        }
+        assertTrue(c.basesFor(1L) >= 1, "precondition: the owner was served shard 1's catch-up");
+        c.sweep(FanOutConfig.defaults().catchUpAckDeadlineMs()); // past its deadline: demoted and owed again
+        assertEquals(1, c.demotionNotices(), "precondition: the unacknowledged catch-up was re-sent at its deadline");
+        c.cancel(1L); // the owner leaves before the re-sent catch-up is taken
+        for (int i = 0; i < 200; i++) {
+            c.sweep(10);
+        }
+        assertEquals(1, c.demotionNotices(), "a catch-up re-sent to no watch, with no base owed, left the old one "
+                + "counted as delivered past its deadline");
+        assertEquals(List.of(), c.teardowns);
+    }
+
     private FanOutSessionCore core(FanOutConfig config) {
         return new FanOutSessionCore(buffer, new SnapshotReplaySource(() -> store), out, config,
                 FanOutSessionMetrics.NOOP, clock);
