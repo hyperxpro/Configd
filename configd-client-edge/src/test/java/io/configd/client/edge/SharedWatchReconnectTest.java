@@ -140,4 +140,35 @@ class SharedWatchReconnectTest {
             assertEquals(2, got.size());
         }
     }
+
+    /**
+     * A commit for a shard whose base is owed is not handed over and moves no position: the application would hold it
+     * without the state it applies to, and the base, or the tail after it, carries it (W5-10, W8-6a).
+     */
+    @Test
+    void aCommitForAShardWhoseBaseIsOwedWaitsForTheBase() throws Exception {
+        try (Loopback loop = new Loopback()) {
+            WatchSession ws = new WatchSession(WatchTarget.prefix("/a/").with(WatchTarget.Flag.WITH_INITIAL_SNAPSHOT),
+                    SignedChainVerifier.trustUnverified(), Loopback.LIMITS, new InMemoryCursorStore(), null,
+                    Optional.empty());
+            long[] ids = {200};
+            ws.shareOn(err -> { }, id -> { }, () -> ++ids[0]);
+            List<WatchEvent> got = collect(ws);
+            Loopback.Link a = connect(loop, ws);
+            long w = a.next(EdgeFrame.WatchCreate.class).watchId();
+            ws.onFrame(a.conn, new EdgeFrame.WatchCreated(w, List.of(new EdgeFrame.ShardMode(0, 5,
+                    EdgeFrame.Mode.SNAPSHOT_FIRST))));
+            ws.onFrame(a.conn, event(w, 0, 6, "/a/j", "6"));
+            assertEquals(List.of(), got);
+            assertEquals(new WatchCursor(1L, List.of(new WatchCursor.Component(0, 0))), ws.cursorVector());
+            for (EdgeFrame f : StreamFixtures.watchSnapshotFrames(w, 0, 5, Map.of("/a/k", "5"), 64)) {
+                ws.onFrame(a.conn, f);
+            }
+            ws.onFrame(a.conn, event(w, 0, 6, "/a/j", "6"));
+            assertEquals(List.of("WatchEvent[gid=0, s=5, base, changes=1]", "WatchEvent[gid=0, s=6, changes=1]"),
+                    got.stream().map(WatchEvent::toString).toList());
+            assertEquals(Map.of("/a/k", "5", "/a/j", "6"), applyByShard(got));
+            assertEquals(new WatchCursor(1L, List.of(new WatchCursor.Component(0, 6))), ws.cursorVector());
+        }
+    }
 }

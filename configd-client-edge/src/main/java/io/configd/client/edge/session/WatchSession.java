@@ -718,6 +718,13 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
         if (we.s() <= known) {
             return; // at-least-once dedup by (gid, S)
         }
+        synchronized (deliverLock) {
+            if (owedGids.contains(we.gid())) {
+                // Before its owed base a shard has no position to apply a commit to, and none is lost by dropping
+                // it: the server tails the shard from the base's snapshot_seq once END is sent (W5-10, W8-6a).
+                return;
+            }
+        }
         cursor.put(we.gid(), we.s());
         long epoch = topologyEpoch;
         List<ConfigChange> changes = new ArrayList<>(we.changes().size());
@@ -892,23 +899,19 @@ public final class WatchSession implements SessionAwareHandler, Flow.Publisher<W
     }
 
     /**
-     * Under deliverLock. What may be published and persisted: the live cursor, or while a re-bootstrap is pending,
-     * what it owes. A shard whose base is still owed on this connection is at 0 there whatever the live cursor says,
-     * since the application holds nothing of it yet (W6-1), and a resume from 0 asks for its base again (W3-4a).
+     * What may be published and persisted: the live cursor, or while a re-bootstrap is pending, what it owes. A shard
+     * whose base is still owed on this connection stays at 0 in the live cursor until the base lands, since neither a
+     * bookmark nor a commit advances it before then (W6-1), and a resume from 0 asks for its base again (W3-4a).
      */
     private WatchCursor publishable() {
-        Map<Integer, Long> live = new java.util.HashMap<>(cursor);
-        for (Integer gid : owedGids) {
-            live.replace(gid, 0L);
-        }
         WatchCursor owed = owedFrom;
         if (owed == null) {
-            return sorted(live, topologyEpoch);
+            return buildCursor();
         }
         if (owed.topologyEpoch() != topologyEpoch) {
             return owed;
         }
-        Map<Integer, Long> merged = live;
+        Map<Integer, Long> merged = new java.util.HashMap<>(cursor);
         for (WatchCursor.Component c : owed.components()) {
             merged.merge(c.gid(), c.s(), Math::max);
         }
