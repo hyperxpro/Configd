@@ -296,6 +296,8 @@ final class FullChainWatch {
     private final SerialLane loop;
     private final SerialLane outbound;
     private final SerialLane persistence;
+    /** Sealed when the session closes: no store write starts after that (see {@link #sealPersistence}). */
+    private final PersistenceGate persistGate = new PersistenceGate();
     /** Runs every application callback, so an application call made from one ({@code onNext}) is on this lane. */
     private final SerialLane deliveryLane;
     private final WatchDelivery delivery;
@@ -1463,12 +1465,25 @@ final class FullChainWatch {
         }
     }
 
+    /**
+     * Stops every later store write and waits (bounded) for the one in flight. Called once the session has closed and
+     * {@link #awaitQuiescent} made durable what the application was handed, so no thread of this watch touches the
+     * cursor or epoch store after its session's close returns.
+     */
+    void sealPersistence() {
+        persistGate.seal(limits.handshakeTimeoutMs());
+    }
+
     /** Persistence lane: the cursor first, then the epochs it covers; the result comes back as an event. */
     private void write(PersistPoint p) {
         if (p.mode() == WriteMode.HOLD) {
             unwritten = unwritten.merge(p.epochs());
             return;
         }
+        persistGate.run(() -> writeNow(p));
+    }
+
+    private void writeNow(PersistPoint p) {
         SignedChainVerifier.EpochCheckpoint pending = unwritten.merge(p.epochs());
         UnavailableException failure = null;
         if (p.mode() == WriteMode.SAVE) {

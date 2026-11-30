@@ -93,6 +93,11 @@ public final class Watch implements Flow.Publisher<WatchEvent>, AutoCloseable {
         close();
     }
 
+    /**
+     * Ends this watch. Once it returns, no thread of the watch writes its cursor or epoch store again: a write not
+     * yet started never runs, and one in flight is waited for up to a bound of a few handshake timeouts, so a
+     * persistence directory can be removed right after (see {@link ConfigdEdgeClient#close()}).
+     */
     @Override
     public void close() {
         session.close();
