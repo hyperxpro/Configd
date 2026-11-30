@@ -30,7 +30,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * caught up. The properties checked: the client never gives up; it backs off (twenty connections back to back take
  * milliseconds, so the refusals taking a second or more shows a real delay); and the delay stays bounded by the
  * policy's maximum (an exponential delay that kept doubling past it would leave gaps of minutes). The time bounds are
- * loose on purpose: a loaded machine only slows connections, and neither bound is close to the expected time.
+ * loose on purpose: a loaded machine only slows connections, and neither bound is close to the expected time. They
+ * do not show that the delay grows (a delay stuck at its first step can pass them on a loaded machine): that is
+ * {@code Verify9LaggingBackoffGrowthTest}, and the count's reset is {@code LaggingRefusalCountTest}.
  */
 @Timeout(300)
 class LaggingReplicaBackoffTest {

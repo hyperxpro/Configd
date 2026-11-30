@@ -229,7 +229,9 @@ while the driver was away. A driver therefore keeps the two apart itself:
   they are stable would end the watch after seconds of lag. Each attempt costs the lagging node a snapshot
   transfer, so the driver backs off up to its regular maximum delay, with jitter: the reference driver doubles the
   delay per consecutive refusal up to its retry policy's maximum (30 s by default), applies full jitter, and moves
-  to the next endpoint each time. A `full_chain_verify` driver does this under W8-4a rule 10 and W8-4b.
+  to the next endpoint each time. Refusals stay consecutive however long each refused connection lived (a large base
+  takes seconds to arrive); only a connection that stayed up and was not refused starts the count again. A
+  `full_chain_verify` driver does this under W8-4a rule 10 and W8-4b.
   A trusted-edge driver that resumes a position with `with_initial_snapshot` (an explicit resume, or a restart from a
   persisted cursor) owes each `SNAPSHOT_FIRST` shard its base and holds the shard's events until it lands, so it
   refuses a base below the resumed position the same way, rather than ignore it and leave the shard waiting for a

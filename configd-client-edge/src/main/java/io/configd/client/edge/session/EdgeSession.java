@@ -57,8 +57,8 @@ public final class EdgeSession implements AutoCloseable {
     private final AtomicInteger rapidFailures = new AtomicInteger();
     // Consecutive QUARANTINED refusals: they grow the backoff, but never spend the budgets above (see handleTerminal).
     private final AtomicInteger quarantineRefusals = new AtomicInteger();
-    // Consecutive connections refused for a serving node behind what the client holds; reset by a stable connection.
-    // Like QUARANTINED refusals they grow the backoff and never spend the budgets above.
+    // Consecutive connections refused for a serving node behind what the client holds; reset by a stable connection
+    // that was not refused. Like QUARANTINED refusals they grow the backoff and never spend the budgets above.
     private final AtomicInteger laggingRefusals = new AtomicInteger();
     private final CompletableFuture<Void> terminal = new CompletableFuture<>();
 
@@ -260,9 +260,6 @@ public final class EdgeSession implements AutoCloseable {
             lc.cancel();
         }
         boolean stable = System.nanoTime() - connectedAtNanos >= TimeUnit.MILLISECONDS.toNanos(MIN_STABLE_MILLIS);
-        if (stable) {
-            laggingRefusals.set(0);
-        }
         if (lagging) {
             // The node is honest and catching up, and the client must not take its older state (RFC 02 W3-4a, W8-4b,
             // RFC 06 F10-1f), so it retries until one has caught up, each time at the next endpoint. A refused
@@ -270,6 +267,8 @@ public final class EdgeSession implements AutoCloseable {
             // delay is the policy's ordinary exponential backoff, jittered, up to its maximum: each attempt costs the
             // lagging node a snapshot transfer, so a fleet of clients must not retry it any faster than that. A
             // full_chain_verify watch that gets no base in time is ended by its staleness bound instead.
+            // The refused connection's own lifetime proves nothing (a large base takes seconds to arrive), so only
+            // a stable connection that was not refused resets the count.
             // The count stops at 62, where the delay has long been the policy's maximum, so it never overflows.
             int refusal = laggingRefusals.updateAndGet(n -> Math.min(n + 1, 62));
             scheduleAttempt(config.retryPolicy().backoff(refusal).toMillis());
@@ -292,6 +291,7 @@ public final class EdgeSession implements AutoCloseable {
             // failures until the client gives up — closing the unbounded-reconnect hot-loop.
             if (stable) {
                 rapidFailures.set(0);
+                laggingRefusals.set(0);
             } else if (rapidFailures.incrementAndGet() > config.retryPolicy().maxAttempts()) {
                 terminal.completeExceptionally(new UnavailableException(
                         "edge reconnect gave up: too many connections dropped before reaching stability ("
