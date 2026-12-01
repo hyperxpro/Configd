@@ -80,8 +80,9 @@ import java.util.Objects;
  *
  * <h2>{@link #tick(long)}</h2>
  * Periodic {@code CURSOR_ACK} if the cursor advanced since the last ack; staleness state is
- * available via {@link #stalenessState()}; when no frame of any type has arrived for longer than
- * {@code silenceFactor x heartbeatMs} a {@link ConnectionDirective.ReconnectNextEndpoint}
+ * available via {@link #stalenessState()}; when nothing has arrived for longer than
+ * {@code silenceFactor x heartbeatMs}, neither a frame of any type nor any bytes of one
+ * ({@link #onInboundBytes}), a {@link ConnectionDirective.ReconnectNextEndpoint}
  * is queued carrying the resume cursor (the shell/sim reconnects to the next endpoint).
  */
 public final class EdgeClientCore {
@@ -192,8 +193,10 @@ public final class EdgeClientCore {
     /** Cursor lag from the most recent heartbeat ({@code latestSeq - cursor}, clamped >= 0). */
     private long cursorLag;
 
-    /** Wall time (injected clock) of the last frame received on this connection, -1 until the first. */
-    private long lastFrameAtMillis = -1L;
+    /**
+     * Wall time (injected clock) of the last frame, or bytes of one, received on this connection; -1 until the first.
+     */
+    private long lastInboundAtMillis = -1L;
 
     /** The topology epoch {@link #cursor} belongs to (RFC 06 F5-3), named in every {@code SUBSCRIBE}. */
     private volatile long topologyEpoch = WatchCursor.INITIAL_TOPOLOGY_EPOCH;
@@ -386,6 +389,20 @@ public final class EdgeClientCore {
     }
 
     /**
+     * Bytes of a frame have arrived, though the frame is not whole yet: the server is alive, and the
+     * server-silence window restarts as it does on a frame. A large frame (a 1 MiB snapshot chunk) takes
+     * longer than the window to arrive on a slow link, so a shell that reads the socket below its frame
+     * decoder reports its reads here; one that cannot see partial frames never calls it.
+     *
+     * @param nowMillis the current wall time on the injected clock
+     */
+    public void onInboundBytes(long nowMillis) {
+        if (!terminal) {
+            lastInboundAtMillis = nowMillis;
+        }
+    }
+
+    /**
          * Handles one inbound {@link EdgeFrame} (server to edge). The single entry point for all
          * protocol effects; the shell/sim decodes the wire and calls this. Edge-to-server frames
          * ({@code SUBSCRIBE}, {@code CURSOR_ACK}) are never passed here.
@@ -397,7 +414,7 @@ public final class EdgeClientCore {
             // Applying anything further could mask the wedge the terminal directive reports.
             return;
         }
-        lastFrameAtMillis = clock.currentTimeMillis();
+        lastInboundAtMillis = clock.currentTimeMillis();
         switch (frame) {
             case EdgeFrame.SubscribeOk ok -> onSubscribeOk(ok);
             case EdgeFrame.Notify n -> onNotify(n);
@@ -720,8 +737,8 @@ public final class EdgeClientCore {
 
     /**
      * Periodic maintenance: re-ack the cursor if it advanced since the last ack, and emit a
-     * reconnect directive if the server has gone silent (no frame of any type for
-     * {@code silenceFactor x heartbeatMs}). Staleness state is computed lazily on read
+     * reconnect directive if the server has gone silent (no frame of any type, and no bytes of one,
+     * for {@code silenceFactor x heartbeatMs}). Staleness state is computed lazily on read
      * ({@link #stalenessState()} / {@link #stalenessMs()}) against the injected clock, so
      * {@code tick} need not recompute it.
      *
@@ -741,9 +758,9 @@ public final class EdgeClientCore {
         // Server-silence reconnect. Every frame proves the server alive, not only HEARTBEAT: the
         // server sends a HEARTBEAT only when the session has sent nothing else for heartbeatMs, so
         // a NOTIFY stream under sustained writes carries none (RFC 06 F6-8). Armed by the
-        // connection's first frame; before it, connecting is the shell's concern.
-        if (!reconnectPending && lastFrameAtMillis >= 0) {
-            long silentFor = nowMillis - lastFrameAtMillis;
+        // connection's first inbound bytes; before them, connecting is the shell's concern.
+        if (!reconnectPending && lastInboundAtMillis >= 0) {
+            long silentFor = nowMillis - lastInboundAtMillis;
             if (silentFor > silenceFactor * heartbeatMs) {
                 queueReconnect(cursor, "server-silence:" + silentFor + "ms");
             }
@@ -801,7 +818,7 @@ public final class EdgeClientCore {
      */
     public void onReconnected() {
         reconnectPending = false;
-        lastFrameAtMillis = -1L; // fresh connection: the silence window restarts at its first frame
+        lastInboundAtMillis = -1L; // fresh connection: the silence window restarts at its first frame
         // A snapshot owed by the PREVIOUS session died with it; the new session decides anew.
         snapshotExpected = false;
         // Re-baseline the DISCONNECTED entry detector to the state at reconnect, so an

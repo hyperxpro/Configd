@@ -14,7 +14,9 @@ import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
 import java.io.DataInputStream;
 import java.io.EOFException;
+import java.io.FilterInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
@@ -24,6 +26,7 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -236,6 +239,7 @@ public final class EdgeStreamClient implements AutoCloseable {
     private boolean runConnection(Connection conn) {
         boolean sawInbound = false;
         long lastInboundAt = clock.currentTimeMillis();
+        long bytesSeen = 0L;
         while (running.get() && conn.alive.get()) {
             Object first;
             try {
@@ -256,6 +260,14 @@ public final class EdgeStreamClient implements AutoCloseable {
             }
 
             long now = clock.currentTimeMillis();
+            // Bytes of a frame still arriving prove the server alive as a whole frame does: on a slow link a 1 MiB
+            // snapshot chunk takes longer than the silence window, and counting only whole frames would abandon it.
+            long read = conn.bytesRead.get();
+            if (read != bytesSeen) {
+                bytesSeen = read;
+                lastInboundAt = now;
+                core.onInboundBytes(now);
+            }
             core.tick(now);
             metrics.syncFromCore(core, rebootstrapHook);
             maybeProactiveRefresh(conn, now);
@@ -485,6 +497,44 @@ public final class EdgeStreamClient implements AutoCloseable {
         }
     }
 
+    /** Counts the bytes read through it, as the socket returns them. */
+    private static final class CountingInputStream extends FilterInputStream {
+
+        private final AtomicLong count;
+
+        CountingInputStream(InputStream in, AtomicLong count) {
+            super(in);
+            this.count = count;
+        }
+
+        @Override
+        public int read() throws IOException {
+            int b = super.read();
+            if (b >= 0) {
+                count.incrementAndGet();
+            }
+            return b;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            int n = super.read(b, off, len);
+            if (n > 0) {
+                count.addAndGet(n);
+            }
+            return n;
+        }
+
+        @Override
+        public long skip(long n) throws IOException {
+            long skipped = super.skip(n);
+            if (skipped > 0) {
+                count.addAndGet(skipped);
+            }
+            return skipped;
+        }
+    }
+
     // ---- One live connection: reader + writer virtual threads, bounded queues ----
 
     private final class Connection {
@@ -493,6 +543,8 @@ public final class EdgeStreamClient implements AutoCloseable {
         final ArrayBlockingQueue<Object> inbound = new ArrayBlockingQueue<>(INBOUND_QUEUE_FRAMES);
         final ArrayBlockingQueue<byte[]> outbound = new ArrayBlockingQueue<>(OUTBOUND_QUEUE_FRAMES);
         final AtomicBoolean alive = new AtomicBoolean(true);
+        /** Every byte the reader has taken from the socket, whole frames or not. */
+        final AtomicLong bytesRead = new AtomicLong();
         private Thread reader;
         private Thread writer;
 
@@ -533,7 +585,7 @@ public final class EdgeStreamClient implements AutoCloseable {
 
         private void readerLoop() {
             try {
-                DataInputStream in = new DataInputStream(socket.getInputStream());
+                DataInputStream in = new DataInputStream(new CountingInputStream(socket.getInputStream(), bytesRead));
                 while (alive.get()) {
                     EdgeFrame frame = readFrame(in);
                     if (frame == null) {
