@@ -239,7 +239,7 @@ public final class EdgeStreamClient implements AutoCloseable {
     private boolean runConnection(Connection conn) {
         boolean sawInbound = false;
         long lastInboundAt = clock.currentTimeMillis();
-        long bytesSeen = 0L;
+        long bytesSeen = conn.bytesRead.get(); // the TLS handshake's bytes predate this connection's window
         while (running.get() && conn.alive.get()) {
             Object first;
             try {
@@ -400,7 +400,8 @@ public final class EdgeStreamClient implements AutoCloseable {
 
     private Connection openAndSubscribe(InetSocketAddress endpoint, boolean failedOver)
             throws IOException {
-        Socket socket = createClientSocket(endpoint);
+        AtomicLong bytesRead = new AtomicLong();
+        Socket socket = createClientSocket(endpoint, bytesRead);
         boolean ok = false;
         try {
             // SUBSCRIBE is the first frame on the wire, written synchronously before the
@@ -428,7 +429,7 @@ public final class EdgeStreamClient implements AutoCloseable {
             out.write(EdgeFrameCodec.encode(subscribe, wireVersion));
             out.flush();
 
-            Connection conn = new Connection(socket);
+            Connection conn = new Connection(socket, bytesRead);
             conn.startThreads();
             ok = true;
             return conn;
@@ -441,50 +442,66 @@ public final class EdgeStreamClient implements AutoCloseable {
 
     /**
      * Bounded client connect (+ bounded mTLS handshake with HTTPS endpoint identification),
-     * mirroring {@code TcpRaftTransport.createClientSocket}.
+     * mirroring {@code TcpRaftTransport.createClientSocket}. Every byte read off the wire is added to
+     * {@code bytesRead}: over mTLS the TLS socket is layered over a plain one that counts, because the TLS socket
+     * itself hands up nothing until a whole record (up to 16 KiB) has arrived, which on a slow link takes longer than
+     * the read-idle deadline although bytes arrive throughout (RFC 06 F6-8).
      */
-    private Socket createClientSocket(InetSocketAddress endpoint) throws IOException {
+    private Socket createClientSocket(InetSocketAddress endpoint, AtomicLong bytesRead) throws IOException {
         String host = endpoint.getHostString();
         int port = endpoint.getPort();
-        if (tlsManager != null) {
-            SSLSocketFactory factory = tlsManager.currentContext().getSocketFactory();
-            SSLSocket socket = (SSLSocket) factory.createSocket();
-            boolean ok = false;
-            try {
-                socket.connect(new InetSocketAddress(host, port), CONNECT_TIMEOUT_MS);
-                TlsConfig tlsConfig = tlsManager.config();
-                if (tlsConfig != null) {
-                    if (!tlsConfig.protocols().isEmpty()) {
-                        socket.setEnabledProtocols(tlsConfig.protocols().toArray(String[]::new));
-                    }
-                    if (!tlsConfig.ciphers().isEmpty()) {
-                        socket.setEnabledCipherSuites(tlsConfig.ciphers().toArray(String[]::new));
-                    }
-                }
-                SSLParameters params = socket.getSSLParameters();
-                params.setEndpointIdentificationAlgorithm("HTTPS");
-                socket.setSSLParameters(params);
-                socket.setSoTimeout(HANDSHAKE_TIMEOUT_MS);
-                socket.startHandshake();
-                socket.setSoTimeout(0);
-                ok = true;
-                return socket;
-            } finally {
-                if (!ok) {
-                    closeQuietly(socket);
-                }
-            }
-        }
-        Socket socket = new Socket();
+        Socket socket = new CountingSocket(bytesRead);
         boolean ok = false;
         try {
             socket.connect(new InetSocketAddress(host, port), CONNECT_TIMEOUT_MS);
+            if (tlsManager != null) {
+                SSLSocketFactory factory = tlsManager.currentContext().getSocketFactory();
+                SSLSocket ssl = (SSLSocket) factory.createSocket(socket, host, port, true);
+                socket = ssl;
+                TlsConfig tlsConfig = tlsManager.config();
+                if (tlsConfig != null) {
+                    if (!tlsConfig.protocols().isEmpty()) {
+                        ssl.setEnabledProtocols(tlsConfig.protocols().toArray(String[]::new));
+                    }
+                    if (!tlsConfig.ciphers().isEmpty()) {
+                        ssl.setEnabledCipherSuites(tlsConfig.ciphers().toArray(String[]::new));
+                    }
+                }
+                SSLParameters params = ssl.getSSLParameters();
+                params.setEndpointIdentificationAlgorithm("HTTPS");
+                ssl.setSSLParameters(params);
+                ssl.setSoTimeout(HANDSHAKE_TIMEOUT_MS);
+                ssl.startHandshake();
+                ssl.setSoTimeout(0);
+            }
             ok = true;
             return socket;
         } finally {
             if (!ok) {
                 closeQuietly(socket);
             }
+        }
+    }
+
+    /**
+     * A plain socket whose input stream counts what it reads. A TLS socket layered over it reads its records through
+     * {@link #getInputStream()}, so the count moves with the ciphertext as it arrives.
+     */
+    private static final class CountingSocket extends Socket {
+
+        private final AtomicLong bytesRead;
+        private InputStream counted;
+
+        CountingSocket(AtomicLong bytesRead) {
+            this.bytesRead = bytesRead;
+        }
+
+        @Override
+        public synchronized InputStream getInputStream() throws IOException {
+            if (counted == null) {
+                counted = new CountingInputStream(super.getInputStream(), bytesRead);
+            }
+            return counted;
         }
     }
 
@@ -543,13 +560,14 @@ public final class EdgeStreamClient implements AutoCloseable {
         final ArrayBlockingQueue<Object> inbound = new ArrayBlockingQueue<>(INBOUND_QUEUE_FRAMES);
         final ArrayBlockingQueue<byte[]> outbound = new ArrayBlockingQueue<>(OUTBOUND_QUEUE_FRAMES);
         final AtomicBoolean alive = new AtomicBoolean(true);
-        /** Every byte the reader has taken from the socket, whole frames or not. */
-        final AtomicLong bytesRead = new AtomicLong();
+        /** Every byte read off the wire, whole frames or not, TLS records whole or not. */
+        final AtomicLong bytesRead;
         private Thread reader;
         private Thread writer;
 
-        Connection(Socket socket) {
+        Connection(Socket socket, AtomicLong bytesRead) {
             this.socket = socket;
+            this.bytesRead = bytesRead;
         }
 
         void startThreads() {
@@ -585,7 +603,7 @@ public final class EdgeStreamClient implements AutoCloseable {
 
         private void readerLoop() {
             try {
-                DataInputStream in = new DataInputStream(new CountingInputStream(socket.getInputStream(), bytesRead));
+                DataInputStream in = new DataInputStream(socket.getInputStream());
                 while (alive.get()) {
                     EdgeFrame frame = readFrame(in);
                     if (frame == null) {

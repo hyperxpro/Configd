@@ -15,7 +15,6 @@ import io.configd.transport.TlsManager;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -54,7 +53,6 @@ import static org.junit.jupiter.api.Assertions.fail;
  * a proxy that paces server-to-client bytes at 5 KB/s in 250-byte pieces. Over plaintext (the control) the edge applies
  * it; over mTLS it must too: the bytes arrive at the same pace.
  */
-@Tag("verify11-finding")
 @Timeout(90)
 class Verify11EdgeTlsSlowLinkFindingTest {
 

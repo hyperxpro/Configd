@@ -482,7 +482,10 @@ still arriving count: a 1 MiB snapshot chunk takes longer than a deadline of a f
 re-subscribe and be sent it again. Every frame proves the server alive, not only `HEARTBEAT`: the server sends a `HEARTBEAT` only when the session has
 sent no other frame for `heartbeatMs` (`edge.fanout.heartbeatMs`, default 250 ms), so a session that streams
 `NOTIFY` frames under sustained writes sends none, and a driver that timed `HEARTBEAT` frames alone would declare a
-healthy server dead and reconnect. The deadline **SHOULD** span several heartbeat intervals; the reference edge
+healthy server dead and reconnect. Over TLS the bytes that count are those arriving on the connection, below the
+TLS layer: a TLS implementation hands up nothing until a whole record (up to 16 KiB) has arrived, which below about
+8 KB/s takes longer than a 2 s deadline, so a driver that counted decrypted bytes would abandon a transfer whose
+records arrive without pause. The deadline **SHOULD** span several heartbeat intervals; the reference edge
 node's is `edge.heartbeat.silenceFactor` intervals (default 8, so 2 s) since it last read any bytes. On an
 unfiltered session `latestSeq` is the buffer tip (the staleness clock); a driver **MUST NOT** advance its applied
 cursor from it (the tip may include commits it has not received). A `HEARTBEAT` the server's outbound queue has no room
@@ -1003,9 +1006,10 @@ F6-1…F6-9; a watch driver additionally needs §02 + F7.
       `DEMOTED_TO_CATCHUP` is a non-fatal mode to handle, not a close; continued lag ⇒ `QUARANTINED` with an
       identity cooldown to honor before reconnecting, retried at your backoff until it ends, never given up on
       (F10-3, F10-4).
-- [ ] Time liveness on **every** server byte, not on `HEARTBEAT` alone or on whole frames: a session that streams
-      `NOTIFY` sends no `HEARTBEAT`, and a large frame on a slow link takes longer than the deadline to arrive;
-      reconnect only after a read-idle deadline of several heartbeat intervals with no bytes at all (F6-8).
+- [ ] Time liveness on **every** server byte, not on `HEARTBEAT` alone, on whole frames or on whole TLS records: a
+      session that streams `NOTIFY` sends no `HEARTBEAT`, and a large frame (or, over TLS, a record) on a slow link
+      takes longer than the deadline to arrive; reconnect only after a read-idle deadline of several heartbeat
+      intervals with no bytes at all (F6-8).
 - [ ] Hand **every applied hydration snapshot** to the application as a **replacement** of the subscription's
       state, with an explicit signal, even an empty one (F6-6b).
 - [ ] A view that is not persisted re-hydrates from **cursor 0** after a restart; the persisted cursor is a
