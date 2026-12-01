@@ -902,6 +902,12 @@ progress is **demoted** (`DEMOTED_TO_CATCHUP`, §07 — a non-fatal switch to ca
 draining are therefore **liveness-critical**, not optional "progress." A driver that consumes but never acks
 (or reads too slowly) will be demoted and ultimately quarantined.
 
+A teardown does not wait on the client. The server's farewell `ERROR_CLOSE` follows the frames already queued for
+the client, so it is best-effort: a reference server that has not written it within 2 s
+(`FanOutServer.BYE_WRITE_TIMEOUT_MS`) resets the connection, which releases the frames queued for it and its session
+slot. A driver that is not reading therefore gets a reset with no `ERROR_CLOSE`, a bare fatal close (§07 E3-4); one
+that reads promptly gets the framed code.
+
 **F10-4 (quarantine is identity-stateful across reconnects).** Quarantine is keyed to the **certificate
 identity (DN)** and persists **across** connections: a reconnect by a quarantined identity is **refused** with
 `QUARANTINED`. The terminal message MAY carry a human-readable remaining cooldown, but that text is **advisory

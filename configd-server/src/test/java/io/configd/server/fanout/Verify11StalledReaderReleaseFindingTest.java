@@ -18,7 +18,6 @@ import io.configd.transport.TlsManager;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -60,7 +59,6 @@ import static org.junit.jupiter.api.Assertions.fail;
  * record lock; {@code SSLSocket.close()} without SO_LINGER waits for that lock, so the session thread blocks in
  * teardown for good.
  */
-@Tag("verify11-finding")
 @Timeout(value = 120, unit = TimeUnit.SECONDS)
 class Verify11StalledReaderReleaseFindingTest {
 
