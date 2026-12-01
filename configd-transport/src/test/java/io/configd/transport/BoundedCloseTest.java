@@ -79,13 +79,32 @@ class BoundedCloseTest {
         }
     }
 
+    /**
+     * Bounded, unlike the class timeout, which JUnit does not apply to lifecycle methods: these resets are the code
+     * under test, so each runs on a thread of its own and is waited for a bounded time, and a broken one fails the run
+     * rather than holding it.
+     */
     @AfterEach
-    void stop() throws IOException {
+    @Timeout(value = 30, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void stop() throws Exception {
+        List<Thread> resets = new ArrayList<>();
         for (Socket s : sockets) {
-            BoundedClose.reset(s);
+            try {
+                s.setSoTimeout(0); // else an SSLSocket close waits up to SO_TIMEOUT for a byte from a silent peer
+            } catch (IOException alreadyClosed) {
+                // nothing to wait for
+            }
+            resets.add(Thread.ofPlatform().daemon().start(() -> BoundedClose.reset(s)));
+        }
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        for (Thread t : resets) {
+            t.join(Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())));
         }
         if (listener != null) {
             listener.close();
+        }
+        for (Thread t : resets) {
+            assertTrue(!t.isAlive(), "BoundedClose.reset did not return within 10 s");
         }
     }
 

@@ -114,10 +114,14 @@ class Verify12TeardownLeakPropertyTest {
     }
 
     @AfterEach
-    void stop() {
+    void stop() throws InterruptedException {
         closeClients();
         if (server != null) {
-            server.close();
+            // On a thread of its own and waited for a bounded time: close() is under test here, and one that hangs
+            // must fail the run rather than hold it.
+            Thread closer = Thread.ofPlatform().daemon().start(server::close);
+            closer.join(10_000);
+            assertTrue(!closer.isAlive(), "server.close() did not return within 10 s");
         }
     }
 
