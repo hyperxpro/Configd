@@ -18,6 +18,7 @@ import io.configd.distribution.wire.EdgeFrame;
 import io.configd.distribution.wire.EdgeFrameCodec;
 import io.configd.distribution.wire.ErrorCode;
 import io.configd.distribution.wire.WatchCursor;
+import io.configd.transport.BoundedClose;
 import io.configd.transport.TlsConfig;
 import io.configd.transport.TlsManager;
 
@@ -304,10 +305,10 @@ public final class FanOutServer implements FanOutEndpoint {
         // shutdown one bound rather than one each.
         Map<Socket, Thread> closing = new java.util.HashMap<>();
         for (Socket s : liveSockets) {
-            closing.put(s, startClose(s));
+            closing.put(s, BoundedClose.startClose(s));
         }
         long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(BYE_WRITE_TIMEOUT_MS);
-        closing.forEach((s, closer) -> awaitClosedOrReset(s, closer, deadlineNanos));
+        closing.forEach((s, closer) -> BoundedClose.awaitClosedOrReset(s, closer, deadlineNanos));
         executor.shutdownNow();
         if (authExpiryScheduler != null) {
             authExpiryScheduler.shutdownNow();
@@ -473,60 +474,6 @@ public final class FanOutServer implements FanOutEndpoint {
             } catch (Exception ignored) {
             }
         }
-    }
-
-    /**
-     * Closes {@code socket} gracefully, with a TLS close_notify first, unless that has not finished within
-     * {@code graceMs}; then resets it.
-     */
-    private static void closeWithin(Socket socket, long graceMs) {
-        awaitClosedOrReset(socket, startClose(socket),
-                System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(graceMs));
-    }
-
-    /**
-     * Starts a graceful close and returns the thread running it, or null once a plain socket is closed: its close
-     * never waits. An {@code SSLSocket}'s does: it takes the TLS record lock to send close_notify, and a writer blocked
-     * on a peer that reads nothing holds that lock for as long as the peer reads nothing.
-     */
-    private static Thread startClose(Socket socket) {
-        if (!(socket instanceof SSLSocket)) {
-            closeQuietly(socket);
-            return null;
-        }
-        return Thread.ofVirtual().name("edge-close").start(() -> closeQuietly(socket));
-    }
-
-    private static void awaitClosedOrReset(Socket socket, Thread closer, long deadlineNanos) {
-        if (closer == null) {
-            return;
-        }
-        try {
-            long leftNanos = deadlineNanos - System.nanoTime();
-            if (leftNanos > 0) {
-                closer.join(java.time.Duration.ofNanos(leftNanos));
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-        if (closer.isAlive()) {
-            resetQuietly(socket);
-        }
-    }
-
-    /**
-     * Closes {@code socket} with SO_LINGER 0: a TCP reset that drops what the peer has not read. With SO_LINGER set,
-     * {@code SSLSocket.close()} waits for the TLS record lock no longer than the linger time and then closes the socket
-     * under it, which fails a write blocked on a peer that reads nothing and so releases the lock; without it, the
-     * close waits for that write to finish.
-     */
-    private static void resetQuietly(Socket socket) {
-        try {
-            socket.setSoLinger(true, 0);
-        } catch (IOException ignored) {
-            // already closed
-        }
-        closeQuietly(socket);
     }
 
     
@@ -1007,7 +954,7 @@ public final class FanOutServer implements FanOutEndpoint {
                 // there this thread can only be the writer, which ends with the connection alive when a write failed.
                 ScheduledFuture<?> writeWatchdog = (authExpiryScheduler != null)
                         ? authExpiryScheduler.schedule(
-                                () -> resetQuietly(socket), BYE_WRITE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                                () -> BoundedClose.reset(socket), BYE_WRITE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
                         : null;
                 try {
                     writeQuietly(encodeBye(code, message));
@@ -1019,10 +966,10 @@ public final class FanOutServer implements FanOutEndpoint {
             }
             outbound.offer(POISON); // unblock a writer that has not reached its loop yet
             if (writerStuck) {
-                resetQuietly(socket);
+                BoundedClose.reset(socket);
             } else {
                 // Nothing is writing now, but over TLS the close_notify can still wait on a full send buffer.
-                closeWithin(socket, BYE_WRITE_TIMEOUT_MS);
+                BoundedClose.closeWithin(socket, BYE_WRITE_TIMEOUT_MS);
             }
             metrics.onSessionClosed(metricReason);
             if (connectedCounted) {
