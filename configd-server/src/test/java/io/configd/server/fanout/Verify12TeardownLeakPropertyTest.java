@@ -81,8 +81,6 @@ class Verify12TeardownLeakPropertyTest {
 
     private FanOutEndpoint server;
     private final List<Socket> clients = new ArrayList<>();
-    /** Positive control for the thread census: the most teardown-family threads seen while clients were live. */
-    private int livePeak;
 
     @BeforeAll
     static void fixture() throws Exception {
@@ -145,10 +143,11 @@ class Verify12TeardownLeakPropertyTest {
         settle(transport);
         long fdBase = openFds();
         int threadsBase = teardownThreads();
+        assertCensusSeesATeardownThread(threadsBase);
         List<String> trace = new ArrayList<>();
         for (int w = 0; w < waves; w++) {
             id = wave(port, tls, perWave, id, quarantines);
-            trace.add("wave " + (w + 1) + ": fds " + openFds() + ", teardown threads " + teardownThreads());
+            trace.add("wave " + (w + 1) + ": fds " + openFds());
         }
         settle(transport);
         long fdAfter = openFds();
@@ -158,12 +157,8 @@ class Verify12TeardownLeakPropertyTest {
                 + threadsAfter + "; " + trace;
         long writtenAfter = server instanceof NettyFanOutServer ns ? ns.bytesWrittenToClients()
                 : ((FanOutServer) server).bytesWrittenToClients();
-        detail += "; live-census peak " + livePeak + ", bytesWrittenToClients after " + writtenAfter;
+        detail += "; bytesWrittenToClients after " + writtenAfter;
         System.out.println("V12-leak " + detail);
-        if ("JDK".equals(transport)) {
-            assertTrue(livePeak >= perWave, "positive control: the census sees the JDK writer/session threads of "
-                    + "live connections: " + detail);
-        }
         assertEquals(0L, writtenAfter, "a closed connection is still counted by bytesWrittenToClients(), so the "
                 + "server still holds it: " + detail);
         assertTrue(fdAfter <= fdBase + 4, "open descriptors grew: " + detail);
@@ -223,7 +218,6 @@ class Verify12TeardownLeakPropertyTest {
         }
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
         while (quarantines.get() < before + perWave && System.nanoTime() < deadline) {
-            livePeak = Math.max(livePeak, teardownThreads());
             Thread.sleep(20);
         }
         assertTrue(quarantines.get() >= before + perWave, "precondition: the wave's " + perWave
@@ -281,6 +275,34 @@ class Verify12TeardownLeakPropertyTest {
     private static long openFds() throws IOException {
         try (var fds = Files.list(Path.of("/proc/self/fd"))) {
             return fds.count();
+        }
+    }
+
+    /**
+     * Positive control for the census: a parked virtual thread named like the teardown machinery's is counted.
+     * Deterministic, unlike sampling live connections, and taken from an idle server: the census is a thread dump,
+     * and on JDK 25.0.5 a dump that snapshots a virtual thread while it mounts or unmounts can crash the VM (SIGSEGV
+     * in GetThreadSnapshotClosure), so it is only ever taken while the server under test is quiet.
+     */
+    private static void assertCensusSeesATeardownThread(int base) throws Exception {
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        Thread probe = Thread.ofVirtual().name("socket-close").start(() -> {
+            try {
+                release.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        try {
+            while (probe.getState() != Thread.State.WAITING) {
+                Thread.sleep(5);
+            }
+            int seen = teardownThreads();
+            assertTrue(seen >= base + 1, "positive control: the census counts a parked socket-close thread ("
+                    + base + " -> " + seen + ")");
+        } finally {
+            release.countDown();
+            probe.join(10_000);
         }
     }
 
