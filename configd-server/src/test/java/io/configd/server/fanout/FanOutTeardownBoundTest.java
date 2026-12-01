@@ -175,11 +175,13 @@ class FanOutTeardownBoundTest {
         SlowConsumerPolicyConfig policy = new SlowConsumerPolicyConfig(
                 500L, 1, 10, 60_000L, 600_000L, 3, 3_600_000L, 3_600_000L, 4_096);
         SlowConsumerGovernor governor = new SlowConsumerGovernor(policy, quiet(quarantines));
-        long baseline = pooledActiveAllocations();
+        PooledByteBufAllocator pool = uncachedPool();
         NettyFanOutServer netty = (NettyFanOutServer) newServer("NETTY", tls, governor,
                 FanOutServer.DEFAULT_TRANSPORT_QUEUE_FRAMES, 128);
+        netty.useAllocator(pool);
         server = netty;
         netty.start();
+        long baseline = activeAllocations(pool);
         Socket stalled = open(netty.localPort(), tls);
         stalled.getOutputStream().write(EdgeFrameCodec.encode(
                 new EdgeFrame.Subscribe(true, List.of(), 0L, -1L, "edge-teardown")));
@@ -188,12 +190,13 @@ class FanOutTeardownBoundTest {
         long peak = baseline;
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
         while (quarantines.get() == 0 && System.nanoTime() < deadline) {
-            peak = Math.max(peak, pooledActiveAllocations());
+            peak = Math.max(peak, activeAllocations(pool));
             Thread.sleep(20);
         }
         assertTrue(quarantines.get() > 0, "precondition: the stall rule quarantined the client that reads nothing");
         long held = peak - baseline;
-        assertTrue(held >= 32, "precondition: the queued frames hold pooled buffers (" + held + " allocations)");
+        // How many frames are queued by the time the stall rule fires depends on scheduling; the pool counts them exactly.
+        assertTrue(held > 0, "precondition: the queued frames hold pooled buffers (" + held + " allocations)");
 
         deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(FanOutServer.BYE_WRITE_TIMEOUT_MS + 5_000L);
         while (netty.acceptedConnections() > 0 && System.nanoTime() < deadline) {
@@ -201,13 +204,13 @@ class FanOutTeardownBoundTest {
         }
         assertEquals(0, netty.acceptedConnections(),
                 "the quarantined connection is closed within the farewell bound although its client reads nothing");
-        long left = pooledActiveAllocations(netty) - baseline;
+        long left = activeAllocations(pool) - baseline;
         deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-        while (left > held / 4 && System.nanoTime() < deadline) {
+        while (left > 0 && System.nanoTime() < deadline) {
             Thread.sleep(20);
-            left = pooledActiveAllocations(netty) - baseline;
+            left = activeAllocations(pool) - baseline;
         }
-        assertTrue(left <= held / 4, "the closed connection's queued frames were not released: " + left + " of "
+        assertEquals(0L, left, "the closed connection's queued frames were not released: " + left + " of "
                 + held + " pooled allocations still active");
     }
 
@@ -249,23 +252,17 @@ class FanOutTeardownBoundTest {
     }
 
     /**
-     * Pooled buffers allocated and not yet released, heap and direct, once the server's event loops have emptied their
-     * thread caches: a released buffer kept in a cache still counts as active. Each loop trims twice because a trim
-     * keeps as many entries as the cache served since the previous one.
+     * A pool of the server's own with no thread caches, so a buffer counts as active exactly until it is released:
+     * a cached one would still count, and the shared default pool also counts every other server in the JVM.
      */
-    private static long pooledActiveAllocations(NettyFanOutServer netty) throws Exception {
-        for (io.netty.util.concurrent.EventExecutor loop : netty.workerGroup()) {
-            loop.submit(() -> {
-                PooledByteBufAllocator.DEFAULT.trimCurrentThreadCache();
-                PooledByteBufAllocator.DEFAULT.trimCurrentThreadCache();
-            }).sync();
-        }
-        return pooledActiveAllocations();
+    private static PooledByteBufAllocator uncachedPool() {
+        return new PooledByteBufAllocator(true, 1, 1, PooledByteBufAllocator.defaultPageSize(),
+                PooledByteBufAllocator.defaultMaxOrder(), 0, 0, false);
     }
 
-    /** Pooled buffers allocated and not yet released, heap and direct. */
-    private static long pooledActiveAllocations() {
-        PooledByteBufAllocatorMetric metric = PooledByteBufAllocator.DEFAULT.metric();
+    /** Buffers allocated from {@code pool} and not yet released, heap and direct. */
+    private static long activeAllocations(PooledByteBufAllocator pool) {
+        PooledByteBufAllocatorMetric metric = pool.metric();
         long active = 0L;
         for (PoolArenaMetric arena : metric.directArenas()) {
             active += arena.numActiveAllocations();
