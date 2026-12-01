@@ -194,16 +194,19 @@ class FanOutTeardownBoundTest {
             Thread.sleep(20);
         }
         assertTrue(quarantines.get() > 0, "precondition: the stall rule quarantined the client that reads nothing");
-        long held = peak - baseline;
-        // How many frames are queued by the time the stall rule fires depends on scheduling; the pool counts them exactly.
-        assertTrue(held > 0, "precondition: the queued frames hold pooled buffers (" + held + " allocations)");
 
-        deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(FanOutServer.BYE_WRITE_TIMEOUT_MS + 5_000L);
+        // Until the reset, the frames queued for the client wait behind the farewell, so the peak is sampled up to it.
+        // The bound runs from the farewell, which the event loop reaches only after it has encoded (and, over TLS,
+        // encrypted) every frame already offered, up to the 64 MiB queue: seconds on a slow runner.
+        deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(FanOutServer.BYE_WRITE_TIMEOUT_MS + 15_000L);
         while (netty.acceptedConnections() > 0 && System.nanoTime() < deadline) {
+            peak = Math.max(peak, activeAllocations(pool));
             Thread.sleep(20);
         }
         assertEquals(0, netty.acceptedConnections(),
                 "the quarantined connection is closed within the farewell bound although its client reads nothing");
+        long held = peak - baseline;
+        assertTrue(held > 0, "precondition: the queued frames hold pooled buffers (" + held + " allocations)");
         long left = activeAllocations(pool) - baseline;
         deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         while (left > 0 && System.nanoTime() < deadline) {
