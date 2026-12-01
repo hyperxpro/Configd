@@ -349,17 +349,25 @@ public final class TcpRaftTransport implements RaftTransportEndpoint {
         closeQuietly(serverSocket);
 
         // Close accepted inbound sockets to unblock their readers (a blocking
-        // readInt ignores thread interrupts) and signal EOF to the remote peer.
+        // readInt ignores thread interrupts) and signal EOF to the remote peer,
+        // and all outbound connections (wakes blocked writers/readers). Every
+        // connection closes at once, gracefully where it can, and those not closed
+        // within the bound are reset: over TLS a graceful close waits for a writer
+        // blocked on a peer that reads nothing, and only the reset fails that write.
+        Map<Socket, Thread> closing = new java.util.HashMap<>();
         for (Socket s : acceptedSockets) {
-            closeQuietly(s);
+            closing.put(s, BoundedClose.startClose(s));
         }
         acceptedSockets.clear();
-
-        // Close all outbound connections (wakes blocked writers/readers)
         for (PeerConnection conn : outbound.values()) {
-            conn.close();
+            Socket s = conn.close();
+            if (s != null) {
+                closing.put(s, BoundedClose.startClose(s));
+            }
         }
         outbound.clear();
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HANDSHAKE_TIMEOUT_MS);
+        closing.forEach((s, closer) -> BoundedClose.awaitClosedOrReset(s, closer, deadlineNanos));
 
         connectExecutor.shutdownNow();
         executor.shutdownNow();
@@ -1034,13 +1042,14 @@ public final class TcpRaftTransport implements RaftTransportEndpoint {
             }
         }
 
-        void close() {
+        /** Marks this connection closed and returns its socket, or null if none, for the caller to close. */
+        Socket close() {
             closed.set(true);
-            closeQuietly(out);
-            closeQuietly(socket);
+            Socket s = socket;
             out = null;
             socket = null;
             queue.clear();
+            return s;
         }
     }
 }
