@@ -24,4 +24,9 @@ class JdkFanOutServerContractTest extends AbstractFanOutServerContract {
         return new FanOutServer(bind, tls, source, replay, config, queueFrames, maxSessions,
                 governor, metrics, clock);
     }
+
+    @Override
+    protected long bytesWrittenToClients(FanOutEndpoint endpoint) {
+        return ((FanOutServer) endpoint).bytesWrittenToClients();
+    }
 }

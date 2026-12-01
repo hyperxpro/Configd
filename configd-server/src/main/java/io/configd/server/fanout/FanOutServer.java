@@ -120,6 +120,7 @@ public final class FanOutServer implements FanOutEndpoint {
 
     private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
     private final Set<Socket> liveSockets = ConcurrentHashMap.newKeySet();
+    private final Set<Connection> connections = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean running = new AtomicBoolean(false);
     private volatile ServerSocket serverSocket;
 
@@ -279,6 +280,15 @@ public final class FanOutServer implements FanOutEndpoint {
     public int localPort() {
         ServerSocket ss = serverSocket;
         return (ss != null) ? ss.getLocalPort() : -1;
+    }
+
+    /** Package-private for the write-progress contract tests: {@code bytesWritten()} summed over open connections. */
+    long bytesWrittenToClients() {
+        long sum = 0L;
+        for (Connection c : connections) {
+            sum += c.bytesWritten();
+        }
+        return sum;
     }
 
     
@@ -514,6 +524,7 @@ public final class FanOutServer implements FanOutEndpoint {
         }
 
         void run() {
+            connections.add(this);
             try {
                 if (!authGated) {
                     // Cert / non-token: identity known at the handshake; start eagerly with empty roles
@@ -529,6 +540,7 @@ public final class FanOutServer implements FanOutEndpoint {
                 // for a token connection that closed before authenticating).
                 joinQuietly(writer);
                 joinQuietly(sessionThread);
+                connections.remove(this);
             }
         }
 
