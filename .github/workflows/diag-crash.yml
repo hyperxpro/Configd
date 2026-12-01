@@ -13,7 +13,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: ['origin/fix/round12', '0316d55a5ce95ab41798a7679c46d581a70cdc65']
+        ref: ['origin/fix/round12']
+        attempt: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4.3.1
         with:
@@ -25,20 +26,17 @@ jobs:
           java-version: '25'
           distribution: 'corretto'
           cache: maven
-      - name: Build dependencies
-        run: mvn install --no-transfer-progress -DskipTests -Dspotbugs.skip=true -pl configd-server -am
-      - name: configd-server tests
+      - name: Build and unit test, as CI does
         env:
           JAVA_TOOL_OPTIONS: -XX:ErrorFile=${{ github.workspace }}/crash/hs_err_%p.log
         run: |
           mkdir -p crash
-          ulimit -c unlimited || true
-          mvn test --no-transfer-progress -pl configd-server -Dspotbugs.skip=true -Dmaven.test.failure.ignore=true
+          mvn clean install --no-transfer-progress -Dmaven.test.failure.ignore=false
       - name: Upload crash evidence
         if: always()
         uses: actions/upload-artifact@v4.6.2
         with:
-          name: crash-${{ strategy.job-index }}
+          name: crash-${{ matrix.attempt }}
           path: |
             crash/
             configd-server/hs_err*
