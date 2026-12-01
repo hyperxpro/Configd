@@ -292,7 +292,8 @@ public final class NettyFanOutServer implements FanOutEndpoint {
                         ch.pipeline().addLast(new EdgeFrameToByteEncoder(() -> conn.wireVersion));
                         if (edgeAuth != null) {
                             ch.pipeline().addLast(
-                                    new EdgeAuthGateHandler(edgeAuth, certGate, metrics, clock, authWorker));
+                                    new EdgeAuthGateHandler(edgeAuth, certGate, metrics, clock, authWorker,
+                                            farewellCeilingMs));
                         }
                         ch.pipeline().addLast(conn);
                     }

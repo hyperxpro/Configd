@@ -7,7 +7,6 @@ import io.configd.common.auth.Principal;
 import io.configd.distribution.wire.EdgeFrame;
 import io.configd.distribution.wire.EdgeFrameCodec;
 import io.configd.distribution.wire.ErrorCode;
-import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.handler.ssl.SslHandler;
@@ -39,6 +38,7 @@ final class EdgeAuthGateHandler extends ChannelInboundHandlerAdapter {
     private final int firstFrameDeadlineMs;
     
     private final Executor authWorker;
+    private final long farewellCeilingMs;
 
     
     private ScheduledFuture<?> preAuthDeadline;
@@ -52,13 +52,15 @@ final class EdgeAuthGateHandler extends ChannelInboundHandlerAdapter {
     private List<EdgeFrame> pendingPreAuthFrames;
 
     EdgeAuthGateHandler(EdgeAuthConfig auth, EdgeCertGate certGate,
-                        RegistryFanOutSessionMetrics metrics, Clock clock, Executor authWorker) {
+                        RegistryFanOutSessionMetrics metrics, Clock clock, Executor authWorker,
+                        long farewellCeilingMs) {
         this.auth = auth;
         this.certGate = certGate;
         this.metrics = metrics;
         this.clock = clock;
         this.firstFrameDeadlineMs = FanOutServer.firstFrameDeadlineMs();
         this.authWorker = authWorker;
+        this.farewellCeilingMs = farewellCeilingMs;
     }
 
     @Override
@@ -422,8 +424,9 @@ final class EdgeAuthGateHandler extends ChannelInboundHandlerAdapter {
         cancelPreAuthDeadline();
         cancelExpiry();
         if (ctx.channel().isActive()) {
-            ctx.writeAndFlush(new EdgeFrame.ErrorClose(code, message))
-                    .addListener(ChannelFutureListener.CLOSE);
+            // After authentication the farewell queues behind the session's frames, so it gets the bounds of every
+            // other edge farewell rather than a close that waits on the client.
+            BoundedFarewell.closeAfter(ctx.writeAndFlush(new EdgeFrame.ErrorClose(code, message)), farewellCeilingMs);
         } else {
             ctx.close();
         }

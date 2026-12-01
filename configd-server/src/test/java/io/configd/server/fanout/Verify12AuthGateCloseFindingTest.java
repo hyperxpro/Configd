@@ -17,13 +17,13 @@ import io.configd.distribution.fanout.SlowConsumerGovernor;
 import io.configd.distribution.fanout.SlowConsumerPolicyConfig;
 import io.configd.distribution.wire.EdgeFrame;
 import io.configd.distribution.wire.EdgeFrameCodec;
+import io.configd.distribution.wire.ErrorCode;
 import io.configd.distribution.wire.WatchCursor;
 import io.configd.observability.MetricsRegistry;
 import io.configd.store.ConfigSnapshot;
 import io.configd.store.HamtMap;
 import io.configd.store.VersionedValue;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -38,6 +38,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 /**
@@ -55,7 +58,6 @@ import static org.junit.jupiter.api.Assertions.fail;
  * admitted within the TTL plus the 2 s bound plus 6 s. The JDK transport is the control: its expiry teardown resets
  * the stuck writer within the bound.
  */
-@Tag("verify12-finding")
 @Timeout(value = 180, unit = TimeUnit.SECONDS)
 class Verify12AuthGateCloseFindingTest {
 
@@ -67,7 +69,7 @@ class Verify12AuthGateCloseFindingTest {
     private final List<Socket> clients = new ArrayList<>();
 
     @AfterEach
-    void stop() {
+    void stop() throws InterruptedException {
         for (Socket s : clients) {
             try {
                 s.setSoLinger(true, 0);
@@ -76,7 +78,11 @@ class Verify12AuthGateCloseFindingTest {
             }
         }
         if (server != null) {
-            server.close();
+            // On a thread of its own and waited for a bounded time: close() is under test here, and one that hangs
+            // must fail the run rather than hold it.
+            Thread closer = Thread.ofPlatform().daemon().start(server::close);
+            closer.join(10_000);
+            assertTrue(!closer.isAlive(), "server.close() did not return within 10 s");
         }
     }
 
@@ -132,6 +138,53 @@ class Verify12AuthGateCloseFindingTest {
         fail(transport + ": " + observeMs + " ms after the AUTH of a token client that reads nothing (TTL " + TTL_MS
                 + " ms, so the credential expired " + (observeMs - TTL_MS) + " ms earlier), its connection still "
                 + "holds the only session slot: another identity is refused (" + lastRefusal + ")" + accepted);
+    }
+
+    /**
+     * The other side of the bound: a token client that keeps reading gets its {@code CREDENTIAL_EXPIRED} after the
+     * frames queued before it. Its 2 s TTL ends while it is reading a 64 MiB snapshot at 6 MB/s, with some 50 MiB still
+     * queued, which takes it several times the no-progress bound to read.
+     */
+    @ParameterizedTest(name = "{0}")
+    @ValueSource(strings = {"JDK", "NETTY"})
+    void anExpiredTokenConnectionThatKeepsReadingGetsItsFarewell(String transport) throws Exception {
+        int port = startTokenServer("NETTY".equals(transport));
+        Socket client = new Socket();
+        client.connect(new InetSocketAddress("127.0.0.1", port), 2_000);
+        clients.add(client);
+        client.setSoTimeout(20_000);
+        client.getOutputStream().write(auth("tok-honest"));
+        client.getOutputStream().write(EdgeFrameCodec.encode(
+                new EdgeFrame.Subscribe(true, List.of(), 0L, -1L, "edge-honest")));
+        client.getOutputStream().flush();
+        long authAt = System.nanoTime();
+        DataInputStream in = new DataInputStream(new PacedInputStream(client.getInputStream(), 6L * 1024 * 1024));
+        int chunks = 0;
+        EdgeFrame last = null;
+        String end = "farewell";
+        while (true) {
+            try {
+                last = readFrame(in);
+            } catch (IOException e) {
+                end = e.toString();
+                break;
+            }
+            if (last instanceof EdgeFrame.SnapshotChunk) {
+                chunks++;
+            }
+            if (last instanceof EdgeFrame.ErrorClose) {
+                break;
+            }
+        }
+        long endedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - authAt);
+        String detail = transport + ": a token client reading at 6 MB/s read " + chunks + " snapshot chunks and its "
+                + "stream ended " + endedMs + " ms after its AUTH (TTL " + TTL_MS + " ms) by " + end + "; last frame "
+                + (last == null ? "none" : last.getClass().getSimpleName());
+        System.out.println("V12-2 " + detail);
+        EdgeFrame.ErrorClose bye = assertInstanceOf(EdgeFrame.ErrorClose.class, last, detail);
+        assertEquals(ErrorCode.CREDENTIAL_EXPIRED, bye.code(), detail);
+        assertTrue(endedMs > TTL_MS + FanOutServer.BYE_WRITE_TIMEOUT_MS,
+                "precondition: the farewell waited behind more than one bound of queued frames: " + detail);
     }
 
     private static byte[] auth(String token) {
