@@ -19,8 +19,9 @@ import java.util.List;
  *   <li>{@code edge.heartbeat.silenceFactor} ({@code --heartbeat-silence-factor}, default
  *       {@value #DEFAULT_HEARTBEAT_SILENCE_FACTOR}): reconnect after this many heartbeat
  *       intervals (silenceFactor * heartbeatMs, heartbeat cadence is the server's
- *       {@code edge.fanout.heartbeatMs} = 250 ms) with no frame of any type from the server;
- *       a server streaming NOTIFY frames sends no HEARTBEAT (RFC 06 F6-8). Metric:
+ *       {@code edge.fanout.heartbeatMs} = 250 ms) with no bytes from the server, a frame
+ *       still arriving counting as much as a whole one; a server streaming NOTIFY frames sends no
+ *       HEARTBEAT (RFC 06 F6-8). Metric:
  *       {@code edge_reconnects_total} (reason visible in the structured log).</li>
  *   <li>{@code edge.poisonpill.maxRetries} ({@code --poison-max-retries}, default
  *       {@value #DEFAULT_POISON_MAX_RETRIES}): bounded apply-failure retries per seq before
