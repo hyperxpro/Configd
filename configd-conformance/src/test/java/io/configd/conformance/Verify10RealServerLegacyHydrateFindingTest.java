@@ -26,7 +26,6 @@ import io.configd.store.ConfigSnapshot;
 import io.configd.store.HamtMap;
 import io.configd.store.VersionedValue;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -58,7 +57,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * queued the session offers a HEARTBEAT every 250 ms into a queue the link drains at two 1 MiB frames a second, the
  * first refused one closes the session, and the client starts again from cursor 0.
  */
-@Tag("verify10-finding")
 @Timeout(300)
 class Verify10RealServerLegacyHydrateFindingTest {
 

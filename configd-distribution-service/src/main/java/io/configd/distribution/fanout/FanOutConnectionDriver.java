@@ -1343,7 +1343,7 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
 
     /**
      * A shard drain's idleness starts nothing: a watch is bookmarked on a cadence of its own ({@link #emitDueBookmarks}),
-     * which an idle shard's watches reach anyway. Never refuses (a refused heartbeat would read as transport-gone).
+     * which an idle shard's watches reach anyway. Never refuses: nothing goes on the wire for it.
      */
     @Override
     public boolean onIdleProgress(long serverNowMillis) {
