@@ -4,6 +4,7 @@ import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelOption;
 
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
@@ -20,7 +21,7 @@ import java.util.concurrent.TimeUnit;
  *       reads a byte now and then cannot hold a torn-down connection, its queued frames and its session slot.</li>
  * </ul>
  * The reset (SO_LINGER 0, closed from the pipeline head) fails and releases every queued write, and channelInactive
- * frees the slot. Both methods run on the channel's event loop.
+ * frees the slot. {@link #closeAfter} runs on the channel's event loop; {@link #reset} may be called from any thread.
  */
 final class BoundedFarewell {
 
@@ -45,9 +46,18 @@ final class BoundedFarewell {
      * Resets {@code ch}: SO_LINGER 0 makes the close a reset, so the kernel drops the bytes the peer never read rather
      * than keeping them after the close, and the close starts at the pipeline head, below any SslHandler, whose
      * close_notify would otherwise wait behind those same bytes for its own flush timeout (3 s) before the channel
-     * closed.
+     * closed. Called off the event loop, it runs as a task there, after whatever the loop already has queued for the
+     * channel, such as a graceful close, which it then cuts short if that is still waiting.
      */
     static void reset(Channel ch) {
+        if (!ch.eventLoop().inEventLoop()) {
+            try {
+                ch.eventLoop().execute(() -> reset(ch));
+            } catch (RejectedExecutionException loopShutDown) {
+                // nothing runs on that loop any more, a close included
+            }
+            return;
+        }
         if (!ch.isOpen()) {
             return;
         }

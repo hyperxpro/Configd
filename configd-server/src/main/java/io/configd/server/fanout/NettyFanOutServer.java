@@ -407,6 +407,11 @@ public final class NettyFanOutServer implements FanOutEndpoint {
         // Close the listener and every subscriber connection ourselves: loop teardown can leak them open,
         // and a leaked subscriber never sees the disconnect it needs to fail over.
         accepted.closeAll(serverChannel, worker, 2, TimeUnit.SECONDS);
+        // A TLS connection whose client is not reading is still open: its SslHandler holds the close until its
+        // close_notify, queued behind the unread bytes, is out or its own 3 s flush timeout fires, and a loop shut
+        // down meanwhile can exit without closing it. A reset closes it below the SslHandler; queued ahead of the
+        // shutdown, it runs before the loop exits.
+        accepted.forEach(BoundedFarewell::reset);
         if (boss != null) {
             boss.shutdownGracefully(0, 2, TimeUnit.SECONDS);
         }
