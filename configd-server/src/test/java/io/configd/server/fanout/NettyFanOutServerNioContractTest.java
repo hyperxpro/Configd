@@ -71,6 +71,11 @@ class NettyFanOutServerNioContractTest extends AbstractFanOutServerContract {
                 governor, metrics, clock);
     }
 
+    @Override
+    protected long bytesWrittenToClients(FanOutEndpoint endpoint) {
+        return ((NettyFanOutServer) endpoint).bytesWrittenToClients();
+    }
+
     @Test
     void transportTierIsNio() {
         MetricsRegistry registry = new MetricsRegistry();

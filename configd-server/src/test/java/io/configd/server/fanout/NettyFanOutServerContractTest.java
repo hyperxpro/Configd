@@ -20,4 +20,9 @@ class NettyFanOutServerContractTest extends AbstractFanOutServerContract {
         return new NettyFanOutServer(bind, tls, source, replay, config, queueFrames, maxSessions,
                 governor, metrics, clock);
     }
+
+    @Override
+    protected long bytesWrittenToClients(FanOutEndpoint endpoint) {
+        return ((NettyFanOutServer) endpoint).bytesWrittenToClients();
+    }
 }
