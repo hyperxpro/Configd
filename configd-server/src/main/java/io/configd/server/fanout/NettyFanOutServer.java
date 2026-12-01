@@ -29,6 +29,7 @@ import io.netty.channel.EventLoopGroup;
 import io.netty.channel.IoHandlerFactory;
 import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.SimpleChannelInboundHandler;
+import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.handler.ssl.SslHandler;
 import io.netty.handler.ssl.SslHandshakeCompletionEvent;
@@ -106,6 +107,7 @@ public final class NettyFanOutServer implements FanOutEndpoint {
     
     private final AtomicInteger liveConnections = new AtomicInteger();
 
+    private volatile ByteBufAllocator allocator = PooledByteBufAllocator.DEFAULT;
     private volatile EventLoopGroup boss;
     private volatile EventLoopGroup worker;
     private final TrackedChannels accepted = new TrackedChannels();
@@ -264,8 +266,8 @@ public final class NettyFanOutServer implements FanOutEndpoint {
                 .group(boss, worker)
                 .channel(transport.serverChannelClass())
                 .option(ChannelOption.SO_BACKLOG, 1024)
-                .option(ChannelOption.ALLOCATOR, PooledByteBufAllocator.DEFAULT)
-                .childOption(ChannelOption.ALLOCATOR, PooledByteBufAllocator.DEFAULT)
+                .option(ChannelOption.ALLOCATOR, allocator)
+                .childOption(ChannelOption.ALLOCATOR, allocator)
                 .childOption(ChannelOption.TCP_NODELAY, true)
                 .childHandler(new ChannelInitializer<Channel>() {
                     @Override
@@ -357,6 +359,14 @@ public final class NettyFanOutServer implements FanOutEndpoint {
             }
         }
         return new SslHandler(engine);
+    }
+
+    /**
+     * Package-private for the teardown test, which counts this server's buffers alone: the shared default pool also
+     * counts whatever every other server in the JVM allocates and frees meanwhile. Takes effect at {@link #start()}.
+     */
+    void useAllocator(ByteBufAllocator allocator) {
+        this.allocator = Objects.requireNonNull(allocator, "allocator");
     }
 
     /** Package-private for the close() regression test. */
