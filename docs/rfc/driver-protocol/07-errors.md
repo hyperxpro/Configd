@@ -154,9 +154,10 @@ the **carrier** names the **scope**. A driver **MUST** combine them:
   conforming driver never elicits** (it sends a well-formed first frame) — so a driver never depends on receiving
   the diagnostic code here. A driver **MUST** treat a bare fatal close as connection-fatal and reconnect with
   backoff, not assume a framed code always arrives. Once a session exists the close is framed for a driver that
-  reads promptly, but the `ERROR_CLOSE` follows the frames already queued for it, and a server that cannot write it
-  within its bound resets the connection instead (§06 F10-3), so a driver that has stopped reading sees a bare close
-  too.
+  reads promptly, but the `ERROR_CLOSE` follows the frames already queued for it, and the server resets the
+  connection instead once the driver stops taking those frames for 2 s, or has not reached the farewell by the
+  server's farewell ceiling (§06 F10-3). A driver that has stopped reading, or reads too slowly for its backlog, sees
+  a bare close too.
 
 So a pure code-byte switch is insufficient for codes **4, 6, 7, 9, 11, 12**; a driver **MUST** key its reaction
 on **(code, carrier frame)**.

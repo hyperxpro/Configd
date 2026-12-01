@@ -13,7 +13,10 @@ package io.configd.distribution.fanout;
  *                             for this long plus as long as it last kept refused frames
  *                             waiting (at most this long again) counts one distress demotion,
  *                             and one more per window it stays so, so a client that stops
- *                             reading is still quarantined
+ *                             reading is still quarantined. Twice this window (at least 2 s) is
+ *                             also the longest the reference edge servers wait for a torn-down
+ *                             connection's farewell {@code ERROR_CLOSE} while the client keeps
+ *                             reading the frames queued ahead of it
  * @param demoteLimit          distress demotions ({@code ack_lag} / {@code queue_overflow} /
  *                             {@code transport_block}) within {@code demoteWindowMs} that
  *                             trip QUARANTINED ({@code edge.fanout.policy.demoteLimit},
