@@ -11,8 +11,9 @@ package io.configd.distribution.fanout;
  *                             stall window: a connection whose transport, while refusing
  *                             frames, has written no byte to the client and accepted no frame
  *                             for this long plus as long as it last kept refused frames
- *                             waiting counts one distress demotion, and one more per window it
- *                             stays so, so a client that stops reading is still quarantined
+ *                             waiting (at most this long again) counts one distress demotion,
+ *                             and one more per window it stays so, so a client that stops
+ *                             reading is still quarantined
  * @param demoteLimit          distress demotions ({@code ack_lag} / {@code queue_overflow} /
  *                             {@code transport_block}) within {@code demoteWindowMs} that
  *                             trip QUARANTINED ({@code edge.fanout.policy.demoteLimit},

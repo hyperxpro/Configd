@@ -1187,8 +1187,8 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
      * refuses, and an idle shard's sends only bookmarks it refuses, so the ladder alone would never reach QUARANTINED
      * and the connection would hold its session, queue and drains for good. A transport that has made no progress
      * while it was refusing frames, for the governor's {@code queueWarnWindowMs} plus as long as it last kept refused
-     * frames waiting, is therefore one more distress event, and one more each window it stays so; three within
-     * {@code demoteWindowMs} (the default {@code demoteLimit}) quarantine the identity.
+     * frames waiting (at most one more window), is therefore one more distress event, and one more each window it stays
+     * so; three within {@code demoteWindowMs} (the default {@code demoteLimit}) quarantine the identity.
      *
      * <p>Progress is a frame the transport accepts or a change in its {@link TransportSink#bytesWritten}. Frames alone
      * would not do: the reference transports bound their queues in frames and free a slot only once a frame is fully
@@ -1198,7 +1198,8 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
      * bursts some seconds apart (about 10 s at 80 KB/s over loopback, whose send buffers grow past 1 MiB). The extra
      * allowance of the last wait is what keeps such a reader from being counted on every burst: once it has waited
      * once, a reader that keeps its pace is not counted again, and one that stops is counted from one window past
-     * its last wait.
+     * its last wait. The allowance is capped at one window, so no silence longer than two windows goes uncounted: a
+     * client whose pauses keep growing cannot earn an ever larger allowance and pin a full queue for good.
      */
     private void checkStalledReader(long nowMillis) {
         long written = transportSink.bytesWritten();
@@ -1224,7 +1225,7 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
         String id = governorIdentity;
         long window = governor.config().queueWarnWindowMs();
         if (id == null || distressReportedThisSweep
-                || nowMillis - lastTransportProgressMillis < window + lastTransportWaitMillis
+                || nowMillis - lastTransportProgressMillis < window + Math.min(lastTransportWaitMillis, window)
                 || (lastStallReportMillis != Long.MIN_VALUE && nowMillis - lastStallReportMillis < window)) {
             return;
         }

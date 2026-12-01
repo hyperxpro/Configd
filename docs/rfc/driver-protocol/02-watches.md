@@ -1325,10 +1325,12 @@ a blocked socket write resumes only once a good share of the send buffer is free
 arrives in bursts that can be farther apart than a window (about 10 s at 80 KB/s over loopback). The rule is
 therefore: once the transport, while refusing frames, has written nothing and accepted no frame for the slow-consumer
 policy's `queueWarnWindowMs` (default 10 s) plus as long as it last kept refused frames waiting before it progressed,
-that is one more distress demotion of the connection, and so is each further window it stays so. A client that reads
-nothing is therefore quarantined at any shard count, on a watch connection or a legacy SUBSCRIBE one, about three
-windows and its last wait after it stops; a client that keeps reading at a steady pace is counted at most once, for its first wait,
-before the server has seen how far apart its bursts are, and is never quarantined for it.
+but never more than one further window, that is one more distress demotion of the connection, and so is each further
+window it stays so. A client that reads nothing is therefore quarantined at any shard count, on a watch connection or a
+legacy SUBSCRIBE one, at most four windows after it stops; a client that keeps reading at a steady pace, with bursts
+less than two windows apart, is counted at most once, for its first wait, before the server has seen how far apart its
+bursts are, and is never quarantined for it. A client whose pauses keep growing is counted on every window of a pause
+past two windows, so it is quarantined too.
 
 **Backpressure and abuse control are per-CONNECTION in v1.** `CURSOR_ACK(seq)` is a **connection-level
 scalar** (it carries **no** `watch_id`), and `SlowConsumerGovernor` acts **per connection / identity** — so
