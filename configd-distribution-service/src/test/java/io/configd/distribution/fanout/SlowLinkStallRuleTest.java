@@ -114,6 +114,31 @@ class SlowLinkStallRuleTest {
     }
 
     /**
+     * The allowance is capped at one window. A client that reads a burst and then pauses, each pause 15 s longer than
+     * the last, would otherwise earn an allowance as long as its last pause and be counted only once per pause, too
+     * rarely for three to fall within {@code demoteWindowMs}, while it pins a queue full of 1 MiB chunks. Capped, every
+     * window of a pause past two windows counts, and the third pause (45 s) quarantines it.
+     */
+    @Test
+    void aReaderWhosePausesKeepGrowingIsQuarantined() {
+        Verify10Conn c = baseOverSlowLink();
+        long pauseMs = 0;
+        int pauses = 0;
+        while (c.teardowns.isEmpty() && c.basesRead(1L) == 0 && pauses < 10) {
+            c.bytesPerSecond = 2_000_000L; // a burst: two chunks in a second
+            run(c, 1_000L);
+            pauseMs += 15_000L;
+            c.bytesPerSecond = 0;
+            run(c, pauseMs);
+            pauses++;
+        }
+        assertEquals(List.of(ErrorCode.QUARANTINED), c.teardowns, "a client whose pauses grew by 15 s each time was "
+                + "not quarantined after " + pauses + " pauses");
+        assertTrue(pauses <= 3, "quarantined only in pause " + pauses);
+        assertEquals(0L, c.basesRead(1L), "precondition: the base was still in flight");
+    }
+
+    /**
      * A client that never reads moves no byte, whatever its transport can see: it is quarantined as before, three
      * windows after its queue took its last frame.
      */
