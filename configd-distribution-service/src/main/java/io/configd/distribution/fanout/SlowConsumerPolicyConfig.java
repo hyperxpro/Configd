@@ -8,10 +8,11 @@ package io.configd.distribution.fanout;
  *                             {@code queueWarnPct} threshold before HEALTHY-to-SLOW
  *                             ({@code edge.fanout.policy.queueWarnWindowMs}, default 10_000;
  *                             metric {@code edge_fanout_slow_transitions_total}). Also the
- *                             stall window: a connection whose transport has accepted nothing
- *                             for this long while it was offered frames counts one distress
- *                             demotion per window, so a client that stops reading is still
- *                             quarantined
+ *                             stall window: a connection whose transport, while refusing
+ *                             frames, has written no byte to the client and accepted no frame
+ *                             for this long plus as long as it last kept refused frames
+ *                             waiting counts one distress demotion, and one more per window it
+ *                             stays so, so a client that stops reading is still quarantined
  * @param demoteLimit          distress demotions ({@code ack_lag} / {@code queue_overflow} /
  *                             {@code transport_block}) within {@code demoteWindowMs} that
  *                             trip QUARANTINED ({@code edge.fanout.policy.demoteLimit},

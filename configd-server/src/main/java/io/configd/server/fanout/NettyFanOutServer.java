@@ -275,6 +275,7 @@ public final class NettyFanOutServer implements FanOutEndpoint {
                         // negotiated wire version: a watch connection (first WATCH_CREATE)
                         // flips conn.wireVersion to 0x02 and the encoder stamps it on every outbound frame.
                         FanOutConnection conn = new FanOutConnection();
+                        ch.pipeline().addLast(conn.writeProgress); // first: it counts what reaches the socket
                         if (tlsManager != null) {
                             ch.pipeline().addLast(newSslHandler());
                         }
@@ -401,6 +402,8 @@ public final class NettyFanOutServer implements FanOutEndpoint {
         private final AtomicBoolean alive = new AtomicBoolean(true);
         
         private final AtomicInteger inFlight = new AtomicInteger();
+
+        final WriteProgressCounter writeProgress = new WriteProgressCounter();
 
         private volatile Channel channel;
         private volatile FanOutConnectionDriver driver;
@@ -636,6 +639,11 @@ public final class NettyFanOutServer implements FanOutEndpoint {
             // In-pipeline encode on the event loop; the listener fires on flush completion.
             ch.writeAndFlush(frame).addListener(f -> inFlight.decrementAndGet());
             return true;
+        }
+
+        @Override
+        public long bytesWritten() {
+            return writeProgress.bytesWritten();
         }
 
         @Override

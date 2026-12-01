@@ -30,7 +30,6 @@ import io.configd.store.ConfigSnapshot;
 import io.configd.store.HamtMap;
 import io.configd.store.VersionedValue;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -66,7 +65,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * the link has carried a whole frame, about every 13 s, so it accepts nothing for whole 10 s windows while the session
  * keeps offering frames; three such windows quarantine the identity, although bytes never stopped flowing.
  */
-@Tag("verify10-finding")
 @Timeout(300)
 class Verify10RealServerSlowLinkFindingTest {
 

@@ -1317,9 +1317,18 @@ counts against that bound. A catch-up that stays unacknowledged for `catchUpAckD
 from when its last frame was queued, is treated as lost: the drain demotes and sends it again. A base the server
 sends a watch of its own (W8-6a) counts as such a catch-up, from when its last frame was queued. The reference drivers
 acknowledge a base as soon as they have applied it. A client that stops reading is a consumer that does not keep up
-whatever its shards are doing: once its outbound queue has accepted nothing for the slow-consumer policy's
-`queueWarnWindowMs` (default 10 s) while the server had frames for it, each such window counts as one more distress
-demotion of the connection, so the ladder ends in `QUARANTINED` for it at any shard count.
+whatever its shards are doing, so the reference server counts a stalled transport as distress too. It judges the
+client by the bytes its transport writes to it, not by the frames that leave its outbound queue: the queue is bounded in
+frames and a frame leaves it only once fully written, so a client reading a 1 MiB snapshot chunk over a slow link frees
+no slot for many seconds while it reads without pause. The server sees those bytes only as the kernel takes them, and
+a blocked socket write resumes only once a good share of the send buffer is free again, so a slow reader's progress
+arrives in bursts that can be farther apart than a window (about 10 s at 80 KB/s over loopback). The rule is
+therefore: once the transport, while refusing frames, has written nothing and accepted no frame for the slow-consumer
+policy's `queueWarnWindowMs` (default 10 s) plus as long as it last kept refused frames waiting before it progressed,
+that is one more distress demotion of the connection, and so is each further window it stays so. A client that reads
+nothing is therefore quarantined at any shard count, on a watch connection or a legacy SUBSCRIBE one, about three
+windows and its last wait after it stops; a client that keeps reading at a steady pace is counted at most once, for its first wait,
+before the server has seen how far apart its bursts are, and is never quarantined for it.
 
 **Backpressure and abuse control are per-CONNECTION in v1.** `CURSOR_ACK(seq)` is a **connection-level
 scalar** (it carries **no** `watch_id`), and `SlowConsumerGovernor` acts **per connection / identity** — so
