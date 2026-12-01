@@ -68,7 +68,9 @@ import static org.junit.jupiter.api.Assertions.fail;
  * {@code @BeforeAll static} fixture (cached temp dir, {@code @AfterAll} cleanup), which JUnit runs
  * once per concrete subclass and does NOT subject to the class {@link Timeout}. Each test carries a
  * generous method-level {@code @Timeout(120)} for pure hang detection on the throttled 2-vCPU box,
- * never a perf assertion; deadline-polling on socket reads only (no {@code sleep} as synchronization).
+ * never a perf assertion; deadline-polling on socket reads only (no {@code sleep} as synchronization). The
+ * write-progress tests run on a separate thread: a timeout interrupts a same-thread test, and an interrupt does not end
+ * a blocking socket read, which the server's heartbeats keep from ever reaching its socket timeout.
  */
 @Timeout(120)
 abstract class AbstractFanOutServerContract {
@@ -875,6 +877,7 @@ abstract class AbstractFanOutServerContract {
      * again after the client has read 2 MiB, falls strictly inside a frame at least once.
      */
     @Test
+    @Timeout(value = 120, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
     void writeProgressIsCountedInsideALargeFramePlaintext() throws Exception {
         int port = startLargeStoreServer(null);
         org.junit.jupiter.api.Assumptions.assumeTrue(bytesWrittenToClients(server) >= 0,
@@ -911,6 +914,7 @@ abstract class AbstractFanOutServerContract {
 
     /** As the plaintext case, over mTLS: the count sits below the TLS layer and moves with the encrypted records. */
     @Test
+    @Timeout(value = 120, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
     void writeProgressIsCountedDuringALargeTransferMtls() throws Exception {
         TlsConfig serverTls = new TlsConfig(
                 fixtureDir.resolve("server.pem"), serverKeyStore, serverTrustStore,
