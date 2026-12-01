@@ -777,11 +777,16 @@ public final class FanOutSessionCore {
             // covered position it has not been delivered/scanned-through for (a silent gap). On
             // an unfiltered session it is the buffer tip, the staleness clock, as before.
             long latest = filterActive ? cursor : source.latestSeq();
-            emit(new EdgeFrame.Heartbeat(latest, nowMillis));
-            if (filterActive) {
-                lastAdvertisedCoveredS = Math.max(lastAdvertisedCoveredS, cursor);
+            // A transport with no room for a heartbeat still holds frames the client has to read, so the client is not
+            // starved of them: the heartbeat is skipped until the next interval. A refusal is not taken as the
+            // transport being gone, since a paced catch-up leaves the queue full when its END goes in. A client that
+            // reads nothing is the driver's stall rule's to catch, a closed connection the session loop's.
+            if (sink.offer(new EdgeFrame.Heartbeat(latest, nowMillis))) {
+                if (filterActive) {
+                    lastAdvertisedCoveredS = Math.max(lastAdvertisedCoveredS, cursor);
+                }
+                metrics.onHeartbeat();
             }
-            metrics.onHeartbeat();
             lastTrafficMillis = nowMillis;
         }
     }
@@ -863,10 +868,11 @@ public final class FanOutSessionCore {
     }
 
     private void emit(EdgeFrame frame) {
-        // The session's own bounded accounting governs NOTIFY frames; control frames
-        // (SUBSCRIBE_OK, snapshot, heartbeat, demotion notice) are always offered. A
-        // false return on a control frame means the transport is gone - close.
-        if (!sink.offer(frame) && !(frame instanceof EdgeFrame.Notify)) {
+        // Only SUBSCRIBE_OK comes here. On a legacy connection it is the first frame, offered to an empty queue, so a
+        // refusal means the transport is gone - close (a watch connection's multiplex sink never refuses it). Every
+        // other frame's refusal is would-block and has its own path: a NOTIFY demotes, a snapshot frame or demotion
+        // notice is re-offered, a heartbeat is skipped.
+        if (!sink.offer(frame)) {
             // Avoid recursion through closeWith's sink.close; mark closed directly.
             if (state != SessionState.CLOSED) {
                 state = SessionState.CLOSED;

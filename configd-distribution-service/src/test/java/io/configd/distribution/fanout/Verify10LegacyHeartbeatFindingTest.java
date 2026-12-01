@@ -1,7 +1,6 @@
 package io.configd.distribution.fanout;
 
 import io.configd.distribution.wire.EdgeFrame;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -30,7 +29,6 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
  * closed 6.85 s in, the client having read 13 of the 49 chunks the server had queued, behind 26 heartbeats. The
  * control is the same edge node on a link fast enough to keep up with four frames a second; it hydrates.
  */
-@Tag("verify10-finding")
 class Verify10LegacyHeartbeatFindingTest {
 
     /** 48 MiB of data, in 96 keys of 512 KiB: 48 snapshot chunks of 1 MiB, within the 64-frame queue. */

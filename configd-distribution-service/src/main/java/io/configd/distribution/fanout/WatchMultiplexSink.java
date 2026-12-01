@@ -126,7 +126,7 @@ final class WatchMultiplexSink implements TransportSink {
          * A shard core's idle heartbeat cadence fired. The driver bookmarks each watch on a cadence of its own
          * ({@link #onWatchTold}), so a shard's idleness starts nothing.
          *
-         * @return {@code true}: a heartbeat is never refused (the core reads a refused one as transport-gone)
+         * @return {@code true}: the heartbeat is taken (nothing goes on the wire for it)
          */
         boolean onIdleProgress(long serverNowMillis);
 

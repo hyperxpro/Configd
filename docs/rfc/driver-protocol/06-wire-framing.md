@@ -483,7 +483,10 @@ sent no other frame for `heartbeatMs` (`edge.fanout.heartbeatMs`, default 250 ms
 healthy server dead and reconnect. The deadline **SHOULD** span several heartbeat intervals; the reference edge
 node's is `edge.heartbeat.silenceFactor` intervals (default 8, so 2 s) since the last frame of any type. On an
 unfiltered session `latestSeq` is the buffer tip (the staleness clock); a driver **MUST NOT** advance its applied
-cursor from it (the tip may include commits it has not received).
+cursor from it (the tip may include commits it has not received). A `HEARTBEAT` the server's outbound queue has no room
+for is skipped, and the next one is due an interval later: a full queue holds frames the client has yet to read, and a
+snapshot sent at the client's pace leaves the queue full when it ends, so a refused heartbeat is no sign the client is
+gone. A client that reads nothing is torn down by the slow-consumer ladder (§02 W8-6), not by its refused heartbeats.
 
 **F6-8a filtered-HEARTBEAT semantics** (a `0x03` session that got `SUBSCRIBE_OK.filtered = 1`, ADR-0045). The
 frame layout is unchanged; `latestSeq` is **re-typed as the drained-through covered-S**: the server MUST have
