@@ -26,7 +26,12 @@ import java.util.Map;
  * its socket at a byte rate. The outbound queue is the reference transports' ({@code NettyFanOutServer.offer}): at most
  * {@link #queueFrames} frames written and not yet flushed, and a frame leaves it only once all its bytes have gone, so a
  * large frame occupies its slot for as long as the client takes to read it. Nothing models the kernel's socket buffers,
- * which only delay the onset of what such a client sees (a few MiB at most).
+ * which only delay the onset of what such a client sees (a few MiB at most). Like the reference transports, the
+ * transport reports the bytes it has written ({@link TransportSink#bytesWritten}), which with no socket buffers are the
+ * bytes the client has read, partial frames included; {@link #reportsBytesWritten} {@code false} makes it a transport
+ * that cannot see its writes, and {@link #progressBurstBytes} one that sees them only in bursts, as a blocked socket
+ * write resumes only once the kernel has a good share of its send buffer free again: its byte count and its freed
+ * slots then both move only at a burst.
  */
 final class Verify10Conn {
 
@@ -46,6 +51,17 @@ final class Verify10Conn {
     int queueFrames = 64;
     /** The client's read rate, in bytes per second (its link). */
     long bytesPerSecond = Long.MAX_VALUE;
+    final SlowConsumerGovernor governor;
+    /** Every transition of the governor's state, in order. */
+    final List<SlowConsumerGovernor.TransitionEvent> transitions = new ArrayList<>();
+    /** Whether the transport reports its write progress, as the reference transports do. */
+    boolean reportsBytesWritten = true;
+    /** The transport reports its write progress in whole multiples of this many bytes (1: every byte). */
+    long progressBurstBytes = 1;
+    /** Every byte the client has read. */
+    long bytesRead;
+    /** The byte offsets at which frames the client has read end, while the transport has not yet seen them go. */
+    private final ArrayDeque<Long> readNotFreed = new ArrayDeque<>();
     /** Bytes of the head frame the client has already read. */
     private long headBytesRead;
     private long readBudget;
@@ -69,7 +85,8 @@ final class Verify10Conn {
         TransportSink transport = new TransportSink() {
             @Override
             public boolean offer(EdgeFrame frame) {
-                if (queue.size() >= queueFrames) {
+                freeSeenSlots();
+                if (queue.size() + readNotFreed.size() >= queueFrames) {
                     return false;
                 }
                 queue.addLast(frame);
@@ -83,11 +100,17 @@ final class Verify10Conn {
                 teardowns.add(code);
                 teardownMessages.add(message);
             }
+
+            @Override
+            public long bytesWritten() {
+                return reportsBytesWritten ? bytesSeen() : 0L;
+            }
         };
         int[] all = gids.clone();
+        governor = new SlowConsumerGovernor(policy, FanOutSessionMetrics.NOOP, transitions::add);
         driver = new FanOutConnectionDriver(sources, replays, gids, t -> all.clone(),
                 WatchCursor.INITIAL_TOPOLOGY_EPOCH, transport, config, FanOutSessionMetrics.NOOP, clock,
-                new SlowConsumerGovernor(policy, FanOutSessionMetrics.NOOP), "edge-1",
+                governor, "edge-1",
                 (code, msg) -> {
                     teardowns.add(code);
                     teardownMessages.add(msg);
@@ -167,12 +190,16 @@ final class Verify10Conn {
             long need = headSize - headBytesRead;
             if (readBudget < need) {
                 headBytesRead += readBudget;
+                bytesRead += readBudget;
                 readBudget = 0;
                 return;
             }
             readBudget -= need;
+            bytesRead += need;
             headBytesRead = 0;
             queue.pollFirst();
+            readNotFreed.addLast(bytesRead);
+            freeSeenSlots();
             read.add(f);
             switch (f) {
                 case EdgeFrame.WatchEvent e -> hold(e.watchId(), e.gid(), e.s());
@@ -188,6 +215,17 @@ final class Verify10Conn {
         }
         if (bytesPerSecond == Long.MAX_VALUE) {
             readBudget = 0;
+        }
+    }
+
+    /** The bytes the transport has seen go: all the client has read, or the last whole burst of it. */
+    private long bytesSeen() {
+        return bytesRead - bytesRead % progressBurstBytes;
+    }
+
+    private void freeSeenSlots() {
+        while (!readNotFreed.isEmpty() && readNotFreed.peekFirst() <= bytesSeen()) {
+            readNotFreed.pollFirst();
         }
     }
 

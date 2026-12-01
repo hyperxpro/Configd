@@ -46,6 +46,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -472,6 +473,9 @@ public final class FanOutServer implements FanOutEndpoint {
         private final ArrayBlockingQueue<byte[]> outbound;
         private final AtomicBoolean alive = new AtomicBoolean(true);
 
+        /** {@link #bytesWritten}: what the writer has handed to the socket, a slice at a time. */
+        private final AtomicLong bytesWritten = new AtomicLong();
+
         
         private volatile FanOutConnectionDriver driver;
 
@@ -834,8 +838,7 @@ public final class FanOutServer implements FanOutEndpoint {
                         break; // torn down and drained
                     }
                     if (frame != POISON) {
-                        out.write(frame);
-                        out.flush();
+                        writeCounted(out, frame, bytesWritten);
                     }
                 }
                 byte[] bye = pendingBye.getAndSet(null);
@@ -856,6 +859,11 @@ public final class FanOutServer implements FanOutEndpoint {
         }
 
         // TransportSink is the only boundary here: the socket lives in this class, not in the session.
+        @Override
+        public long bytesWritten() {
+            return bytesWritten.get();
+        }
+
         @Override
         public boolean offer(EdgeFrame frame) {
             if (!alive.get()) {
@@ -979,4 +987,23 @@ public final class FanOutServer implements FanOutEndpoint {
 
     
     private static final byte[] POISON = new byte[0];
+
+    /** One TLS record's worth of plaintext: a blocking write of a slice returns once the socket has taken it. */
+    static final int WRITE_SLICE_BYTES = 16 * 1024;
+
+    /**
+     * Writes one frame in slices of at most {@link #WRITE_SLICE_BYTES}, adding each to {@code written} as the socket
+     * takes it. A frame leaves the queue when the writer takes it and the next slot frees only once it is written, so
+     * with 1 MiB snapshot chunks a slow but steady client would free no slot for longer than the stall window; the
+     * per-slice count is what tells the driver it is still reading.
+     */
+    static void writeCounted(OutputStream out, byte[] frame, AtomicLong written) throws IOException {
+        for (int off = 0; off < frame.length; ) {
+            int n = Math.min(WRITE_SLICE_BYTES, frame.length - off);
+            out.write(frame, off, n);
+            written.addAndGet(n);
+            off += n;
+        }
+        out.flush();
+    }
 }

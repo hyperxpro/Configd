@@ -306,16 +306,25 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
     private boolean gapReportedThisSweep;
 
     /**
-     * Session-thread-only, for {@link #checkStalledReader}: the transport accepted a frame since the last sweep looked;
-     * the sweep time it last did; it refused a frame since then; and when a stall was last reported.
+     * Session-thread-only, for {@link #checkStalledReader}: the transport made progress (accepted a frame, or wrote
+     * bytes to the client) since the last sweep looked; the sweep time it last did; it refused a frame since then; when
+     * a stall was last reported; the transport's {@link TransportSink#bytesWritten} as the last sweep saw it; the sweep
+     * time it was first seen refusing since its last progress ({@code Long.MIN_VALUE}: it is not); and how long it
+     * last kept refused frames waiting before it progressed.
      */
-    private boolean transportAccepted;
+    private boolean transportProgressed;
 
-    private long lastTransportAcceptMillis;
+    private long lastTransportProgressMillis;
 
-    private boolean transportRefusedSinceAccept;
+    private boolean transportRefusedSinceProgress;
 
     private long lastStallReportMillis = Long.MIN_VALUE;
+
+    private long transportBytesWrittenSeen;
+
+    private long transportWaitingSinceMillis = Long.MIN_VALUE;
+
+    private long lastTransportWaitMillis;
 
     /**
      * The governor identity (cert principal over mTLS; wire edgeId over plaintext). Set by the
@@ -432,7 +441,8 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
                 Math.min(1_000L, governor.config().queueWarnWindowMs() / 2));
         this.warnThreshold = config.queueWarnThresholdFrames();
         this.lastAckSeen = cores.get(primaryGid).lastAckedSeq();
-        this.lastTransportAcceptMillis = clock.currentTimeMillis();
+        this.lastTransportProgressMillis = clock.currentTimeMillis();
+        this.transportBytesWrittenSeen = sink.bytesWritten();
     }
 
     /**
@@ -1163,10 +1173,10 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
     private boolean offerToTransport(EdgeFrame frame) {
         boolean accepted = transportSink.offer(frame);
         if (accepted) {
-            transportAccepted = true;
-            transportRefusedSinceAccept = false;
+            transportProgressed = true;
+            transportRefusedSinceProgress = false;
         } else {
-            transportRefusedSinceAccept = true;
+            transportRefusedSinceProgress = true;
         }
         return accepted;
     }
@@ -1175,20 +1185,46 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
      * A client that stops reading leaves its outbound queue full: a busy shard's core demotes once (with the other
      * cores of the same sweep, one distress event, V8-4) and then sits in catch-up re-offering a notice the transport
      * refuses, and an idle shard's sends only bookmarks it refuses, so the ladder alone would never reach QUARANTINED
-     * and the connection would hold its session, queue and drains for good. A transport that has accepted
-     * nothing for the governor's {@code queueWarnWindowMs} while it was offered frames is therefore one more distress
-     * event, and one more each window it stays so; three within {@code demoteWindowMs} (the default
-     * {@code demoteLimit}) quarantine the identity. A client that reads at all, however slowly, never trips it.
+     * and the connection would hold its session, queue and drains for good. A transport that has made no progress
+     * while it was refusing frames, for the governor's {@code queueWarnWindowMs} plus as long as it last kept refused
+     * frames waiting, is therefore one more distress event, and one more each window it stays so; three within
+     * {@code demoteWindowMs} (the default {@code demoteLimit}) quarantine the identity.
+     *
+     * <p>Progress is a frame the transport accepts or a change in its {@link TransportSink#bytesWritten}. Frames alone
+     * would not do: the reference transports bound their queues in frames and free a slot only once a frame is fully
+     * written, so with 1 MiB base chunks a client on a link under about 100 KB/s frees no slot for whole windows while
+     * it reads without pause. Bytes are seen only as the kernel takes them, and a blocked socket write resumes only
+     * once a good share of the send buffer is free again (a third, on Linux), so a slow reader's progress arrives in
+     * bursts some seconds apart (about 10 s at 80 KB/s over loopback, whose send buffers grow past 1 MiB). The extra
+     * allowance of the last wait is what keeps such a reader from being counted on every burst: once it has waited
+     * once, a reader that keeps its pace is not counted again, and one that stops is counted from one window past
+     * its last wait.
      */
     private void checkStalledReader(long nowMillis) {
-        if (transportAccepted) {
-            lastTransportAcceptMillis = nowMillis;
-            transportAccepted = false;
+        long written = transportSink.bytesWritten();
+        if (written != transportBytesWrittenSeen) {
+            transportBytesWrittenSeen = written;
+            transportProgressed = true;
+            transportRefusedSinceProgress = false;
+        }
+        if (transportProgressed) {
+            transportProgressed = false;
+            lastTransportProgressMillis = nowMillis;
+            if (transportWaitingSinceMillis != Long.MIN_VALUE) {
+                lastTransportWaitMillis = nowMillis - transportWaitingSinceMillis;
+                transportWaitingSinceMillis = Long.MIN_VALUE;
+            }
+        }
+        if (!transportRefusedSinceProgress) {
+            return;
+        }
+        if (transportWaitingSinceMillis == Long.MIN_VALUE) {
+            transportWaitingSinceMillis = nowMillis;
         }
         String id = governorIdentity;
         long window = governor.config().queueWarnWindowMs();
-        if (!transportRefusedSinceAccept || id == null || distressReportedThisSweep
-                || nowMillis - lastTransportAcceptMillis < window
+        if (id == null || distressReportedThisSweep
+                || nowMillis - lastTransportProgressMillis < window + lastTransportWaitMillis
                 || (lastStallReportMillis != Long.MIN_VALUE && nowMillis - lastStallReportMillis < window)) {
             return;
         }
@@ -1200,7 +1236,7 @@ public final class FanOutConnectionDriver implements WatchMultiplexSink.Coordina
         if (state == SlowConsumerGovernor.ConsumerState.QUARANTINED
                 || state == SlowConsumerGovernor.ConsumerState.UNHEALTHY) {
             teardownHook.accept(ErrorCode.QUARANTINED, "slow-consumer policy: " + state + " (the client has read "
-                    + "nothing for " + (nowMillis - lastTransportAcceptMillis) + " ms)");
+                    + "nothing for " + (nowMillis - lastTransportProgressMillis) + " ms)");
         }
     }
 

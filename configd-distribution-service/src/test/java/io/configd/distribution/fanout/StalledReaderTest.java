@@ -14,8 +14,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * waits in catch-up behind a refused notice, and an idle shard sends only bookmarks the transport refuses; neither is a
  * further demotion, so without more the connection held its session, queue and drains for good (at three shards and
  * up, before V8-4, the first congested sweep counted three times and quarantined by accident). The driver counts a
- * transport that has accepted nothing for {@code queueWarnWindowMs} while it was offered frames as one more distress
- * event per window. Driven with {@link Verify9Conn}: a 64-frame queue, as the reference transports use.
+ * transport that, while refusing frames, has made no progress (accepted no frame, written no byte) for
+ * {@code queueWarnWindowMs} plus its last wait as one more distress event per window. Driven with {@link Verify9Conn}:
+ * a 64-frame queue, as the reference transports use, on a transport that reports no byte count, so frames are all the
+ * progress it shows.
  */
 class StalledReaderTest {
 

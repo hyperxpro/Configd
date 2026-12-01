@@ -1,7 +1,6 @@
 package io.configd.distribution.fanout;
 
 import io.configd.distribution.wire.EdgeFrame;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -31,7 +30,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  * <p>The control is the same client, the same link and the same bytes, chunked at 64 KiB: it finishes. The only
  * variable is the frame size, which the client does not choose.
  */
-@Tag("verify10-finding")
 class Verify10SlowReaderFindingTest {
 
     /** 80 KB/s: a 640 kbit/s link, a constrained but honest edge site. */
