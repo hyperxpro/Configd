@@ -13,6 +13,7 @@ import io.configd.client.edge.InboundFrameHandler;
 import io.configd.client.tls.ClientTls;
 import io.configd.distribution.wire.EdgeFrame;
 import io.configd.distribution.wire.EdgeFrameCodec;
+import io.configd.transport.BoundedClose;
 
 import javax.net.ssl.SSLException;
 import java.io.DataInputStream;
@@ -378,13 +379,11 @@ public final class EdgeConnection implements WatchLink {
         }
     }
 
+    /**
+     * Bounded: over TLS a graceful close waits for a send blocked on a server that reads nothing, and the write
+     * deadline that would reset the socket stands down once a close or a terminal has begun.
+     */
     private void closeSocketQuietly() {
-        Socket s = socket;
-        if (s != null) {
-            try {
-                s.close();
-            } catch (IOException ignored) {
-            }
-        }
+        BoundedClose.closeWithin(socket, limits.handshakeTimeoutMs());
     }
 }
