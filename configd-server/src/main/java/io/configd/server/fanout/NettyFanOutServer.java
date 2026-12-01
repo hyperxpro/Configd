@@ -369,6 +369,18 @@ public final class NettyFanOutServer implements FanOutEndpoint {
         return accepted.size();
     }
 
+    /** Package-private for the write-progress wiring test: {@code bytesWritten()} summed over the open connections. */
+    long bytesWrittenToClients() {
+        long[] sum = {0L};
+        accepted.forEach(ch -> {
+            FanOutConnection conn = ch.pipeline().get(FanOutConnection.class);
+            if (conn != null) {
+                sum[0] += conn.bytesWritten();
+            }
+        });
+        return sum[0];
+    }
+
     @Override
     public int localPort() {
         Channel ch = serverChannel;

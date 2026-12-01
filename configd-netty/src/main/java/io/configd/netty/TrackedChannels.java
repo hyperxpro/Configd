@@ -9,6 +9,7 @@ import io.netty.util.concurrent.GlobalEventExecutor;
 
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 /**
  * The channels a Netty server owns, closed explicitly on shutdown rather than left to event-loop teardown.
@@ -32,6 +33,11 @@ public final class TrackedChannels {
     /** The number of tracked channels still open. */
     public int size() {
         return channels.size();
+    }
+
+    /** Applies {@code action} to each tracked channel still open. */
+    public void forEach(Consumer<? super Channel> action) {
+        channels.forEach(action);
     }
 
     /**

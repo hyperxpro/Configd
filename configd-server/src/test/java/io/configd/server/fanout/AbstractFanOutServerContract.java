@@ -89,6 +89,14 @@ abstract class AbstractFanOutServerContract {
                                                 RegistryFanOutSessionMetrics metrics,
                                                 Clock clock);
 
+    /**
+     * The transport's {@code TransportSink.bytesWritten()} summed over its open connections, or -1 when the transport
+     * under test offers no hook to read it (the write-progress tests are then skipped).
+     */
+    protected long bytesWrittenToClients(FanOutEndpoint endpoint) {
+        return -1L;
+    }
+
     private static final char[] PASS = "changeit".toCharArray();
 
     private static Path fixtureDir;
@@ -835,6 +843,137 @@ abstract class AbstractFanOutServerContract {
                 metrics, Clock.system());
         server.start();
         return server.localPort();
+    }
+
+    /** 8 MiB in 16 values of 512 KiB: eight 1 MiB snapshot chunks, more than the socket buffers hold. */
+    private static ConfigSnapshot largeStore() {
+        byte[] v = new byte[512 * 1024];
+        java.util.Arrays.fill(v, (byte) 'x');
+        HamtMap<String, VersionedValue> data = HamtMap.empty();
+        for (int i = 0; i < 16; i++) {
+            data = data.put("big/" + i, new VersionedValue(v, 1L, T0));
+        }
+        return new ConfigSnapshot(data, 1L, T0);
+    }
+
+    private int startLargeStoreServer(TlsManager tls) throws IOException {
+        MetricsRegistry registry = new MetricsRegistry();
+        RegistryFanOutSessionMetrics metrics = new RegistryFanOutSessionMetrics(registry);
+        ConfigSnapshot store = largeStore();
+        server = newServer(new InetSocketAddress("127.0.0.1", 0), tls, new FanOutBuffer(16),
+                new SnapshotReplaySource(() -> store), FanOutConfig.defaults(),
+                FanOutServer.DEFAULT_TRANSPORT_QUEUE_FRAMES, FanOutServer.DEFAULT_MAX_SESSIONS,
+                new SlowConsumerGovernor(SlowConsumerPolicyConfig.defaults(), metrics), metrics, Clock.system());
+        server.start();
+        return server.localPort();
+    }
+
+    /**
+     * RFC 02 W8-6: the stall rule reads the transport's write progress, so the transport must count bytes as the socket
+     * takes them, inside a frame. A client with a small receive buffer subscribes to an 8 MiB store and reads nothing:
+     * the server writes until the socket buffers are full, partway through a 1 MiB chunk. The count, taken there and
+     * again after the client has read 2 MiB, falls strictly inside a frame at least once.
+     */
+    @Test
+    void writeProgressIsCountedInsideALargeFramePlaintext() throws Exception {
+        int port = startLargeStoreServer(null);
+        org.junit.jupiter.api.Assumptions.assumeTrue(bytesWrittenToClients(server) >= 0,
+                "the transport under test offers no write-progress hook");
+        Socket sock = new Socket();
+        sock.setReceiveBufferSize(64 * 1024);
+        sock.connect(new InetSocketAddress("127.0.0.1", port), 2_000);
+        sock.setSoTimeout(20_000);
+        clients.add(sock);
+        sock.getOutputStream().write(EdgeFrameCodec.encode(
+                new EdgeFrame.Subscribe(true, List.of(), 0L, -1L, "edge-write-progress")));
+        sock.getOutputStream().flush();
+
+        long full = awaitStableWriteCount(0L);
+        java.io.ByteArrayOutputStream wire = new java.io.ByteArrayOutputStream();
+        readInto(sock.getInputStream(), wire, 2 * 1024 * 1024);
+        long more = awaitStableWriteCount(full);
+        readInto(sock.getInputStream(), wire, more + 1_200_000L - wire.size()); // through the frame holding it
+
+        byte[] bytes = wire.toByteArray();
+        List<long[]> frames = new ArrayList<>(); // {start, end} of each frame the client read
+        int off = 0;
+        while (off + 4 <= bytes.length) {
+            int total = EdgeFrameCodec.peekLength(java.util.Arrays.copyOfRange(bytes, off, off + 4));
+            frames.add(new long[]{off, off + (long) total});
+            off += total;
+        }
+        assertTrue(more < largeStore().data().size() * 512L * 1024L, "precondition: the snapshot is still in "
+                + "flight: " + more + " bytes written");
+        assertTrue(insideAFrame(frames, full) || insideAFrame(frames, more), "the write count (" + full + ", then "
+                + more + ") only ever fell on frame boundaries: it moves a frame at a time, not as the socket takes "
+                + "bytes");
+    }
+
+    /** As the plaintext case, over mTLS: the count sits below the TLS layer and moves with the encrypted records. */
+    @Test
+    void writeProgressIsCountedDuringALargeTransferMtls() throws Exception {
+        TlsConfig serverTls = new TlsConfig(
+                fixtureDir.resolve("server.pem"), serverKeyStore, serverTrustStore,
+                true, List.of("TLS_AES_256_GCM_SHA384"), List.of("TLSv1.3"), PASS);
+        int port = startLargeStoreServer(new TlsManager(serverTls));
+        org.junit.jupiter.api.Assumptions.assumeTrue(bytesWrittenToClients(server) >= 0,
+                "the transport under test offers no write-progress hook");
+        SSLSocket sock = (SSLSocket) clientContext(clientKeyStore, serverTrustStore).getSocketFactory().createSocket();
+        sock.setReceiveBufferSize(64 * 1024);
+        sock.connect(new InetSocketAddress("127.0.0.1", port), 2_000);
+        sock.setSoTimeout(20_000);
+        clients.add(sock);
+        sock.startHandshake();
+        sock.getOutputStream().write(EdgeFrameCodec.encode(
+                new EdgeFrame.Subscribe(true, List.of(), 0L, -1L, "edge-write-progress")));
+        sock.getOutputStream().flush();
+
+        long full = awaitStableWriteCount(0L);
+        readInto(sock.getInputStream(), new java.io.ByteArrayOutputStream(), 2 * 1024 * 1024);
+        long more = awaitStableWriteCount(full);
+        assertTrue(more < largeStore().data().size() * 512L * 1024L, "precondition: the snapshot is still in "
+                + "flight: " + more + " bytes written");
+    }
+
+    /** Waits for the write count to move past {@code floor}, then to hold still for 500 ms; returns it. */
+    private long awaitStableWriteCount(long floor) {
+        long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+        long last = bytesWrittenToClients(server);
+        long stableSince = System.nanoTime();
+        while (System.nanoTime() < deadline) {
+            java.util.concurrent.locks.LockSupport.parkNanos(20_000_000L);
+            long now = bytesWrittenToClients(server);
+            if (now != last) {
+                last = now;
+                stableSince = System.nanoTime();
+            } else if (now > floor && System.nanoTime() - stableSince >= 500_000_000L) {
+                return now;
+            }
+        }
+        fail("the transport's write count did not move past " + floor + " and settle (last " + last + ")");
+        return -1L;
+    }
+
+    private static void readInto(InputStream in, java.io.ByteArrayOutputStream sink, long n) throws IOException {
+        byte[] buf = new byte[64 * 1024];
+        long left = n;
+        while (left > 0) {
+            int r = in.read(buf, 0, (int) Math.min(buf.length, left));
+            if (r < 0) {
+                fail("the stream ended " + left + " bytes short");
+            }
+            sink.write(buf, 0, r);
+            left -= r;
+        }
+    }
+
+    private static boolean insideAFrame(List<long[]> frames, long offset) {
+        for (long[] f : frames) {
+            if (f[0] < offset && offset < f[1]) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
