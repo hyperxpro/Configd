@@ -491,7 +491,8 @@ unfiltered session `latestSeq` is the buffer tip (the staleness clock); a driver
 cursor from it (the tip may include commits it has not received). A `HEARTBEAT` the server's outbound queue has no room
 for is skipped, and the next one is due an interval later: a full queue holds frames the client has yet to read, and a
 snapshot sent at the client's pace leaves the queue full when it ends, so a refused heartbeat is no sign the client is
-gone. A client that reads nothing is torn down by the slow-consumer ladder (§02 W8-6), not by its refused heartbeats.
+gone. A client that reads nothing is torn down by the slow-consumer ladder (§02 W8-6), not by its refused heartbeats,
+and its connection is then released as F10-3 describes.
 
 **F6-8a filtered-HEARTBEAT semantics** (a `0x03` session that got `SUBSCRIBE_OK.filtered = 1`, ADR-0045). The
 frame layout is unchanged; `latestSeq` is **re-typed as the drained-through covered-S**: the server MUST have
@@ -905,11 +906,21 @@ progress is **demoted** (`DEMOTED_TO_CATCHUP`, §07 — a non-fatal switch to ca
 draining are therefore **liveness-critical**, not optional "progress." A driver that consumes but never acks
 (or reads too slowly) will be demoted and ultimately quarantined.
 
-A teardown does not wait on the client. The server's farewell `ERROR_CLOSE` follows the frames already queued for
-the client, so it is best-effort: a reference server that has not written it within 2 s
-(`FanOutServer.BYE_WRITE_TIMEOUT_MS`) resets the connection, which releases the frames queued for it and its session
-slot. A driver that is not reading therefore gets a reset with no `ERROR_CLOSE`, a bare fatal close (§07 E3-4); one
-that reads promptly gets the framed code.
+A teardown does not wait on the client for good. The server's farewell `ERROR_CLOSE` follows the frames already
+queued for the client, so it is best-effort. A reference server keeps writing them while the client keeps reading,
+and resets the connection, which releases the frames queued for it and its session slot, when either of two bounds
+runs out first:
+
+- 2 s (`FanOutServer.BYE_WRITE_TIMEOUT_MS`) pass in which the socket takes no byte of them (bytes count as the socket
+  takes them, partial frames and TLS records included);
+- the farewell ceiling passes since the teardown: twice the slow-consumer policy's `queueWarnWindowMs` (§02 W8-6),
+  never less than 2 s, so 20 s by default (`FanOutServer.farewellCeilingMs`). A client that reads a byte now and then
+  cannot hold a torn-down session longer than that.
+
+A driver that is not reading therefore gets a reset with no `ERROR_CLOSE`, a bare fatal close (§07 E3-4), 2 s after
+the teardown. One that reads promptly gets the framed code after the frames queued before it, provided it reaches it
+within the ceiling: with the default queue of 64 snapshot chunks of 1 MiB, a driver reading at about 3.5 MB/s or
+faster does. One that reads more slowly than its backlog needs gets a reset at the ceiling.
 
 **F10-4 (quarantine is identity-stateful across reconnects).** Quarantine is keyed to the **certificate
 identity (DN)** and persists **across** connections: a reconnect by a quarantined identity is **refused** with

@@ -59,8 +59,25 @@ public final class FanOutServer implements FanOutEndpoint {
     
     static final int HANDSHAKE_TIMEOUT_MS = 2_000;
 
-    
+    /**
+     * How long a teardown waits for the socket to take another byte of the frames queued before the farewell
+     * {@code ERROR_CLOSE}, or of the farewell itself, before it gives the client up as not reading and resets the
+     * connection (RFC 06 F10-3). A client that keeps reading is waited for up to {@link #farewellCeilingMs}.
+     */
     static final int BYE_WRITE_TIMEOUT_MS = 2_000;
+
+    /**
+     * The longest a teardown waits for its farewell however the client reads: twice the slow-consumer policy's
+     * {@code queueWarnWindowMs}, and never less than {@link #BYE_WRITE_TIMEOUT_MS}. That is the longest a live session
+     * may go without write progress before the stall rule counts it (RFC 02 W8-6), and under the default policy a live
+     * client that reads nothing keeps its session for at least three windows before it is quarantined, so a client
+     * that reads a byte now and then holds a torn-down session for less time than one that reads nothing holds a live
+     * one. With the default window the ceiling is 20 s: a client reading at about 3.5 MB/s or more gets its farewell
+     * behind a full default queue of 64 snapshot chunks of 1 MiB.
+     */
+    static long farewellCeilingMs(SlowConsumerPolicyConfig policy) {
+        return Math.max(BYE_WRITE_TIMEOUT_MS, 2L * policy.queueWarnWindowMs());
+    }
 
     
     public static final String FIRST_FRAME_DEADLINE_PROP = "configd.edge.firstFrameDeadlineMs";
@@ -98,6 +115,7 @@ public final class FanOutServer implements FanOutEndpoint {
     private final int transportQueueFrames;
     private final int maxSessions;
     private final SlowConsumerGovernor governor;
+    private final long farewellCeilingMs;
     private final RegistryFanOutSessionMetrics metrics;
     private final Clock clock;
 
@@ -226,6 +244,7 @@ public final class FanOutServer implements FanOutEndpoint {
         }
         this.maxSessions = maxSessions;
         this.governor = java.util.Objects.requireNonNull(governor, "governor");
+        this.farewellCeilingMs = farewellCeilingMs(governor.config());
         this.metrics = java.util.Objects.requireNonNull(metrics, "metrics");
         this.clock = java.util.Objects.requireNonNull(clock, "clock");
         this.authorizer = authorizer; // nullable => no watch capability => driver fails closed
@@ -932,7 +951,7 @@ public final class FanOutServer implements FanOutEndpoint {
                 pendingBye.set(wantBye ? encodeBye(code, message) : null);
                 outbound.offer(POISON); // unblock the writer's take(); a full queue means it is not in take()
                 try {
-                    w.join(BYE_WRITE_TIMEOUT_MS);
+                    awaitWriterWhileItWrites(w);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }
@@ -976,6 +995,29 @@ public final class FanOutServer implements FanOutEndpoint {
                 // Pairs the onSubscriberConnected the session start counted. A token connection that
                 // closed before authenticating never connected, so it must not emit a phantom disconnect.
                 metrics.onSubscriberDisconnected();
+            }
+        }
+
+        /**
+         * Waits for the writer to drain the frames queued before the farewell and write the farewell, as long as the
+         * socket keeps taking them: it is given up once {@link #BYE_WRITE_TIMEOUT_MS} passes with no slice written, or
+         * once {@link #farewellCeilingMs} has passed in all (RFC 06 F10-3).
+         */
+        private void awaitWriterWhileItWrites(Thread w) throws InterruptedException {
+            long ceilingAtNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(farewellCeilingMs);
+            long written = bytesWritten.get();
+            while (true) {
+                long leftNanos = ceilingAtNanos - System.nanoTime();
+                if (leftNanos <= 0) {
+                    return;
+                }
+                w.join(java.time.Duration.ofNanos(
+                        Math.min(TimeUnit.MILLISECONDS.toNanos(BYE_WRITE_TIMEOUT_MS), leftNanos)));
+                long now = bytesWritten.get();
+                if (!w.isAlive() || now == written) {
+                    return;
+                }
+                written = now;
             }
         }
 

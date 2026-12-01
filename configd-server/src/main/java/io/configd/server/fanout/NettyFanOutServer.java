@@ -21,7 +21,6 @@ import io.configd.transport.TlsConfig;
 import io.configd.transport.TlsManager;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
-import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
@@ -83,6 +82,7 @@ public final class NettyFanOutServer implements FanOutEndpoint {
     
     private final int firstFrameDeadlineMs = FanOutServer.firstFrameDeadlineMs();
     private final SlowConsumerGovernor governor;
+    private final long farewellCeilingMs;
     private final RegistryFanOutSessionMetrics metrics;
     private final Clock clock;
     private final int workerThreads;
@@ -213,6 +213,7 @@ public final class NettyFanOutServer implements FanOutEndpoint {
         }
         this.maxSessions = maxSessions;
         this.governor = Objects.requireNonNull(governor, "governor");
+        this.farewellCeilingMs = FanOutServer.farewellCeilingMs(governor.config());
         this.metrics = Objects.requireNonNull(metrics, "metrics");
         this.clock = Objects.requireNonNull(clock, "clock");
         this.workerThreads = Integer.getInteger("configd.edge.netty.workerThreads",
@@ -715,40 +716,13 @@ public final class NettyFanOutServer implements FanOutEndpoint {
             }
         }
 
-        /**
-         * Writes the farewell ERROR_CLOSE and closes once it is out. The farewell queues behind every frame written
-         * before it, so a client that reads nothing never takes it; if it is not out within
-         * {@code FanOutServer.BYE_WRITE_TIMEOUT_MS} (the JDK transport's bound on the same write) the connection is
-         * reset, which fails and releases every queued frame and frees the session slot.
-         */
+        /** Writes the farewell ERROR_CLOSE and closes once it is out, within {@link BoundedFarewell}'s bounds. */
         private void writeByeThenClose(Channel ch, ErrorCode code, String message) {
             if (!ch.isActive()) {
                 ch.close();
                 return;
             }
-            ChannelFuture bye = ch.writeAndFlush(new EdgeFrame.ErrorClose(code, message));
-            if (bye.isDone()) {
-                ch.close();
-                return;
-            }
-            ScheduledFuture<?> deadline = ch.eventLoop().schedule(
-                    () -> reset(ch), FanOutServer.BYE_WRITE_TIMEOUT_MS, TimeUnit.MILLISECONDS);
-            bye.addListener(f -> {
-                deadline.cancel(false);
-                ch.close();
-            });
-        }
-
-        private void reset(Channel ch) {
-            if (!ch.isOpen()) {
-                return;
-            }
-            // SO_LINGER 0 makes the close a reset, so the kernel drops the bytes the peer never read rather than
-            // keeping them after the close.
-            ch.config().setOption(ChannelOption.SO_LINGER, 0);
-            // Closed from the pipeline head, below any SslHandler: its close_notify would wait behind the same unread
-            // bytes before the channel closed.
-            ch.pipeline().firstContext().close();
+            BoundedFarewell.closeAfter(ch.writeAndFlush(new EdgeFrame.ErrorClose(code, message)), farewellCeilingMs);
         }
     }
 }

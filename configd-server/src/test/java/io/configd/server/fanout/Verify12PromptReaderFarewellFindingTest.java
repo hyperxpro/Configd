@@ -24,7 +24,6 @@ import io.configd.transport.TlsManager;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -70,7 +69,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * long before notAfter gets the code. Before #111 the Netty transport closed only in the farewell's write listener,
  * so this client got the code there however long the drain took (the JDK transport already dropped it after 2 s).
  */
-@Tag("verify12-finding")
 @Timeout(value = 180, unit = TimeUnit.SECONDS)
 class Verify12PromptReaderFarewellFindingTest {
 
@@ -118,9 +116,13 @@ class Verify12PromptReaderFarewellFindingTest {
     }
 
     @AfterEach
-    void stop() {
+    void stop() throws InterruptedException {
         if (server != null) {
-            server.close();
+            // On a thread of its own and waited for a bounded time: close() is under test here, and one that hangs
+            // must fail the run rather than hold it.
+            Thread closer = Thread.ofPlatform().daemon().start(server::close);
+            closer.join(10_000);
+            assertTrue(!closer.isAlive(), "server.close() did not return within 10 s");
         }
     }
 

@@ -53,12 +53,15 @@ import static org.junit.jupiter.api.Assertions.fail;
 
 /**
  * Tearing down a connection whose client is behind (RFC 06 F10-3): the farewell {@code ERROR_CLOSE} queues behind the
- * frames the client has yet to read, so it is best-effort, and the teardown is bounded by
- * {@link FanOutServer#BYE_WRITE_TIMEOUT_MS} rather than by the client.
+ * frames the client has yet to read, so it is best-effort, and the teardown is bounded rather than left to the client.
+ * The connection is reset once {@link FanOutServer#BYE_WRITE_TIMEOUT_MS} passes with the socket taking nothing, and
+ * in any case at {@link FanOutServer#farewellCeilingMs}.
  *
  * <p>A client that keeps reading still gets the farewell after everything queued before it: the bound is a deadline
- * for the write, not a reason to skip it. On the Netty transport, the frames queued for a client that reads nothing
- * are released when the bound expires, plaintext and over TLS, where the reset bypasses the SslHandler's own close.
+ * for the write, not a reason to skip it. One that keeps reading, but too slowly to reach the farewell by the ceiling,
+ * is reset at the ceiling. On the Netty transport, a client that reads nothing is reset one bound after the teardown
+ * and the frames queued for it are released, plaintext and over TLS, where the reset bypasses the SslHandler's own
+ * close.
  */
 @Timeout(value = 120, unit = TimeUnit.SECONDS)
 class FanOutTeardownBoundTest {
@@ -104,7 +107,7 @@ class FanOutTeardownBoundTest {
     }
 
     @AfterEach
-    void stop() {
+    void stop() throws InterruptedException {
         for (Socket s : clients) {
             try {
                 s.setSoLinger(true, 0);
@@ -113,7 +116,11 @@ class FanOutTeardownBoundTest {
             }
         }
         if (server != null) {
-            server.close();
+            // On a thread of its own and waited for a bounded time: close() is under test here, and one that hangs
+            // must fail the run rather than hold it.
+            Thread closer = Thread.ofPlatform().daemon().start(server::close);
+            closer.join(10_000);
+            assertTrue(!closer.isAlive(), "server.close() did not return within 10 s");
         }
     }
 
@@ -162,6 +169,104 @@ class FanOutTeardownBoundTest {
                 "a client that keeps reading gets the farewell (after " + chunks + " snapshot chunks)");
         assertEquals(ErrorCode.FRAME_CORRUPT, bye.code());
         assertTrue(chunks > 0, "the farewell follows the snapshot frames queued before the teardown");
+    }
+
+    /**
+     * The client reads its snapshot steadily, but at 2 MB/s, so the frames queued at the teardown take far longer to
+     * drain than the ceiling: the socket takes bytes every few milliseconds, so the no-progress bound never fires, and
+     * the connection is reset at the ceiling rather than held until the client has read everything.
+     */
+    @ParameterizedTest(name = "{0} tls={1}")
+    @CsvSource({"JDK,false", "JDK,true", "NETTY,false", "NETTY,true"})
+    void aClientThatKeepsReadingTooSlowlyIsResetAtTheCeiling(String transport, boolean tls) throws Exception {
+        long rate = 2L * 1024 * 1024;
+        SlowConsumerPolicyConfig policy = new SlowConsumerPolicyConfig(
+                3_000L, 3, 10, 60_000L, 600_000L, 3, 3_600_000L, 3_600_000L, 4_096);
+        long ceilingMs = FanOutServer.farewellCeilingMs(policy);
+        assertEquals(6_000L, ceilingMs, "twice the stall window");
+        server = newServer(transport, tls, new SlowConsumerGovernor(policy, quiet(null)),
+                FanOutServer.DEFAULT_TRANSPORT_QUEUE_FRAMES, 256);
+        server.start();
+        Socket client = open(server.localPort(), tls);
+        client.getOutputStream().write(EdgeFrameCodec.encode(
+                new EdgeFrame.Subscribe(true, List.of(), 0L, -1L, "edge-teardown")));
+        client.getOutputStream().flush();
+        PacedInputStream paced = new PacedInputStream(client.getInputStream(), rate);
+        DataInputStream in = new DataInputStream(paced);
+        long readUntil = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        while (System.nanoTime() < readUntil) {
+            EdgeFrame f = readFrame(in);
+            assertTrue(!(f instanceof EdgeFrame.ErrorClose), "precondition: no teardown yet, got " + f);
+        }
+
+        byte[] corrupt = EdgeFrameCodec.encode(new EdgeFrame.CursorAck(1L));
+        corrupt[corrupt.length - 1] ^= 0x5A;
+        client.getOutputStream().write(corrupt);
+        client.getOutputStream().flush();
+        long tornDownAt = System.nanoTime();
+        long readBefore = paced.total();
+
+        EdgeFrame last = null;
+        String end;
+        while (true) {
+            try {
+                last = readFrame(in);
+            } catch (IOException e) {
+                end = e.toString();
+                break;
+            }
+            if (last instanceof EdgeFrame.ErrorClose) {
+                end = "farewell";
+                break;
+            }
+        }
+        long endedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - tornDownAt);
+        long readAfter = paced.total() - readBefore;
+        String detail = transport + " tls=" + tls + ": a client reading at " + rate + " B/s read " + readAfter
+                + " bytes after the teardown and its stream ended " + endedMs + " ms later by " + end
+                + " (ceiling " + ceilingMs + " ms)";
+        System.out.println("teardown-ceiling " + detail);
+        assertTrue(!(last instanceof EdgeFrame.ErrorClose), "the backlog cannot drain by the ceiling: " + detail);
+        assertTrue(endedMs >= ceilingMs - 500L, "a client that keeps reading is not reset before the ceiling: "
+                + detail);
+        assertTrue(endedMs <= ceilingMs + 6_000L, "nor held past it: " + detail);
+        assertTrue(readAfter >= 2 * rate, "precondition: the client kept reading after the teardown: " + detail);
+    }
+
+    /**
+     * A client that reads nothing is reset one bound after the teardown, on TLS too: the reset closes the channel below
+     * the SslHandler, whose own close would first wait its 3 s close_notify flush timeout behind the unread bytes.
+     */
+    @ParameterizedTest(name = "tls={0}")
+    @ValueSource(booleans = {false, true})
+    void nettyResetsAClientThatReadsNothingOneBoundAfterTheTeardown(boolean tls) throws Exception {
+        NettyFanOutServer netty = (NettyFanOutServer) newServer("NETTY", tls,
+                new SlowConsumerGovernor(SlowConsumerPolicyConfig.defaults(), quiet(null)), 8, 32);
+        server = netty;
+        netty.start();
+        Socket stalled = open(netty.localPort(), tls);
+        stalled.getOutputStream().write(EdgeFrameCodec.encode(
+                new EdgeFrame.Subscribe(true, List.of(), 0L, -1L, "edge-teardown")));
+        stalled.getOutputStream().flush();
+        awaitStableWriteCount(netty::bytesWrittenToClients);
+
+        byte[] corrupt = EdgeFrameCodec.encode(new EdgeFrame.CursorAck(1L));
+        corrupt[corrupt.length - 1] ^= 0x5A;
+        stalled.getOutputStream().write(corrupt);
+        stalled.getOutputStream().flush();
+        long tornDownAt = System.nanoTime();
+        long deadline = tornDownAt + TimeUnit.SECONDS.toNanos(20);
+        while (netty.acceptedConnections() > 0 && System.nanoTime() < deadline) {
+            Thread.sleep(10);
+        }
+        long releasedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - tornDownAt);
+        String detail = "tls=" + tls + ": the connection of a client that reads nothing was released " + releasedMs
+                + " ms after the teardown (bound " + FanOutServer.BYE_WRITE_TIMEOUT_MS + " ms)";
+        System.out.println("teardown-stalled " + detail);
+        assertEquals(0, netty.acceptedConnections(), detail);
+        assertTrue(releasedMs >= FanOutServer.BYE_WRITE_TIMEOUT_MS - 100L, "not before the bound: " + detail);
+        assertTrue(releasedMs < FanOutServer.BYE_WRITE_TIMEOUT_MS + 1_500L, "within the bound, well under the "
+                + "SslHandler's 3 s close_notify wait: " + detail);
     }
 
     /**
