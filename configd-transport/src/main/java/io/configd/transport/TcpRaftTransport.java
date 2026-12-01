@@ -937,9 +937,13 @@ public final class TcpRaftTransport implements RaftTransportEndpoint {
                 s.setKeepAlive(true);
                 DataOutputStream o = new DataOutputStream(s.getOutputStream());
 
-                // Publish before starting tasks so the writer/enqueue see them.
-                this.socket = s;
-                this.out = o;
+                // Publish before starting tasks so the writer/enqueue see them. A close() that ran during the
+                // handshake found no socket to close and has shut the executors down, so the socket is ours to
+                // close; one that runs after the publish takes it from close() instead, never both.
+                if (!publish(s, o)) {
+                    BoundedClose.closeWithin(s, HANDSHAKE_TIMEOUT_MS);
+                    return;
+                }
 
                 // Reader for any messages the peer sends back on this socket. When
                 // the peer closes (EOF/RST), the reader returns; we tear the
@@ -961,6 +965,13 @@ public final class TcpRaftTransport implements RaftTransportEndpoint {
                     connectionManager.markConnected(target);
                 }
                 connected = true;
+            } catch (RejectedExecutionException e) {
+                // The executor shut down between the publish and the submit. Whoever takes the published socket
+                // closes it: close() normally has already; if nothing has, it is ours.
+                Socket s = unpublish();
+                if (s != null) {
+                    BoundedClose.closeWithin(s, HANDSHAKE_TIMEOUT_MS);
+                }
             } catch (IOException e) {
                 synchronized (connectionManager) {
                     connectionManager.markDisconnected(target);
@@ -1026,10 +1037,13 @@ public final class TcpRaftTransport implements RaftTransportEndpoint {
          * (subject to {@link ConnectionManager} backoff).
          */
         private void teardown(Socket s) {
-            boolean wasLive = (this.socket == s);
-            if (wasLive) {
-                this.out = null;
-                this.socket = null;
+            boolean wasLive;
+            synchronized (this) {
+                wasLive = (this.socket == s);
+                if (wasLive) {
+                    this.out = null;
+                    this.socket = null;
+                }
             }
             closeQuietly(s);
             if (wasLive && !closed.get()) {
@@ -1042,14 +1056,29 @@ public final class TcpRaftTransport implements RaftTransportEndpoint {
             }
         }
 
-        /** Marks this connection closed and returns its socket, or null if none, for the caller to close. */
-        Socket close() {
-            closed.set(true);
+        /** Publishes a connected socket, unless this connection or the transport has closed meanwhile. */
+        private synchronized boolean publish(Socket s, DataOutputStream o) {
+            if (closed.get() || !running.get()) {
+                return false;
+            }
+            this.socket = s;
+            this.out = o;
+            return true;
+        }
+
+        /** Takes the published socket, or null if close() or a teardown already has. */
+        private synchronized Socket unpublish() {
             Socket s = socket;
             out = null;
             socket = null;
-            queue.clear();
             return s;
+        }
+
+        /** Marks this connection closed and returns its socket, or null if none, for the caller to close. */
+        synchronized Socket close() {
+            closed.set(true);
+            queue.clear();
+            return unpublish();
         }
     }
 }

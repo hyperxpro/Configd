@@ -4,7 +4,6 @@ import io.configd.common.NodeId;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -29,7 +28,7 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Round-12 finding V12-2: {@link TcpRaftTransport#close()} racing an outbound connect whose TLS handshake is still in
+ * Round-12 finding V12-3: {@link TcpRaftTransport#close()} racing an outbound connect whose TLS handshake is still in
  * flight leaves the connected socket open for good.
  *
  * <p>{@code close()} marks each {@code PeerConnection} closed and takes the socket it has published, which is none
@@ -43,7 +42,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * {@code close()} called 300 ms after the dial, so it lands inside the handshake. Control: 0 ms, so the connection
  * is up (reader and writer running) when {@code close()} runs, and the peer sees the end of the stream.
  */
-@Tag("verify12-finding")
 @Timeout(value = 60, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class Verify12RaftCloseDuringHandshakeFindingTest {
 
@@ -97,7 +95,10 @@ class Verify12RaftCloseDuringHandshakeFindingTest {
             peer.close();
         }
         if (transport != null) {
-            transport.close();
+            // Bounded: close() is under test here, and one that hangs must fail the run rather than hold it.
+            Thread closer = Thread.ofPlatform().daemon().start(transport::close);
+            closer.join(10_000);
+            assertTrue(!closer.isAlive(), "TcpRaftTransport.close() did not return within 10 s");
         }
     }
 
