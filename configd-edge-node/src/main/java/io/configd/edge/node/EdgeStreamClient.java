@@ -6,6 +6,7 @@ import io.configd.common.auth.CredentialExpiryPolicy;
 import io.configd.distribution.wire.EdgeFrame;
 import io.configd.distribution.wire.EdgeFrameCodec;
 import io.configd.edge.EdgeClientCore;
+import io.configd.transport.BoundedClose;
 import io.configd.transport.TlsConfig;
 import io.configd.transport.TlsManager;
 
@@ -684,7 +685,9 @@ public final class EdgeStreamClient implements AutoCloseable {
                 return;
             }
             LOG.fine(() -> "edge connection teardown: " + why);
-            closeQuietly(socket);   // unblocks the reader's blocking read
+            // Unblocks the reader's blocking read. Bounded: over mTLS a graceful close waits for a write blocked on a
+            // server that reads nothing, and only the reset it falls back to fails that write.
+            BoundedClose.closeWithin(socket, HANDSHAKE_TIMEOUT_MS);
             outbound.offer(POISON); // unblocks the writer's blocking take
             postClosed();           // unblocks the session loop's poll
             // A reader parked on a FULL inbound queue is not unblocked by the socket
