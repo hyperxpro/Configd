@@ -54,3 +54,6 @@ desktop.ini
 # reproducible counterexamples are the committed seeded-bug cfgs + recipe instead
 # (spec/ConsensusSpec-ackonappend.cfg, spec/SnapshotInstallSpec-truncatebeforepersist.cfg).
 spec/states/
+
+# Jars staged by the kubernetes-deploy CI job for its image.
+gates/k8s/libs/
