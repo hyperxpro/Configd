@@ -104,6 +104,25 @@ class Verify16ReresolutionPropertyTest {
         assertTrue(all && tookMs < 2_000, "other virtual-thread work is not stalled: " + tookMs + " ms");
     }
 
+    /** A 700 ms lookup leaves the connect 300 ms of the 1000 ms timeout: a blackholed address fails at ~1000 ms. */
+    @Test
+    void theConnectAfterASlowLookupGetsOnlyWhatIsLeftOfTheTimeout() throws Exception {
+        String name = "slowok-" + System.nanoTime() + ".r16.test";
+        Verify15SlowDnsResolverProvider.map(name, InetAddress.getByName("10.255.255.1")); // blackholed
+        Verify15SlowDnsResolverProvider.delay(name, 700L);
+        long start = System.nanoTime();
+        IOException failed = null;
+        try (java.net.Socket s = new java.net.Socket()) {
+            BoundedConnect.connect(s, name, 9, 1_000);
+        } catch (IOException e) {
+            failed = e;
+        }
+        long tookMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+        System.out.println("V16 jdk remainder: " + failed + " after " + tookMs + " ms");
+        assertTrue(failed instanceof SocketTimeoutException, "the connect timed out: " + failed);
+        assertTrue(tookMs >= 900 && tookMs < 1_500, "lookup and connect within 1000 ms together: " + tookMs + " ms");
+    }
+
     private static List<String> lookups(String name) {
         return Verify15SlowDnsResolverProvider.LOOKUP_THREADS.stream().filter(s -> s.startsWith(name + "@")).toList();
     }

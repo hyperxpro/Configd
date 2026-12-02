@@ -63,6 +63,39 @@ class Verify16NettyLookupThreadPropertyTest {
                 "every lookup ran on a name-lookup virtual thread, none on an event loop: " + threads);
     }
 
+    /**
+     * A lookup that takes 700 ms leaves the TCP connect what is left of the 1000 ms connect timeout: against a
+     * blackholed address the dial fails about 1000 ms after it began, so the next dial's lookup starts about one
+     * backoff later, not 700 + 1000 ms later.
+     */
+    @Test
+    void theConnectAfterASlowLookupGetsOnlyWhatIsLeftOfTheConnectTimeout() throws Exception {
+        String name = "slowok-" + System.nanoTime() + ".r16.test";
+        NettySlowDnsResolverProvider.map(name, InetAddress.getByName("10.255.255.1")); // blackholed: no SYN-ACK, no RST
+        NettySlowDnsResolverProvider.delay(name, 700L);
+        NettyRaftTransport node = new NettyRaftTransport(NodeId.of(1), new InetSocketAddress("127.0.0.1", 0),
+                Map.of(NodeId.of(3), InetSocketAddress.createUnresolved(name, 9)), null, msg -> { });
+        transports.add(node);
+        node.start();
+        node.send(NodeId.of(3), new FrameCodec.Frame(MessageType.APPEND_ENTRIES, 1, 1L, new byte[16]));
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+        List<Long> starts = List.of();
+        while (System.nanoTime() < until) {
+            starts = NettySlowDnsResolverProvider.LOOKUP_THREADS.stream().filter(s -> s.startsWith(name + "@"))
+                    .map(s -> Long.parseLong(s.substring(s.lastIndexOf("@t=") + 3))).toList();
+            if (starts.size() >= 2) {
+                break;
+            }
+            Thread.sleep(20);
+        }
+        assertTrue(starts.size() >= 2, "precondition: the node dialled twice: " + starts);
+        long gapMs = TimeUnit.NANOSECONDS.toMillis(starts.get(1) - starts.get(0));
+        System.out.println("V16 netty remainder: second lookup " + gapMs + " ms after the first (lookup 700 ms, "
+                + "connect timeout 1000 ms in all)");
+        assertTrue(gapMs < 1_500, "lookup and connect together within the 1000 ms connect timeout, then the backoff: "
+                + gapMs + " ms");
+    }
+
     private static boolean sendUntil(NettyRaftTransport node, CountDownLatch reached, long withinMs)
             throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(withinMs);
