@@ -525,6 +525,67 @@ jobs:
           path: '**/target/surefire-reports/*.xml'
           retention-days: 7
 
+  kubernetes-deploy:
+    # Deploys deploy/kubernetes/ as shipped onto a three-node kind cluster, using the runtime image built
+    # from docker/Dockerfile.runtime, and runs gates/k8s-deploy.sh: bootstrap, 3/3 Ready, replicated
+    # writes, one voter down, and its rejoin at a new pod IP. Nightly only and excluded from ci-success
+    # (a skipped job there would fail every PR run), like the other container-backed jobs.
+    if: github.event_name == 'schedule' || github.event.inputs.run_full_nightly == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4.3.1
+
+      - name: Build the runtime image
+        run: docker build -f docker/Dockerfile.runtime -t configd:k8s-gate .
+        timeout-minutes: 40
+
+      - name: Create a three-node kind cluster
+        uses: helm/kind-action@v1.15.2
+        with:
+          version: v0.33.0
+          node_image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+          kubectl_version: v1.37.0
+          config: gates/k8s/kind-cluster.yaml
+          cluster_name: configd
+          wait: 180s
+
+      - name: Load the image into the cluster
+        run: kind load docker-image configd:k8s-gate --name configd
+
+      - name: Validate the manifests
+        run: |
+          set -euo pipefail
+          kubectl apply --dry-run=client -f deploy/kubernetes/configd-bootstrap.yaml -f deploy/kubernetes/configd-statefulset.yaml
+          kubectl create namespace configd
+          kubectl apply --dry-run=server -f deploy/kubernetes/configd-bootstrap.yaml -f deploy/kubernetes/configd-statefulset.yaml
+
+      - name: Deploy and exercise the cluster
+        run: |
+          set -o pipefail
+          bash gates/k8s-deploy.sh 2>&1 | tee "$RUNNER_TEMP/k8s-gate-run.log"
+        env:
+          CONFIGD_IMAGE: configd:k8s-gate
+          K8S_GATE_LOG_DIR: ${{ runner.temp }}/k8s-gate
+        timeout-minutes: 25
+
+      - name: Collect diagnostics
+        if: failure() || cancelled()
+        run: |
+          bash gates/k8s-deploy.sh --diagnose
+          cp "$RUNNER_TEMP/k8s-gate-run.log" "$RUNNER_TEMP/k8s-gate/" 2>/dev/null || true
+        env:
+          CONFIGD_IMAGE: configd:k8s-gate
+          K8S_GATE_LOG_DIR: ${{ runner.temp }}/k8s-gate
+
+      - name: Upload kubectl describe output and pod logs
+        uses: actions/upload-artifact@v4.6.2
+        if: failure() || cancelled()
+        with:
+          name: kubernetes-deploy-diagnostics
+          path: ${{ runner.temp }}/k8s-gate
+          retention-days: 14
+
   ci-success:
     # Make THIS the sole required status check in branch protection. `if: always()` so a failed or
     # cancelled upstream still yields a red result: a skipped aggregator reads as "no result" to

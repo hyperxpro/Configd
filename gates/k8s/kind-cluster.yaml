@@ -1,0 +1,14 @@
+# Three schedulable nodes for gates/k8s-deploy.sh: the StatefulSet's required pod anti-affinity puts
+# each voter on its own node. The control-plane node takes workloads too (no taint), which saves a fourth
+# node container on a small runner.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    kubeadmConfigPatches:
+      - |
+        kind: InitConfiguration
+        nodeRegistration:
+          taints: []
+  - role: worker
+  - role: worker
