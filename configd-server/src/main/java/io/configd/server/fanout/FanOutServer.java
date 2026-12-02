@@ -534,6 +534,16 @@ public final class FanOutServer implements FanOutEndpoint {
         
         private volatile ScheduledFuture<?> expiryTask;
 
+        /**
+         * A token connection's pre-auth deadline, kept by a timer rather than by the reader: {@code SSLSocket.read}
+         * consumes TLS 1.3 post-handshake messages (KeyUpdate) inside one call, each underlying read under the timeout
+         * set before the call, so a client sending one now and then never lets the reader check its deadline.
+         */
+        private volatile ScheduledFuture<?> preAuthDeadlineTask;
+
+        /** Set once, by whichever comes first: the reader taking the first pre-auth frame, or the pre-auth deadline. */
+        private final AtomicBoolean preAuthSettled = new AtomicBoolean();
+
         
         private volatile byte wireVersion = EdgeFrameCodec.EDGE_WIRE_VERSION;
 
@@ -599,9 +609,13 @@ public final class FanOutServer implements FanOutEndpoint {
                 // is DISARMED (deadline 0, soTimeout 0) once the first BUSINESS frame is routed - not the
                 // first frame - so a token connection stays bounded across BOTH its pre-auth AUTH window
                 // and (after re-arm on auth) its pre-SUBSCRIBE window; an established subscriber is idle
-                // by design and its liveness rides the HEARTBEAT.
+                // by design and its liveness rides the HEARTBEAT. The pre-auth window is also kept by a timer
+                // (armPreAuthDeadline), since a TLS read can outlast it.
                 long deadlineNanos =
                         System.nanoTime() + (long) firstFrameDeadlineMs() * 1_000_000L;
+                if (authGated) {
+                    armPreAuthDeadline(deadlineNanos);
+                }
                 while (alive.get() && running.get()) {
                     EdgeFrame frame = readFrame(in, deadlineNanos);
                     if (frame == null) {
@@ -613,6 +627,12 @@ public final class FanOutServer implements FanOutEndpoint {
                     // routed to the session; business frames fall through to routeBusinessFrame.
                     if (authGated) {
                         if (!authState.isAuthenticated()) {
+                            if (!preAuthSettled.compareAndSet(false, true)) {
+                                // The deadline passed as this frame arrived: the connection is reaped, not admitted.
+                                expireFirstFrameDeadline();
+                                return;
+                            }
+                            cancelPreAuthDeadline();
                             admitPreAuth(frame);
                             if (authState.isAuthenticated()) {
                                 // RE-ARM a fresh pre-SUBSCRIBE window on authentication so an
@@ -644,8 +664,7 @@ public final class FanOutServer implements FanOutEndpoint {
                 // The first-frame deadline elapsed with no (complete) routed frame - a slow-loris.
                 // Reaped + counted; the deadline is disarmed after the first frame, so a
                 // post-SUBSCRIBE idle subscriber never reaches here.
-                metrics.onFirstFrameTimeout();
-                close(ErrorCode.PROTOCOL_VIOLATION, "pre-SUBSCRIBE first-frame deadline elapsed");
+                expireFirstFrameDeadline();
             } catch (EdgeFrameCodec.CodecException e) {
                 close(e.code(), "decode error: " + e.getMessage());
             } catch (IOException e) {
@@ -753,6 +772,37 @@ public final class FanOutServer implements FanOutEndpoint {
             expiryTask = authExpiryScheduler.schedule(
                     () -> tearDownOffScheduler(ErrorCode.CREDENTIAL_EXPIRED, EdgeCertGate.CERT_EXPIRED_MESSAGE),
                     delay, TimeUnit.MILLISECONDS);
+        }
+
+        /**
+         * Reaps the connection at its pre-auth deadline from {@link #authExpiryScheduler}, unless the reader has taken
+         * the first frame by then. A token connection always has the scheduler (it exists whenever token auth is on).
+         */
+        private void armPreAuthDeadline(long deadlineNanos) {
+            try {
+                preAuthDeadlineTask = authExpiryScheduler.schedule(() -> {
+                    if (preAuthSettled.compareAndSet(false, true)) {
+                        // Off the scheduler: the teardown's bye write is bounded by a reset the scheduler runs.
+                        Thread.ofVirtual().name("edge-deadline-teardown").start(this::expireFirstFrameDeadline);
+                    }
+                }, deadlineNanos - System.nanoTime(), TimeUnit.NANOSECONDS);
+            } catch (java.util.concurrent.RejectedExecutionException serverClosing) {
+                // close() shuts the scheduler down after closing every socket, this one included.
+            }
+        }
+
+        private void cancelPreAuthDeadline() {
+            ScheduledFuture<?> t = preAuthDeadlineTask;
+            if (t != null) {
+                t.cancel(false);
+                preAuthDeadlineTask = null;
+            }
+        }
+
+        /** The first-frame deadline has passed, as the reader's read timeout or the pre-auth timer found. */
+        private void expireFirstFrameDeadline() {
+            teardown(ErrorCode.PROTOCOL_VIOLATION, "pre-SUBSCRIBE first-frame deadline elapsed",
+                    ErrorCode.PROTOCOL_VIOLATION.name(), true);
         }
 
         
@@ -929,12 +979,23 @@ public final class FanOutServer implements FanOutEndpoint {
             teardown(code, message, code.name());
         }
 
-        
         private void teardown(ErrorCode code, String message, String metricReason) {
+            teardown(code, message, metricReason, false);
+        }
+
+        /**
+         * @param firstFrameTimeout whether this is the first-frame deadline's reap, counted only by the teardown that
+         *                          closes the connection, since the reader and the pre-auth timer can both find it
+         */
+        private void teardown(ErrorCode code, String message, String metricReason, boolean firstFrameTimeout) {
             if (!alive.compareAndSet(true, false)) {
                 return;
             }
+            if (firstFrameTimeout) {
+                metrics.onFirstFrameTimeout();
+            }
             cancelExpiry();
+            cancelPreAuthDeadline();
             FanOutConnectionDriver d = driver;
             FanOutSessionCore s = (d != null) ? d.session() : null;
             // Best-effort: try to push a final ERROR_CLOSE before the socket dies, stamping the
