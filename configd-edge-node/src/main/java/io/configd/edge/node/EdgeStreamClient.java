@@ -7,6 +7,7 @@ import io.configd.distribution.wire.EdgeFrame;
 import io.configd.distribution.wire.EdgeFrameCodec;
 import io.configd.edge.EdgeClientCore;
 import io.configd.transport.BoundedClose;
+import io.configd.transport.BoundedConnect;
 import io.configd.transport.TlsConfig;
 import io.configd.transport.TlsHandshake;
 import io.configd.transport.TlsManager;
@@ -455,7 +456,7 @@ public final class EdgeStreamClient implements AutoCloseable {
         Socket socket = new CountingSocket(bytesRead);
         boolean ok = false;
         try {
-            socket.connect(new InetSocketAddress(host, port), CONNECT_TIMEOUT_MS);
+            BoundedConnect.connect(socket, host, port, CONNECT_TIMEOUT_MS);
             if (tlsManager != null) {
                 SSLSocketFactory factory = tlsManager.currentContext().getSocketFactory();
                 SSLSocket ssl = (SSLSocket) factory.createSocket(socket, host, port, true);

@@ -14,12 +14,12 @@ import io.configd.client.tls.ClientTls;
 import io.configd.distribution.wire.EdgeFrame;
 import io.configd.distribution.wire.EdgeFrameCodec;
 import io.configd.transport.BoundedClose;
+import io.configd.transport.BoundedConnect;
 
 import javax.net.ssl.SSLException;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
-import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.util.concurrent.CompletableFuture;
@@ -82,7 +82,7 @@ public final class EdgeConnection implements WatchLink {
                         limits.connectTimeoutMs(), limits.handshakeTimeoutMs());
             } else {
                 s = new Socket();
-                s.connect(new InetSocketAddress(address.host(), address.port()), limits.connectTimeoutMs());
+                BoundedConnect.connect(s, address.host(), address.port(), limits.connectTimeoutMs());
             }
         } catch (SSLException tlsFailure) {
             // A handshake failure is an authentication failure (our cert rejected, or the server endpoint

@@ -4,7 +4,6 @@ import io.configd.common.NodeId;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -25,21 +24,19 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * V15-4: the Raft connector's per-dial bound of RFC 06 F13-7 leaves the name lookup out.
+ * Regression test for round-15 finding V15-4: the Raft connector's per-dial bound of RFC 06 F13-7 includes the peer's
+ * name lookup.
  * <p>
- * F13-7: "every dial of the JDK transport runs on one connector thread, so a listener at a peer's address that accepts
- * and then stalls or paces its handshake delays the dial to every other peer by at most the connect timeout plus the
- * handshake timeout (3 s) per dial". {@code TcpRaftTransport.createClientSocket} builds
- * {@code new InetSocketAddress(address.getHostString(), port)} on that thread, which resolves the peer's name with no
- * bound of its own: {@code CONNECT_TIMEOUT_MS} applies to the TCP connect after it. A peer whose name the resolver does
- * not answer for (a resolver timeout is 5 s per attempt and server under glibc's defaults) holds the connector for the
- * whole lookup, on every dial (a failed lookup is cached for only 10 s), and every other peer's dial waits behind it.
+ * Every dial of the JDK transport runs on one connector thread. The lookup runs within {@code CONNECT_TIMEOUT_MS}
+ * together with the TCP connect ({@link BoundedConnect}), so a peer whose name the resolver does not answer for (a
+ * resolver timeout is 5 s per attempt and server under glibc's defaults) holds the connector for no longer than a
+ * connect timeout, and the dial to every other peer waits behind it by at most the connect timeout plus the handshake
+ * timeout (3 s).
  * <p>
  * The test resolver ({@link Verify15SlowDnsResolverProvider}) fails names under {@code .v15-slow.invalid} after 10 s.
- * Peer 2 is such a name; peer 3 is a real node. Expected per F13-7: peer 3 is reached within 3 s + 3 s of slack.
- * Control ({@code slow = false}): peer 2's name fails at once, as an NXDOMAIN does.
+ * Peer 2 is such a name; peer 3 is a real node, reached within 3 s + 3 s of slack. Control ({@code slow = false}):
+ * peer 2's name fails at once, as an NXDOMAIN does.
  */
-@Tag("verify15-finding")
 @Timeout(value = 90, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class Verify15RaftConnectorDnsFindingTest {
 

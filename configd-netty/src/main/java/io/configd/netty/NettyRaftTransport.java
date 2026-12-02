@@ -2,6 +2,7 @@ package io.configd.netty;
 
 import io.configd.common.Clock;
 import io.configd.common.NodeId;
+import io.configd.transport.BoundedConnect;
 import io.configd.transport.ConnectionManager;
 import io.configd.transport.FrameCodec;
 import io.configd.transport.InboundMessage;
@@ -701,10 +702,40 @@ public final class NettyRaftTransport implements RaftTransportEndpoint {
                 connectInFlight.set(false);
                 return;
             }
+            if (!address.isUnresolved()) {
+                connectTo(address, RaftWireProtocol.CONNECT_TIMEOUT_MS);
+                return;
+            }
+            // A peer whose name did not resolve at boot. Bootstrap would resolve it on this event loop, blocking every
+            // channel the loop serves for as long as the resolver takes; resolve it off the loop, within the connect
+            // timeout, and connect with what is left of it.
+            long startNanos = System.nanoTime();
+            BoundedConnect.resolveAsync(address.getHostString(), address.getPort(), RaftWireProtocol.CONNECT_TIMEOUT_MS)
+                    .whenComplete((resolved, lookupFailed) -> {
+                        int leftMs = RaftWireProtocol.CONNECT_TIMEOUT_MS
+                                - (int) TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+                        try {
+                            worker.execute(() -> {
+                                if (closed.get() || !running.get()) {
+                                    connectInFlight.set(false);
+                                } else if (lookupFailed != null || leftMs <= 0) {
+                                    onConnectFailed(); // as a connect timeout: backed off, retried
+                                } else {
+                                    connectTo(resolved, leftMs);
+                                }
+                            });
+                        } catch (RejectedExecutionException shuttingDown) {
+                            connectInFlight.set(false);
+                        }
+                    });
+        }
+
+        /** {@link #connect()} once {@code target} is resolved: the TCP connect, then the handshake, on the loop. */
+        private void connectTo(InetSocketAddress target, int connectTimeoutMs) {
             Bootstrap b = new Bootstrap()
                     .group(worker)
                     .channel(transport.clientChannelClass())
-                    .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, RaftWireProtocol.CONNECT_TIMEOUT_MS)
+                    .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, connectTimeoutMs)
                     .option(ChannelOption.ALLOCATOR, PooledByteBufAllocator.DEFAULT)
                     .option(ChannelOption.TCP_NODELAY, true)
                     .option(ChannelOption.SO_KEEPALIVE, true)
@@ -727,7 +758,7 @@ public final class NettyRaftTransport implements RaftTransportEndpoint {
             } else if (clientChannel == IoUringSocketChannel.class) {
                 b.option(IoUringChannelOption.TCP_USER_TIMEOUT, OUTBOUND_ACK_TIMEOUT_MS);
             }
-            ChannelFuture cf = b.connect(address);
+            ChannelFuture cf = b.connect(target);
             cf.addListener((ChannelFuture f) -> {
                 if (!f.isSuccess()) {
                     onConnectFailed();
