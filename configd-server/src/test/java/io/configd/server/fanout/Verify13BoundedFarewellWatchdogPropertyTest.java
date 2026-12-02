@@ -35,9 +35,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * through {@code System.nanoTime()} and by the embedded loop's scheduler alike.
  *
  * <ul>
- *   <li>no byte taken: reset at the first 2 s step, not before;</li>
- *   <li>bytes taken every second: never reset for lack of progress, reset at the ceiling and not before;</li>
- *   <li>bytes taken, then none: reset at the step after the stall;</li>
+ *   <li>no byte taken: reset 2 s after the farewell, not before;</li>
+ *   <li>bytes taken every half second: never reset for lack of progress, reset at the ceiling and not before;</li>
+ *   <li>bytes taken, then none: reset 2 s after the last byte;</li>
  *   <li>the farewell completes: a plain close, and the watchdog leaves no task scheduled behind;</li>
  *   <li>two farewells on one channel: one close, no error;</li>
  *   <li>a ceiling below the step is honoured;</li>
@@ -144,16 +144,17 @@ class Verify13BoundedFarewellWatchdogPropertyTest {
     }
 
     @Test
-    void aSocketThatStopsTakingIsResetAStepAfterTheStall() throws Exception {
+    void aSocketThatStopsTakingIsResetTheBoundAfterItsLastByte() throws Exception {
         HeldSocket socket = new HeldSocket();
         EmbeddedChannel ch = channel(socket);
         long start = System.nanoTime();
         BoundedFarewell.closeAfter(ch.writeAndFlush(Unpooled.wrappedBuffer(new byte[64])), 60_000L);
         runFor(ch, start, 500);
+        long tookAt = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
         socket.take(10); // progress at ~500 ms, then none
         long at = closedAt(ch, start, 3 * STEP + 1_500);
-        // Not before a full step without progress; by the step after the stall at the latest.
-        assertTrue(at >= 500 + STEP - 50 && at <= 2 * STEP + 500, "reset one step after the stall, got " + at + " ms");
+        assertTrue(at >= tookAt + STEP - 50 && at <= tookAt + STEP + 500,
+                "reset 2 s after the last byte (taken at " + tookAt + " ms), got " + at + " ms");
     }
 
     @Test

@@ -14,7 +14,6 @@ import io.configd.store.ConfigSnapshot;
 import io.configd.store.HamtMap;
 import io.configd.store.VersionedValue;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -30,23 +29,19 @@ import java.util.function.BooleanSupplier;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Round-13 finding V13-2: the no-progress bound is not the "2 s in which the socket takes no byte" RFC 06 F10-3 states.
- * Both transports sample the write count at fixed 2 s steps counted from the teardown ({@code BoundedFarewell.Watchdog}
- * reschedules itself every {@code BYE_WRITE_TIMEOUT_MS}; {@code FanOutServer.awaitWriterWhileItWrites} joins the writer
- * in 2 s slices) and reset only at a step whose whole preceding step saw no byte. A client that stops reading just
- * after a step is therefore reset almost two steps later: up to 4 s without a byte, not 2 s.
+ * The no-progress bound is the "2 s in which the socket takes no byte" RFC 06 F10-3 states, counted from the client's
+ * last byte, on both transports. A watchdog that sampled the write count at fixed 2 s steps from the teardown and
+ * reset only at a step whose whole preceding step saw no byte would reset a client that stops reading just after a
+ * step almost two steps later: up to 4 s without a byte.
  *
- * <p>RFC 06 F10-3 (#113): "resets the connection ... when either of two bounds runs out first: 2 s
- * ({@code FanOutServer.BYE_WRITE_TIMEOUT_MS}) pass in which the socket takes no byte of them". A client reads its
- * snapshot at 10 MB/s, sends a corrupt frame (teardown {@code FRAME_CORRUPT}, behind ~64 MiB of queued frames), keeps
- * reading for 2.2 s after it, then stops reading. The server's socket takes its last byte within milliseconds of the
- * stop; by the RFC the connection is released 2 s later. The test allows 2 s + 900 ms after the later of the teardown
- * and the stop.
+ * <p>A client reads its snapshot at 10 MB/s, sends a corrupt frame (teardown {@code FRAME_CORRUPT}, behind ~64 MiB of
+ * queued frames), keeps reading for 2.2 s after it, then stops reading. The server's socket takes its last byte within
+ * milliseconds of the stop, and the connection is released 2 s later. The test allows 2 s + 900 ms after the later of
+ * the teardown and the stop.
  *
  * <p>Control ({@code readAfterTeardownMs = -1000}): the client stops reading 1 s before the teardown, so its buffers
- * are full when the farewell is queued and the first 2 s step sees no byte: released 2 s after the teardown.
+ * are full when the farewell is queued: released 2 s after the teardown, the bound never running from before it.
  */
-@Tag("verify13-finding")
 @Timeout(value = 120, unit = TimeUnit.SECONDS)
 class Verify13StallDetectionGranularityFindingTest {
 

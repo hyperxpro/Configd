@@ -912,20 +912,22 @@ and resets the connection, which releases the frames queued for it and its sessi
 runs out first:
 
 - 2 s (`FanOutServer.BYE_WRITE_TIMEOUT_MS`) pass in which the socket takes no byte of them (bytes count as the socket
-  takes them, partial frames and TLS records included);
+  takes them, partial frames and TLS records included), counted from the later of the teardown and the last byte the
+  socket took, so a client that stops reading is reset 2 s after its last byte;
 - the farewell ceiling passes since the teardown: twice the slow-consumer policy's `queueWarnWindowMs` (§02 W8-6),
   never less than 2 s, so 20 s by default (`FanOutServer.farewellCeilingMs`). A client that reads a byte now and then
   cannot hold a torn-down session longer than that.
+
+A driver that is not reading therefore gets a reset with no `ERROR_CLOSE`, a bare fatal close (§07 E3-4), 2 s after
+the teardown, and one that stops reading after the teardown gets it 2 s after the server's socket took its last byte.
+One that reads promptly gets the framed code after the frames queued before it, provided it reaches it within the
+ceiling: with the default queue of 64 snapshot chunks of 1 MiB, a driver reading at about 3.5 MB/s or faster does. One
+that reads more slowly than its backlog needs gets a reset at the ceiling.
 
 Before authentication (the pre-auth window of a token edge, §03 AU4-5) nothing is queued for the client ahead of the
 farewell, so its ceiling is 2 s as well: the farewell of a pre-auth reject is out, or the connection reset, within 2 s
 of the reject however the client reads, including a client that keeps the socket taking bytes the server queues of
 its own accord, such as its answers to TLS 1.3 `KeyUpdate` requests.
-
-A driver that is not reading therefore gets a reset with no `ERROR_CLOSE`, a bare fatal close (§07 E3-4), 2 s after
-the teardown. One that reads promptly gets the framed code after the frames queued before it, provided it reaches it
-within the ceiling: with the default queue of 64 snapshot chunks of 1 MiB, a driver reading at about 3.5 MB/s or
-faster does. One that reads more slowly than its backlog needs gets a reset at the ceiling.
 
 **F10-4 (quarantine is identity-stateful across reconnects).** Quarantine is keyed to the **certificate
 identity (DN)** and persists **across** connections: a reconnect by a quarantined identity is **refused** with
