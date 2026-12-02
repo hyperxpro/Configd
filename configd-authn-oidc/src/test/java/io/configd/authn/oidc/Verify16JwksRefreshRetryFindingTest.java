@@ -8,7 +8,6 @@ import com.nimbusds.jose.jwk.gen.ECKeyGenerator;
 import com.nimbusds.jose.jwk.source.JWKSource;
 import com.nimbusds.jose.proc.SecurityContext;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -31,20 +30,15 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Round-16 finding V16-1: a JWKS refresh holds the cache's refresh lock for twice the bound the round-15 fix documents.
+ * Regression test for round-16 finding V16-1: a JWKS refresh holds the cache's refresh lock for no longer than one
+ * fetch bound ({@code connectTimeoutMs + readTimeoutMs}).
  * <p>
- * {@link DeadlineResourceRetriever} bounds one fetch at {@code connectTimeoutMs + readTimeoutMs}, and
- * {@link OidcIssuerConfig} documents that "a JWKS or discovery fetch ends within connectTimeoutMs + readTimeoutMs in
- * all" and that {@code refreshTimeoutMs} "is how long a request waits for a refresh that another request is running".
- * But {@link OidcIssuerConfig#buildJwkSource} also turns on Nimbus's {@code retrying(true)}, and the
- * {@code RetryingJWKSetSource} sits under the cache: a refresh whose fetch hits the deadline fetches once more, under
- * the same lock. The lock is held for {@code 2 x (connect + read)}. A request that arrives during the refresh and whose
- * {@code refreshTimeoutMs} is above the documented bound but below twice it is refused ("Timeout while waiting for
- * cache refresh"), while the refreshing request itself is served the stale keys by the outage-tolerance layer: during
- * an IdP brown-out, outage tolerance serves one request and fails the ones queued behind it. Nothing validates
- * {@code refreshTimeoutMs} against the fetch bound.
+ * Nimbus's retry layer sits under the cache, so with retry on, a refresh whose fetch hit the {@link
+ * DeadlineResourceRetriever} deadline fetched once more under the same lock, holding it for {@code 2 x (connect +
+ * read)}. A request arriving during the refresh, with a {@code refreshTimeoutMs} above one fetch bound but below two,
+ * was refused while the refreshing request itself was served stale keys. {@link OidcIssuerConfig#buildJwkSource} now
+ * builds the source without retry, so the lock is released at the fetch bound and the queued request is served.
  */
-@Tag("verify16-finding")
 @Timeout(value = 90, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class Verify16JwksRefreshRetryFindingTest {
 

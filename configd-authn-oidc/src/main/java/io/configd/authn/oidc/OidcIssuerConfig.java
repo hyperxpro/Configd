@@ -154,9 +154,13 @@ final class OidcIssuerConfig {
 
     /**
      * The rotation-aware JWKS source: a positive TTL cache, refresh-ahead so no request pays the fetch,
-     * rate-limited forced refetch (bounds attacker-driven unknown-kid fetches - the DoS defence), retry, and
-     * outage tolerance (serve-stale-if-warm through a transient IdP blip). A token-supplied {@code jku}/
-     * {@code x5u} is never consulted: keys come only from this operator-pinned URL.
+     * rate-limited forced refetch (bounds attacker-driven unknown-kid fetches - the DoS defence), and outage
+     * tolerance (serve-stale-if-warm through a transient IdP blip). A token-supplied {@code jku}/{@code x5u} is never
+     * consulted: keys come only from this operator-pinned URL.
+     * <p>
+     * No retry layer: Nimbus retries under the cache's refresh lock, so a fetch that runs out its deadline would be
+     * fetched again while every other request waits, holding the lock for twice the fetch bound. A failed refresh is
+     * covered by outage tolerance and retried on a later request instead.
      */
     static JWKSource<SecurityContext> buildJwkSource(URL jwksUri, JwksSettings s) {
         DeadlineResourceRetriever retriever =
@@ -165,7 +169,7 @@ final class OidcIssuerConfig {
                 .cache(s.ttlMillis(), s.refreshTimeoutMillis())
                 .rateLimited(s.rateLimitMillis())
                 .outageTolerant(s.outageToleranceMillis())
-                .retrying(true);
+                .retrying(false);
         if (s.refreshAheadMillis() + s.refreshTimeoutMillis() < s.ttlMillis()) {
             builder.refreshAheadCache(s.refreshAheadMillis(), true);
         } else {
