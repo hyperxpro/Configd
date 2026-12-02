@@ -62,7 +62,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * "On a pre-auth close (a reject, or the deadline) the {@code ERROR_CLOSE} is out, or the connection reset". The
  * metric is counted once either way; the client is told nothing.
  *
- * <p>Plaintext token edge, deadline 200 ms, 60 clients in turn that connect, send nothing and read. Expected: each
+ * <p>Plaintext token edge, deadline 200 ms, 150 clients in turn that connect, send nothing and read. Expected: each
  * reads an {@code ERROR_CLOSE(PROTOCOL_VIOLATION)}. Control ({@code trigger = badToken}): each sends an AUTH with an
  * unknown token at once, a reject torn down on the reader thread; each reads its {@code ERROR_CLOSE(AUTH_FAIL)}.
  */
@@ -72,7 +72,7 @@ class Verify14PreAuthDeadlineByeFindingTest {
 
     private static final ShardResolver SINGLE_SHARD = t -> new int[]{0};
     private static final int DEADLINE_MS = 200;
-    private static final int CLIENTS = 60;
+    private static final int CLIENTS = 150;
 
     private static String priorDeadline;
 
