@@ -886,7 +886,7 @@ resumes at the cursor as F10-1 describes, and from `0` after a gap (F10-1c).
 | Limit | Value | Constant | Refusal mechanism |
 |---|---|---|---|
 | concurrent sessions (server-wide) | **1024** (default; **tunable** via `edge.fanout.transport.maxSessions`) | `DEFAULT_MAX_SESSIONS` | **silent: immediate TCP close BEFORE the handshake**, no `ErrorCode` frame (metric `edge_fanout_sessions_refused_total`) — a driver sees a connect/reset/EOF and **MUST retry with backoff** (do **not** treat it as a protocol error) |
-| TLS handshake | **2000 ms** for the whole handshake | `FanOutServer.HANDSHAKE_TIMEOUT_MS` | **silent close** (reset), no `ErrorCode` frame: there is no TLS session to carry one |
+| TLS handshake | **2000 ms** for the whole handshake | `FanOutServer.HANDSHAKE_TIMEOUT_MS` | **close without an `ErrorCode` frame**: there is no TLS session to carry one. The JDK transport sends the TLS alerts `user_canceled` and `close_notify`, then a FIN, then a TCP reset; the Netty transport sends the same two alerts and then a FIN once the ClientHello has arrived, and a bare FIN before it |
 | live watches per connection | **1024** | `MAX_LIVE_WATCHES_PER_CONNECTION` | a `BAD_SUBSCRIBE`-class reject **frame**; recoverable by `WATCH_CANCEL` (frees a live slot) |
 | lifetime `watch_id`s per connection | **16384** | `MAX_WATCH_IDS_PER_CONNECTION` | a `BAD_SUBSCRIBE`-class reject **frame**; **not** reclaimable in-connection (ids are never reused) — exhausting it ⇒ **reconnect** (a fresh connection resets the budget) |
 | watch target length | **1024 bytes** UTF-8 | `WatchTargetValidator.MAX_PATH_BYTES` | reject **frame** |
