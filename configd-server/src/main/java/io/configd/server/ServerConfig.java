@@ -199,7 +199,8 @@ public record ServerConfig(
                 throw new IllegalArgumentException(
                         "Invalid address format (expected host:port): " + parts[1]);
             }
-            result.put(NodeId.of(id), new InetSocketAddress(hostPort[0], Integer.parseInt(hostPort[1])));
+            // Unresolved: the Raft transport resolves the name on every dial, so a peer that moves is followed.
+            result.put(NodeId.of(id), InetSocketAddress.createUnresolved(hostPort[0], Integer.parseInt(hostPort[1])));
         }
         return Map.copyOf(result);
     }

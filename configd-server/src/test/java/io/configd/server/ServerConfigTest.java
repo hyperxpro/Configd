@@ -360,6 +360,16 @@ class ServerConfigTest {
         }
 
         @Test
+        void keepsAPeerHostNameUnresolvedForTheTransportToResolveOnEveryDial() {
+            // A name that does not resolve: the parse neither looks it up nor fails on it.
+            ServerConfig config = ServerConfig.parse(withPeerAddresses("2=configd-1.configd.invalid:9091"));
+            var a = config.peerAddresses().get(NodeId.of(2));
+            assertTrue(a.isUnresolved(), "the configured name is kept, not an address resolved at boot");
+            assertEquals("configd-1.configd.invalid", a.getHostString());
+            assertEquals(9091, a.getPort());
+        }
+
+        @Test
         void parsesMultiplePeerAddresses() {
             ServerConfig config = ServerConfig.parse(
                     withPeerAddresses("2=10.0.0.2:9092,3=10.0.0.3:9093"));

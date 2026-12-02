@@ -48,7 +48,8 @@ import java.util.logging.Logger;
  * <h2>Non-blocking send contract</h2>
  * Per the {@link RaftTransport} contract, {@link #send} is <strong>non-blocking</strong>.
  * Connect/handshake run only on {@link #connectExecutor} (a single dedicated thread),
- * never on the caller. The peer's name lookup and the TCP connect are bounded together
+ * never on the caller. Every dial resolves the peer's configured host name afresh, so a peer that
+ * moves to a new address is reached there; the lookup and the TCP connect are bounded together
  * ({@link BoundedConnect}, {@value #CONNECT_TIMEOUT_MS} ms); the TLS handshake is bounded in all by
  * {@link TlsHandshake#completeWithin} ({@value #HANDSHAKE_TIMEOUT_MS} ms; its read timeout is then
  * cleared so steady-state reads block normally). {@link #send} only enqueues:
@@ -785,12 +786,8 @@ public final class TcpRaftTransport implements RaftTransportEndpoint {
             Socket socket = new Socket();
             boolean ok = false;
             try {
-                if (address.isUnresolved()) {
-                    BoundedConnect.connect(socket, address.getHostString(), address.getPort(), CONNECT_TIMEOUT_MS);
-                } else {
-                    socket.connect(new InetSocketAddress(address.getAddress(), address.getPort()),
-                            CONNECT_TIMEOUT_MS);
-                }
+                // The configured name, resolved afresh on every dial, as on the TLS path.
+                BoundedConnect.connect(socket, address.getHostString(), address.getPort(), CONNECT_TIMEOUT_MS);
                 ok = true;
                 return socket;
             } finally {
