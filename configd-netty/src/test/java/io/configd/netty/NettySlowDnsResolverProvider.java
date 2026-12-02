@@ -41,7 +41,14 @@ public final class NettySlowDnsResolverProvider extends InetAddressResolverProvi
         FAILING.add(name);
     }
 
-    /** Round 16: the thread of each lookup, in order, as {@code name@thread}. */
+    private static final Map<String, Long> DELAYED = new ConcurrentHashMap<>();
+
+    /** Round 16: each lookup of {@code name} takes {@code ms} before it answers as mapped. */
+    static void delay(String name, long ms) {
+        DELAYED.put(name, ms);
+    }
+
+    /** Round 16: the thread of each lookup, in order, as {@code name@thread@t=nanoTime}. */
     static final java.util.List<String> LOOKUP_THREADS = new java.util.concurrent.CopyOnWriteArrayList<>();
 
     static final String SLOW_SUFFIX = ".netty-slow.invalid";
@@ -55,7 +62,16 @@ public final class NettySlowDnsResolverProvider extends InetAddressResolverProvi
             public Stream<InetAddress> lookupByName(String host, LookupPolicy lookupPolicy)
                     throws UnknownHostException {
                 Thread t = Thread.currentThread();
-                LOOKUP_THREADS.add(host + "@" + (t.isVirtual() ? "virtual:" : "platform:") + t.getName());
+                LOOKUP_THREADS.add(host + "@" + (t.isVirtual() ? "virtual:" : "platform:") + t.getName() + "@t="
+                        + System.nanoTime());
+                Long delayMs = DELAYED.get(host);
+                if (delayMs != null) {
+                    try {
+                        Thread.sleep(delayMs);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
                 if (FAILING.contains(host)) {
                     throw new UnknownHostException(host + ": the resolver failed (round-16 flap)");
                 }
