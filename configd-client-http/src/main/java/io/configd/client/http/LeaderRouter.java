@@ -14,21 +14,35 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Base64;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
 
 /**
  * Unary routing and retry engine: follows X-Leader-Hint (once, hop<2), backs off on hintless 503, honors Retry-After,
  * treats 504/mutation-timeout/other-5xx as indeterminate (retry-to-definite). Anti-SSRF: hint is bare NodeId
  * resolved only through operator NodeEndpoints map. Fresh replay stamp per attempt (load-bearing for retry).
+ * Each attempt ends within the request timeout, response body included, and reads at most
+ * {@link #MAX_RESPONSE_BYTES} of body; an attempt that does not is a failed attempt, retried under the retry policy.
  */
 final class LeaderRouter {
 
     private static final int MAX_HOPS = 1;
     private static final Duration MAX_RETRY_AFTER = Duration.ofSeconds(30);
+
+    /**
+     * The longest response body an attempt reads: twice the longest the server sends, a value at the 1 MiB limit
+     * (RFC 04 D8-3) in a {@code GET}; every other response body is one short line. The same bound as the largest edge
+     * frame ({@code EdgeFrameCodec.MAX_EDGE_FRAME_SIZE}), which carries one such value.
+     */
+    static final int MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 
     private final HttpClient httpClient;
     private final NodeEndpoints endpoints;
@@ -155,7 +169,31 @@ final class LeaderRouter {
             b.header(ReplayGuardSigner.TIMESTAMP_HEADER, stamp.timestamp());
             b.header(ReplayGuardSigner.NONCE_HEADER, stamp.nonce());
         }
-        return httpClient.send(b.build(), HttpResponse.BodyHandlers.ofByteArray());
+        // HttpRequest.timeout stops applying once the response headers have arrived, so the deadline here is what
+        // bounds the body: a node that sends it slowly, or never, would otherwise hold the call.
+        CompletableFuture<HttpResponse<byte[]>> call = httpClient.sendAsync(b.build(),
+                HttpResponse.BodyHandlers.limiting(HttpResponse.BodyHandlers.ofByteArray(), MAX_RESPONSE_BYTES));
+        try {
+            return call.get(TimeUnit.NANOSECONDS.convert(requestTimeout), TimeUnit.NANOSECONDS);
+        } catch (TimeoutException e) {
+            call.cancel(true); // aborts the exchange: its connection is closed, not left reading
+            throw new HttpTimeoutException("no complete response within " + requestTimeout.toMillis() + " ms");
+        } catch (InterruptedException e) {
+            call.cancel(true);
+            throw e;
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof IOException io) {
+                throw io;
+            }
+            if (cause instanceof RuntimeException re) {
+                throw re;
+            }
+            if (cause instanceof Error err) {
+                throw err;
+            }
+            throw new IOException(cause);
+        }
     }
 
     /** Applies the credential as an {@code Authorization} header (mTLS presents its identity at the TLS layer). */
