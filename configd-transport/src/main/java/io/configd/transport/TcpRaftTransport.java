@@ -4,6 +4,7 @@ import io.configd.common.Clock;
 import io.configd.common.NodeId;
 
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLHandshakeException;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLServerSocketFactory;
@@ -18,6 +19,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
 import java.security.cert.Certificate;
+import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.util.Map;
 import java.util.Objects;
@@ -508,8 +510,12 @@ public final class TcpRaftTransport implements RaftTransportEndpoint {
                         TlsHandshake.completeWithin(ssl, HANDSHAKE_TIMEOUT_MS);
                         ssl.setSoTimeout(inboundReadTimeoutMs);
                     } catch (IOException handshakeFailed) {
-                        // A failed/rejected handshake is not an authorized peer; drop (counted).
-                        transportMetrics.onPeerIdentityRejected();
+                        // Not an authorized peer: dropped. Counted as an identity rejection only when the peer
+                        // presented a certificate and it was refused; a handshake that never got that far (the
+                        // deadline, an EOF, a reset, a TCP health check) offered no identity to reject.
+                        if (certificateRefused(handshakeFailed)) {
+                            transportMetrics.onPeerIdentityRejected();
+                        }
                         if (running.get()) {
                             LOG.warning(() -> "Peer-identity handshake failed; dropping connection: "
                                     + handshakeFailed.getMessage());
@@ -658,6 +664,19 @@ public final class TcpRaftTransport implements RaftTransportEndpoint {
                 System.err.println("Inbound read error: " + e.getMessage());
             }
         }
+    }
+
+    /** Whether a handshake failed because this node's trust manager refused the certificate the peer presented. */
+    static boolean certificateRefused(IOException handshakeFailure) {
+        if (!(handshakeFailure instanceof SSLHandshakeException)) {
+            return false;
+        }
+        for (Throwable cause = handshakeFailure.getCause(); cause != null; cause = cause.getCause()) {
+            if (cause instanceof CertificateException) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
