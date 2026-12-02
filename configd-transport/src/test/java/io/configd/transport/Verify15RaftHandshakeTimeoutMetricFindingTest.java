@@ -4,17 +4,21 @@ import io.configd.common.NodeId;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.TrustManagerFactory;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.KeyStore;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -27,21 +31,16 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * V15-3: on the JDK Raft transport with identity binding enforced, a TLS handshake that does not complete, whether the
- * deadline of {@code TlsHandshake.completeWithin} resets it or the client simply closes, is counted as a rejected peer
- * identity ({@code configd_raft_peer_identity_mismatch}).
+ * Regression test for round-15 finding V15-3: on the JDK Raft transport with identity binding enforced, a TLS handshake
+ * that does not complete is not a rejected peer identity ({@code configd_raft_peer_identity_mismatch}).
  * <p>
- * {@code TcpRaftTransport.handleInboundConnection} calls {@code transportMetrics.onPeerIdentityRejected()} for every
- * {@code IOException} from the handshake. {@link RaftTransportMetrics#onPeerIdentityRejected} is documented as "a TLS
- * handshake whose certificate identity is not an authorized node, or a frame whose senderId ... does not match", and
- * the Netty Raft transport counts it only for a completed handshake whose certificate resolves to no authorized node
- * ({@code userEventTriggered}: {@code handshake.isSuccess() && enforced}). So on the JDK transport any unauthenticated
- * TCP client, a port scanner or a load balancer's TCP health check included, moves the security series, without a
- * certificate; on the Netty transport it does not.
- * <p>
- * Control: a peer with a CA-valid certificate whose identity is not in the allow-list is counted on both.
+ * A client that connects and sends nothing until the deadline of {@code TlsHandshake.completeWithin} resets it, one
+ * that connects and closes at once (a port scanner, a load balancer's TCP health check), and one that completes its
+ * side of the handshake without a certificate presented no identity, so none of them moves the security series, as on
+ * the Netty transport. A peer whose certificate is refused by the trust manager is still counted
+ * ({@code RaftPeerIdentityBindingTest}), as is a CA-valid certificate whose identity is not in the allow-list (the
+ * control here).
  */
-@Tag("verify15-finding")
 @Timeout(value = 90, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class Verify15RaftHandshakeTimeoutMetricFindingTest {
 
@@ -136,6 +135,37 @@ class Verify15RaftHandshakeTimeoutMetricFindingTest {
                 + rejected.get();
         System.out.println("V15-3 " + detail);
         assertEquals(0, rejected.get(), "no certificate was presented, so no identity was rejected: " + detail);
+    }
+
+    /** A TLS client that presents no certificate fails the handshake without offering an identity to reject. */
+    @Test
+    void aClientWithoutACertificateIsNotAPeerIdentityMismatch() throws Exception {
+        AtomicLong rejected = new AtomicLong();
+        TcpRaftTransport node = node(PeerIdentityPolicy.of("CN", Map.of("localhost", NodeId.of(2))), rejected);
+        KeyStore trust = KeyStore.getInstance("PKCS12");
+        try (InputStream in = Files.newInputStream(dir.resolve("trust.p12"))) {
+            trust.load(in, PASS);
+        }
+        TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+        tmf.init(trust);
+        SSLContext noCert = SSLContext.getInstance("TLSv1.3");
+        noCert.init(null, tmf.getTrustManagers(), null);
+        SSLSocket s = (SSLSocket) noCert.getSocketFactory().createSocket();
+        sockets.add(s);
+        s.connect(new InetSocketAddress("127.0.0.1", node.localPort()), 2_000);
+        s.setSoTimeout(TcpRaftTransport.HANDSHAKE_TIMEOUT_MS + 4_000);
+        try {
+            s.startHandshake();
+            // TLS 1.3: the client's side completes before the node has checked the (empty) certificate message; the
+            // node's refusal arrives as an alert on the first read.
+            while (s.getInputStream().read() >= 0) {
+                // drain
+            }
+        } catch (IOException refused) {
+            // the node refused the handshake
+        }
+        Thread.sleep(1_000); // let the node's reader finish
+        assertEquals(0, rejected.get(), "a client without a certificate presented no identity: " + rejected.get());
     }
 
     /** Control: a CA-valid certificate whose identity is not in the allow-list is a rejected peer identity. */

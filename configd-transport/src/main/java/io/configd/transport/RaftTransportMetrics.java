@@ -17,7 +17,10 @@ public interface RaftTransportMetrics {
      * {@code leaderId}/{@code candidateId} does not match the connection's verified {@link
      * io.configd.common.NodeId}. Backs the {@code configd_raft_peer_identity_mismatch} alert series.
      * Counted only when a {@link PeerIdentityPolicy} is {@linkplain PeerIdentityPolicy#enforced()
-     * enforced}.
+     * enforced}. A handshake that does not complete is not counted (the handshake deadline, an EOF or reset,
+     * a client that presents no certificate), with one exception on {@link TcpRaftTransport}: a handshake
+     * that failed because the node's trust manager refused the certificate the peer presented. The Netty
+     * transport counts only completed handshakes.
      */
     default void onPeerIdentityRejected() {}
 
