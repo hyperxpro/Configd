@@ -3,7 +3,6 @@ package io.configd.client.tls;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -28,17 +27,16 @@ import java.util.concurrent.atomic.AtomicLong;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Round-14 finding V14-3 (driver): {@link ClientTls#connect} bounds the TLS handshake with
- * {@code setSoTimeout(handshakeTimeoutMs)}, a per-read timeout, so the hostile server that
- * {@code HostileServerLimits.handshakeTimeoutMs} is there to bound ("slow-loris server that never completes times
- * out") holds the driver's connect for as long as it likes by sending its handshake record a byte at a time, each
- * within the timeout.
+ * Regression test for round-14 finding V14-3 (driver): {@link ClientTls#connect} bounds the whole TLS handshake by
+ * {@code handshakeTimeoutMs} ({@code HostileServerLimits.handshakeTimeoutMs}), however the server paces it. The handshake
+ * runs through {@code TlsHandshake.completeWithin}, which keeps the per-read timeout and resets the socket once the
+ * bound has passed; a per-read timeout alone would let a hostile server that sends its handshake record a byte at a
+ * time, each within the timeout, hold the driver's connect indefinitely.
  *
  * <p>Server: answers the ClientHello with a 16 KiB handshake record at one byte per 1.2 s. Expected: {@code connect}
- * returns (fails) within {@code handshakeTimeoutMs} (2 s) + 4 s. Control ({@code dribble = false}): 3 bytes, then a
- * stall; it fails at the timeout.
+ * fails within {@code handshakeTimeoutMs} (2 s) + 4 s. Control ({@code dribble = false}): 3 bytes, then a stall; it
+ * fails at the timeout.
  */
-@Tag("verify14-finding")
 @Timeout(value = 90, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class Verify14ClientTlsHandshakeDribbleFindingTest {
 

@@ -5,6 +5,8 @@ import io.configd.distribution.wire.EdgeFrameCodec;
 /**
  * Inbound bounds enforced on server frames: mirror of server's hostile-client hardening. Codec enforces
  * per-frame bounds; this adds policy bounds (deadlines, snapshot caps). All configurable; defaults are safe.
+ * handshakeTimeoutMs bounds the whole TLS handshake, not each read of it: a server that sends its handshake a byte at a
+ * time is given up when it has run out, as one that sends nothing is.
  * readIdleDeadlineMs is NOT armed before first business frame (fan-out subscriber idle by design until subscribe).
  * maxSnapshotTotalBytes caps one snapshot transfer, and all of one connection's concurrent transfers together; capped
  * further at 64 MiB, it also bounds the bytes of events a watch or subscription holds for an application that has
