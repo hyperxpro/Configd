@@ -20,6 +20,7 @@ import io.configd.distribution.wire.ErrorCode;
 import io.configd.distribution.wire.WatchCursor;
 import io.configd.transport.BoundedClose;
 import io.configd.transport.TlsConfig;
+import io.configd.transport.TlsHandshake;
 import io.configd.transport.TlsManager;
 
 import javax.net.ssl.SSLServerSocket;
@@ -56,7 +57,10 @@ public final class FanOutServer implements FanOutEndpoint {
 
     private static final Logger LOG = Logger.getLogger(FanOutServer.class.getName());
 
-    
+    /**
+     * The longest an edge client's TLS handshake may take in all, on either edge transport, however the client paces
+     * its bytes (RFC 06 F10-2). The connection holds a session slot meanwhile.
+     */
     static final int HANDSHAKE_TIMEOUT_MS = 2_000;
 
     /**
@@ -368,9 +372,8 @@ public final class FanOutServer implements FanOutEndpoint {
         long certCloseDeadline = AuthState.NO_EXPIRY;
         try {
             if (socket instanceof SSLSocket ssl) {
-                // Bounded handshake (no deadline-less blocking).
-                ssl.setSoTimeout(HANDSHAKE_TIMEOUT_MS);
-                ssl.startHandshake();
+                // Bounded in all: the connection holds a session slot from the accept.
+                TlsHandshake.completeWithin(ssl, HANDSHAKE_TIMEOUT_MS);
                 ssl.setSoTimeout(0);
             }
             if (edgeAuth != null) {

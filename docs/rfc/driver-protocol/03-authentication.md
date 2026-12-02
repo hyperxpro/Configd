@@ -192,7 +192,9 @@ invalid or over-cap credential) closes the connection with **`AUTH_FAIL`** (§07
 **AU4-5 (the pre-auth window — frame ceiling + first-frame deadline).** While unauthenticated, the connection is
 held under a **pre-auth frame-size ceiling** (§06 F6A-5) and the **pre-SUBSCRIBE first-frame deadline** (§06
 F10-1d, default **10 s**), which covers the `AUTH` frame: a driver that connects then never sends `AUTH` is
-**reaped**, whatever it sends meanwhile short of a whole frame, TLS 1.3 `KeyUpdate` messages included. The **first
+**reaped**, whatever it sends meanwhile short of a whole frame, TLS 1.3 `KeyUpdate` messages included. The TLS
+handshake before that window has its own bound, 2000 ms for the whole handshake however the driver paces it (§06
+F10-2), and the connection holds a session slot throughout. The **first
 routed frame MUST be the `AUTH`** — a non-`AUTH` first frame is a **`PROTOCOL_VIOLATION`** close (§07 code 10).
 Because `AUTH` is **not** acknowledged (there is no `AUTH-OK` frame), a driver **MAY pipeline** its first business
 frame(s) **immediately behind** the `AUTH` without a round-trip: while the first

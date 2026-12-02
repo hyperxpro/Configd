@@ -24,10 +24,9 @@ import io.configd.transport.TlsManager;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
@@ -55,27 +54,21 @@ import java.util.concurrent.atomic.AtomicLong;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Round-14 finding V14-1: the JDK edge transport's TLS handshake bound is a per-read timeout, so an unauthenticated
- * client that sends its ClientHello one byte at a time, each within {@link FanOutServer#HANDSHAKE_TIMEOUT_MS}, holds
- * the connection, its virtual thread and one of the {@code maxSessions} admission slots for as long as it likes.
+ * Regression test for round-14 finding V14-1: an edge client's TLS handshake is bounded in all, on both edge transports,
+ * however the client paces its bytes, so clients that never finish their handshake cannot hold the {@code maxSessions}
+ * admission slots.
  *
- * <p>{@code handleConnection} sets {@code setSoTimeout(HANDSHAKE_TIMEOUT_MS)} and calls {@code startHandshake()}. The
- * timeout bounds each underlying socket read, not the handshake: every byte that arrives starts the next read with a
- * fresh 2 s. The pre-auth first-frame deadline (RFC 06 F10-1d, §03 AU4-5) is armed only after the handshake, in
- * {@code readerLoop}, so it does not cover this window either. The admission bound counts the socket from the accept
- * ("half-open handshakes count"), so {@code maxSessions} such clients refuse every other client, silently, before its
- * handshake (RFC 06 F10-2). A ClientHello is a few hundred bytes and the record it rides in can declare 16 KiB, so at
- * one byte per 1.2 s one client holds its slot for minutes to hours, and reconnects at no cost.
+ * <p>The admission bound counts a connection from the accept, before its handshake (RFC 06 F10-2), on both transports.
+ * The JDK edge runs its handshake through {@code TlsHandshake.completeWithin}, which keeps the per-read timeout and
+ * resets the socket once {@link FanOutServer#HANDSHAKE_TIMEOUT_MS} has passed since the handshake began; a per-read
+ * timeout alone would let a client that sends its ClientHello one byte at a time, each within the timeout, keep its slot
+ * indefinitely. The Netty edge's {@code SslHandler} has the same absolute timeout, in place of Netty's 10 s default.
  *
- * <p>The Netty edge's {@code SslHandler} has an absolute handshake timeout (10 s default), which the same client does
- * not outlast (see {@code Verify14HandshakeBoundPropertyTest}).
- *
- * <p>Server: JDK {@link FanOutServer}, TLS, token auth, {@code maxSessions = 2}. Two clients dribble a real
- * ClientHello at one byte per 1.2 s. Expected: each is released within {@code HANDSHAKE_TIMEOUT_MS} + 4 s of its first
- * byte, and an honest client connecting 8 s in completes its handshake. Control ({@code dribble = false}): the same
- * clients send the first 5 bytes then stall; both are released within the bound and the honest client gets in.
+ * <p>Server: TLS, token auth, {@code maxSessions = 2}. Two clients dribble a real ClientHello at one byte per 1.2 s.
+ * Expected: each is released within {@code HANDSHAKE_TIMEOUT_MS} + 4 s of its connect, and an honest client connecting
+ * 8 s in completes its handshake. Control ({@code dribble = false}): the same clients send the first 5 bytes then
+ * stall.
  */
-@Tag("verify14-finding")
 @Timeout(value = 120, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class Verify14HandshakeDribbleFindingTest {
 
@@ -86,7 +79,7 @@ class Verify14HandshakeDribbleFindingTest {
 
     private static Path dir;
 
-    private FanOutServer server;
+    private FanOutEndpoint server;
     private MetricsRegistry registry;
     private final List<Socket> clients = new CopyOnWriteArrayList<>();
     private final List<Thread> threads = new CopyOnWriteArrayList<>();
@@ -125,7 +118,7 @@ class Verify14HandshakeDribbleFindingTest {
         // Bounded (JUnit's @Timeout does not cover lifecycle methods): closes on a daemon thread, waited 10 s.
         List<Socket> toClose = new ArrayList<>(clients);
         List<Thread> toStop = new ArrayList<>(threads);
-        FanOutServer s = server;
+        FanOutEndpoint s = server;
         Thread closer = Thread.ofPlatform().daemon().start(() -> {
             toStop.forEach(Thread::interrupt);
             for (Socket c : toClose) {
@@ -144,10 +137,10 @@ class Verify14HandshakeDribbleFindingTest {
     }
 
     /** @param dribble whether the clients keep sending a ClientHello byte every 1.2 s, or stall after 5 bytes */
-    @ParameterizedTest(name = "dribble={0}")
-    @ValueSource(booleans = {false, true})
-    void aClientCannotStretchTheHandshakePastItsBound(boolean dribble) throws Exception {
-        server = startTokenTlsServer(2);
+    @ParameterizedTest(name = "{0} dribble={1}")
+    @CsvSource({"JDK,false", "JDK,true", "NETTY,false", "NETTY,true"})
+    void aClientCannotStretchTheHandshakePastItsBound(String transport, boolean dribble) throws Exception {
+        server = startTokenTlsServer(transport, 2);
         byte[] hello = clientHello(server.localPort());
 
         long start = System.nanoTime();
@@ -162,7 +155,7 @@ class Verify14HandshakeDribbleFindingTest {
             Thread.sleep(50);
         }
         long boundMs = FanOutServer.HANDSHAKE_TIMEOUT_MS + 4_000L;
-        String detail = "JDK edge, dribble=" + dribble + " (one ClientHello byte per " + DRIBBLE_MS + " ms of "
+        String detail = transport + " edge, dribble=" + dribble + " (one ClientHello byte per " + DRIBBLE_MS + " ms of "
                 + hello.length + "): client A " + a.describe() + "; client B " + b.describe()
                 + "; an honest client 8 s in: " + honest + "; sessions refused: "
                 + registry.counter("edge.fanout.sessions_refused").get()
@@ -262,7 +255,7 @@ class Verify14HandshakeDribbleFindingTest {
         return hello;
     }
 
-    private FanOutServer startTokenTlsServer(int maxSessions) throws Exception {
+    private FanOutEndpoint startTokenTlsServer(String transport, int maxSessions) throws Exception {
         Authenticator a = new Authenticator() {
             @Override public String type() {
                 return "v14-bearer";
@@ -286,10 +279,15 @@ class Verify14HandshakeDribbleFindingTest {
         InetSocketAddress bind = new InetSocketAddress("127.0.0.1", 0);
         Map<Integer, CommitNotificationSource> sources = Map.of(0, new FanOutBuffer(16));
         Map<Integer, ReplaySource> replays = Map.of(0, new SnapshotReplaySource(() -> store));
-        FanOutServer s = new FanOutServer(sources, replays, new int[]{0}, SINGLE_SHARD,
-                WatchCursor.INITIAL_TOPOLOGY_EPOCH, bind, tlsManager, FanOutConfig.defaults(),
-                FanOutServer.DEFAULT_TRANSPORT_QUEUE_FRAMES, maxSessions,
-                governor, metrics, Clock.system(), null, edgeAuth, EdgeCertGate.OFF);
+        FanOutEndpoint s = "NETTY".equals(transport)
+                ? new NettyFanOutServer(sources, replays, new int[]{0}, SINGLE_SHARD,
+                        WatchCursor.INITIAL_TOPOLOGY_EPOCH, bind, tlsManager, FanOutConfig.defaults(),
+                        FanOutServer.DEFAULT_TRANSPORT_QUEUE_FRAMES, maxSessions,
+                        governor, metrics, Clock.system(), null, edgeAuth, EdgeCertGate.OFF)
+                : new FanOutServer(sources, replays, new int[]{0}, SINGLE_SHARD,
+                        WatchCursor.INITIAL_TOPOLOGY_EPOCH, bind, tlsManager, FanOutConfig.defaults(),
+                        FanOutServer.DEFAULT_TRANSPORT_QUEUE_FRAMES, maxSessions,
+                        governor, metrics, Clock.system(), null, edgeAuth, EdgeCertGate.OFF);
         s.start();
         return s;
     }
