@@ -8,6 +8,7 @@ import io.configd.distribution.wire.EdgeFrameCodec;
 import io.configd.edge.EdgeClientCore;
 import io.configd.transport.BoundedClose;
 import io.configd.transport.TlsConfig;
+import io.configd.transport.TlsHandshake;
 import io.configd.transport.TlsManager;
 
 import javax.net.ssl.SSLParameters;
@@ -471,8 +472,8 @@ public final class EdgeStreamClient implements AutoCloseable {
                 SSLParameters params = ssl.getSSLParameters();
                 params.setEndpointIdentificationAlgorithm("HTTPS");
                 ssl.setSSLParameters(params);
-                ssl.setSoTimeout(HANDSHAKE_TIMEOUT_MS);
-                ssl.startHandshake();
+                // Bounded in all: the session thread tries the next endpoint only once this one gives up.
+                TlsHandshake.completeWithin(ssl, HANDSHAKE_TIMEOUT_MS);
                 ssl.setSoTimeout(0);
             }
             ok = true;

@@ -9,7 +9,6 @@ import io.configd.transport.TlsManager;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -35,17 +34,17 @@ import java.util.concurrent.atomic.AtomicLong;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Round-14 finding V14-3 (edge node): {@code EdgeStreamClient.openSocket} bounds the TLS handshake with a per-read
- * timeout ({@code setSoTimeout(HANDSHAKE_TIMEOUT_MS)} then {@code startHandshake()}), so an upstream that answers the
- * ClientHello with a handshake record sent a byte at a time, each within {@value EdgeStreamClient#HANDSHAKE_TIMEOUT_MS}
- * ms, holds the edge's one session thread in that handshake for as long as it likes. The session loop tries its
- * endpoints in turn on that thread, so the edge never fails over to the next, healthy, endpoint.
+ * Regression test for round-14 finding V14-3 (edge node): {@code EdgeStreamClient.createClientSocket} bounds the whole
+ * TLS handshake by {@value EdgeStreamClient#HANDSHAKE_TIMEOUT_MS} ms, however the upstream paces it, so the edge fails
+ * over from an upstream stuck in its handshake. The handshake runs through {@code TlsHandshake.completeWithin}, which
+ * keeps the per-read timeout and resets the socket once the bound has passed; a per-read timeout alone would let an
+ * upstream that sends its handshake record a byte at a time, each within the timeout, hold the edge's one session
+ * thread, which tries the endpoints in turn, indefinitely.
  *
  * <p>Endpoints: [a listener that answers with a 16 KiB handshake record dribbled at one byte per 1.2 s, a real TLS
  * server]. Expected: the edge gives the first up at the handshake bound and completes a handshake with the second
  * within the bound + 4 s. Control ({@code dribble = false}): the first sends 3 bytes then stalls; the edge fails over.
  */
-@Tag("verify14-finding")
 @Timeout(value = 120, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class Verify14EdgeClientHandshakeDribbleFindingTest {
 

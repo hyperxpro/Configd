@@ -1,5 +1,7 @@
 package io.configd.client.tls;
 
+import io.configd.transport.TlsHandshake;
+
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SNIHostName;
@@ -60,6 +62,12 @@ public final class ClientTls {
         return new ClientTls(ctx, null);
     }
 
+    /**
+     * Connects and completes the TLS handshake. {@code handshakeTimeoutMs} bounds the whole handshake, however the
+     * server paces it; the returned socket's read timeout is left at {@code handshakeTimeoutMs}.
+     *
+     * @throws java.net.SocketTimeoutException if the handshake has not completed within {@code handshakeTimeoutMs}
+     */
     public SSLSocket connect(String host, int port, int connectTimeoutMs, int handshakeTimeoutMs)
             throws IOException {
         SSLSocketFactory factory = context.getSocketFactory();
@@ -76,10 +84,10 @@ public final class ClientTls {
                 params.setServerNames(sni);
             }
             socket.setSSLParameters(params);
-            // Bound handshake so slow-loris server that never completes times out. No app bytes before
-            // startHandshake, so nothing pre-handshake to interpret as frame (see libpq CVE-2021-23214/23222).
-            socket.setSoTimeout(handshakeTimeoutMs);
-            socket.startHandshake();
+            // Bounded in all, so a slow-loris server that never completes, or paces its handshake a byte at a time,
+            // times out. No app bytes before the handshake, so nothing pre-handshake to interpret as frame (see libpq
+            // CVE-2021-23214/23222).
+            TlsHandshake.completeWithin(socket, handshakeTimeoutMs);
             handshook = true;
             return socket;
         } finally {
