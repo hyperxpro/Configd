@@ -4,9 +4,9 @@ import io.configd.common.NodeId;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.net.ssl.SSLEngine;
@@ -33,25 +33,26 @@ import java.util.concurrent.atomic.AtomicLong;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Round-14 finding V14-2: {@link TcpRaftTransport} bounds its TLS handshakes, inbound and outbound, with a per-read
- * timeout ({@code setSoTimeout(HANDSHAKE_TIMEOUT_MS)} then {@code startHandshake()}), so a party that sends its
- * handshake one byte at a time, each within {@value TcpRaftTransport#HANDSHAKE_TIMEOUT_MS} ms, holds the handshake open
- * for as long as it likes. RFC 06 F13-7 gives the Raft TLS handshake a 2000 ms timeout.
+ * Regression test for round-14 finding V14-2: {@link TcpRaftTransport}'s TLS handshakes, inbound and outbound, are
+ * bounded in all by {@value TcpRaftTransport#HANDSHAKE_TIMEOUT_MS} ms (RFC 06 F13-7), however the other party paces its
+ * bytes. Each runs through {@code TlsHandshake.completeWithin}, which keeps the per-read timeout and resets the socket
+ * once the bound has passed; a per-read timeout alone would let a party sending its handshake one byte at a time, each
+ * within the timeout, hold the handshake indefinitely.
  *
  * <ul>
- *   <li><b>Inbound</b> ({@code handleInboundConnection}, the identity-enforced forced handshake): an unauthenticated
- *       client holds one of the {@code configd.raft.maxInboundConnections} slots, which are counted from the accept.
- *       That many such clients refuse every real peer's inbound connection.</li>
+ *   <li><b>Inbound</b> ({@code handleInboundConnection}): every accepted TLS connection's handshake is forced and
+ *       bounded, with identity binding enforced or not, so unauthenticated clients cannot hold the
+ *       {@code configd.raft.maxInboundConnections} slots, which are counted from the accept, and lock real peers
+ *       out.</li>
  *   <li><b>Outbound</b> ({@code createClientSocket}): every dial runs on the one {@code configd-transport-connector}
  *       thread. A listener at one peer's address that answers the ClientHello with a handshake record dribbled a byte
- *       at a time parks that thread, and with it the dial to every other peer.</li>
+ *       at a time holds that thread for at most the connect timeout plus the handshake bound per dial, and then the
+ *       dial to another peer goes ahead.</li>
  * </ul>
  *
- * <p>The Netty Raft transport sets {@code SslHandler.setHandshakeTimeoutMillis(HANDSHAKE_TIMEOUT_MS)}, an absolute
- * bound. Control ({@code dribble = false}): the same parties send a few bytes then stall; the handshake fails at the
- * bound and the real peer gets through.
+ * <p>The Netty Raft transport sets {@code SslHandler.setHandshakeTimeoutMillis(HANDSHAKE_TIMEOUT_MS)}, the same bound.
+ * Control ({@code dribble = false}): the same parties send a few bytes then stall.
  */
-@Tag("verify14-finding")
 @Timeout(value = 120, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class Verify14RaftHandshakeDribbleFindingTest {
 
@@ -134,14 +135,18 @@ class Verify14RaftHandshakeDribbleFindingTest {
     /**
      * Two unauthenticated clients dribble a ClientHello into a node whose inbound cap is 2; a real peer dials it 8 s
      * in. Expected: the clients are released within the handshake bound + 4 s and the peer's frame is delivered.
+     *
+     * @param enforced whether the node enforces peer identity binding, which forces the handshake to read the peer's
+     *                 certificate; unenforced, the handshake is forced all the same so that it is bounded
      */
-    @ParameterizedTest(name = "dribble={0}")
-    @ValueSource(booleans = {false, true})
-    void inboundHandshakeDribblersDoNotHoldTheInboundCap(boolean dribble) throws Exception {
+    @ParameterizedTest(name = "enforced={0} dribble={1}")
+    @CsvSource({"true,false", "true,true", "false,false", "false,true"})
+    void inboundHandshakeDribblersDoNotHoldTheInboundCap(boolean enforced, boolean dribble) throws Exception {
         TlsManager tls = tlsManager();
+        PeerIdentityPolicy policy = enforced ? ENFORCED : PeerIdentityPolicy.unenforced();
         CountDownLatch delivered = new CountDownLatch(1);
         TcpRaftTransport node = new TcpRaftTransport(NodeId.of(1), new InetSocketAddress("127.0.0.1", 0), Map.of(),
-                tls, msg -> delivered.countDown(), ENFORCED, RaftTransportMetrics.NOOP);
+                tls, msg -> delivered.countDown(), policy, RaftTransportMetrics.NOOP);
         transports.add(node);
         node.start();
         int port = node.localPort();
@@ -153,7 +158,7 @@ class Verify14RaftHandshakeDribbleFindingTest {
 
         TcpRaftTransport peer = new TcpRaftTransport(NodeId.of(2), new InetSocketAddress("127.0.0.1", 0),
                 Map.of(NodeId.of(1), new InetSocketAddress("localhost", port)), tls, msg -> { },
-                ENFORCED, RaftTransportMetrics.NOOP);
+                policy, RaftTransportMetrics.NOOP);
         transports.add(peer);
         peer.start();
         long dialAt = System.nanoTime();
@@ -163,7 +168,7 @@ class Verify14RaftHandshakeDribbleFindingTest {
             got = delivered.await(500, TimeUnit.MILLISECONDS);
         }
         long boundMs = TcpRaftTransport.HANDSHAKE_TIMEOUT_MS + 4_000L;
-        String detail = "inbound, dribble=" + dribble + " (one ClientHello byte per " + DRIBBLE_MS + " ms of "
+        String detail = "inbound, enforced=" + enforced + ", dribble=" + dribble + " (one ClientHello byte per " + DRIBBLE_MS + " ms of "
                 + hello.length + "): client A " + a.describe() + "; client B " + b.describe()
                 + "; a real peer dialing 8 s in " + (got ? "was delivered" : "was NOT delivered within 6 s")
                 + "; inbound connections refused: " + node.inboundConnectionsRefused()

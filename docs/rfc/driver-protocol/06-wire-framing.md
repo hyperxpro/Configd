@@ -1254,15 +1254,28 @@ self-declared prefix as authentication (F2-4 / F13-1a).
 | Control | Value | Constant / property |
 |---|---|---|
 | TCP connect timeout | **1000 ms** | `CONNECT_TIMEOUT_MS` |
-| TLS handshake timeout | **2000 ms** | `HANDSHAKE_TIMEOUT_MS` |
+| TLS handshake timeout | **2000 ms**, for the whole handshake | `HANDSHAKE_TIMEOUT_MS` |
 | inbound read-idle deadline | **15000 ms** | `configd.raft.inboundReadTimeoutMs` (`inboundReadTimeoutMs()`) |
 | max concurrent inbound connections | **1024** | `configd.raft.maxInboundConnections` (`maxInboundConnections()`) |
 | per-peer outbound queue | **1024** frames, **drop-oldest on overflow** | `OUTBOUND_QUEUE_CAPACITY` |
 
+The handshake timeout bounds the whole TLS handshake, not each read of it, on both transports: a party that sends
+its handshake a byte at a time is given up 2000 ms after the handshake began, as one that sends nothing is. The
+JDK transport handshakes every accepted TLS connection before it reads a frame, whether peer identity binding is
+enforced or not, so a connection that never completes its handshake holds one of the
+`configd.raft.maxInboundConnections` slots, which count from the accept, for at most 2000 ms. Outbound, every dial
+of the JDK transport runs on one connector thread, so a listener at a peer's address that accepts and then stalls
+or paces its handshake delays the dial to every other peer by at most the connect timeout plus the handshake
+timeout (3 s) per dial; measured on loopback, a listener that accepts at once holds the thread 2.0 to 2.1 s per
+dial. A dial to a reachable peer can wait behind one such dial for each unreachable or hostile peer queued ahead of
+it.
+
 Unlike the edge (idle-by-design subscribers, F10-1d), a Raft peer exchanges heartbeats continuously, so the
-inbound socket carries a **read-idle deadline** (15 s ≫ the heartbeat interval): a stalled/slow-drip peer fails
-its read and releases the FD rather than parking a reader (the slow-loris control). The bounded outbound queue
-drops the oldest undeliverable frames (counted) rather than blocking — Raft re-sends on the next heartbeat.
+inbound socket carries a **read-idle deadline** (15 s ≫ the heartbeat interval). It bounds each read, not the
+connection: a peer that stops sending fails its read and releases the FD rather than parking a reader (the
+slow-loris control), but a peer that sends a byte at least every 15 s keeps its connection, which only a peer that
+has completed the handshake, and so presented a certificate the node trusts (F13-6), can do. The bounded outbound
+queue drops the oldest undeliverable frames (counted) rather than blocking — Raft re-sends on the next heartbeat.
 
 **F13-8 (the aggregate ceiling — Raft side).** As on the edge (F10-2a), there is no global in-flight-bytes
 counter; the aggregate worst case is **`maxInboundConnections × MAX_FRAME_SIZE` = 1024 × 16 MiB ≈ 16 GiB**.
