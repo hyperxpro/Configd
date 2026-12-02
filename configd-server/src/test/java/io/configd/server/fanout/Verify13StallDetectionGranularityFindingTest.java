@@ -29,10 +29,10 @@ import java.util.function.BooleanSupplier;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * The no-progress bound is the "2 s in which the socket takes no byte" RFC 06 F10-3 states, counted from the client's
- * last byte, on both transports. A watchdog that sampled the write count at fixed 2 s steps from the teardown and
- * reset only at a step whose whole preceding step saw no byte would reset a client that stops reading just after a
- * step almost two steps later: up to 4 s without a byte.
+ * Regression test for round-13 finding V13-2. The no-progress bound is the "2 s in which the socket takes no byte" RFC
+ * 06 F10-3 states, counted from the client's last byte, on both transports. A watchdog that sampled the write count at
+ * fixed 2 s steps from the teardown and reset only at a step whose whole preceding step saw no byte would reset a
+ * client that stops reading just after a step almost two steps later: up to 4 s without a byte.
  *
  * <p>A client reads its snapshot at 10 MB/s, sends a corrupt frame (teardown {@code FRAME_CORRUPT}, behind ~64 MiB of
  * queued frames), keeps reading for 2.2 s after it, then stops reading. The server's socket takes its last byte within

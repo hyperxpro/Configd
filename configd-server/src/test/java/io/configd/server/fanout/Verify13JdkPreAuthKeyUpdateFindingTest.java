@@ -52,8 +52,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * On the JDK edge transport an unauthenticated TLS client is reaped at the pre-auth first-frame deadline even while it
- * sends TLS 1.3 {@code KeyUpdate(update_requested)} messages and reads nothing.
+ * Regression test for round-13 finding V13-3. On the JDK edge transport an unauthenticated TLS client is reaped at the
+ * pre-auth first-frame deadline even while it sends TLS 1.3 {@code KeyUpdate(update_requested)} messages and reads
+ * nothing.
  *
  * <p>The reader bounds each read of the first frame with the socket read timeout, re-armed to the remaining budget
  * before each read, which keeps the deadline absolute against a client dribbling bytes. That alone cannot keep it

@@ -51,9 +51,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * An <em>unauthenticated</em> client is released within the no-progress bound ({@code BYE_WRITE_TIMEOUT_MS}, 2 s)
- * after the Netty pre-auth gate rejects it, however it reads: the gate's pre-auth farewell has that bound as its
- * ceiling, not the post-auth farewell ceiling (20 s under the default policy).
+ * Regression test for round-13 finding V13-1. An <em>unauthenticated</em> client is released within the no-progress
+ * bound ({@code BYE_WRITE_TIMEOUT_MS}, 2 s) after the Netty pre-auth gate rejects it, however it reads: the gate's
+ * pre-auth farewell has that bound as its ceiling, not the post-auth farewell ceiling (20 s under the default policy).
  *
  * <p>{@code BoundedFarewell} keeps a connection open while the pipeline-head {@code WriteProgressCounter} moves, and
  * the counter counts every byte the socket takes, not only the frames queued for the client before the farewell.
