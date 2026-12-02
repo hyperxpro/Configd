@@ -21,6 +21,11 @@ import java.util.concurrent.TimeoutException;
  * passes the thread is interrupted, which closes the socket it is blocked on (see {@link java.net.Socket}), and the
  * fetch fails with an {@link IOException}. A name lookup cannot be interrupted: the fetch still fails at the deadline,
  * and its thread ends with the lookup.
+ * <p>
+ * A fetch that fails fast (refused, reset, an HTTP error) is tried once more within the same deadline, if more than
+ * half of it is left. The retry sits here, inside the one deadline, rather than in the JWKS source: Nimbus's retry
+ * layer would fetch again with a fresh deadline under the cache's refresh lock, and without any retry a single blip
+ * spends one of the rate limiter's two fetches per window and can refuse a rotated key for the rest of that window.
  */
 final class DeadlineResourceRetriever implements ResourceRetriever {
 
@@ -40,13 +45,33 @@ final class DeadlineResourceRetriever implements ResourceRetriever {
 
     @Override
     public Resource retrieveResource(URL url) throws IOException {
+        long deadlineAt = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(deadlineMs);
+        try {
+            return attempt(url, deadlineAt);
+        } catch (DeadlineExceeded | InterruptedIOException e) {
+            throw e;
+        } catch (IOException first) {
+            if (deadlineAt - System.nanoTime() <= TimeUnit.MILLISECONDS.toNanos(deadlineMs) / 2) {
+                throw first;
+            }
+            try {
+                return attempt(url, deadlineAt);
+            } catch (IOException second) {
+                second.addSuppressed(first);
+                throw second;
+            }
+        }
+    }
+
+    /** One fetch, given up at {@code deadlineAt} ({@link System#nanoTime()}). */
+    private Resource attempt(URL url, long deadlineAt) throws IOException {
         FutureTask<Resource> fetch = new FutureTask<>(() -> delegate.retrieveResource(url));
         Thread fetcher = Thread.ofVirtual().name("configd-oidc-fetch").start(fetch);
         try {
-            return fetch.get(deadlineMs, TimeUnit.MILLISECONDS);
+            return fetch.get(Math.max(0L, deadlineAt - System.nanoTime()), TimeUnit.NANOSECONDS);
         } catch (TimeoutException e) {
             fetcher.interrupt();
-            throw new IOException(url + " did not answer in full within " + deadlineMs + " ms");
+            throw new DeadlineExceeded(url + " did not answer in full within " + deadlineMs + " ms");
         } catch (InterruptedException e) {
             fetcher.interrupt();
             Thread.currentThread().interrupt();
@@ -63,6 +88,13 @@ final class DeadlineResourceRetriever implements ResourceRetriever {
                 throw err;
             }
             throw new IOException(cause);
+        }
+    }
+
+    /** The whole fetch ran out its deadline; no time is left to try again. */
+    private static final class DeadlineExceeded extends IOException {
+        DeadlineExceeded(String message) {
+            super(message);
         }
     }
 }

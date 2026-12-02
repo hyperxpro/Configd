@@ -9,7 +9,6 @@ import com.nimbusds.jose.jwk.gen.ECKeyGenerator;
 import com.nimbusds.jose.jwk.source.JWKSource;
 import com.nimbusds.jose.proc.SecurityContext;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -35,21 +34,20 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Round-17 verification of PR #117 ({@code retrying(true)} to {@code retrying(false)} in
- * {@link OidcIssuerConfig#buildJwkSource}).
+ * Regression test for round-17 finding V17-1: a single failed JWKS fetch neither refuses a rotated key nor locks a
+ * cold start out for the rest of the rate-limit window.
  * <p>
- * Nimbus stacks the source as cache &gt; rate limiter &gt; outage tolerance &gt; (retry) &gt; URL fetch. The rate
- * limiter ({@code RateLimitedJWKSetSource}) admits two calls per {@code rateLimitMillis} window, counted from the first
- * call after the previous window closed, and every fetch passes through it: the cold fill, a TTL refresh, a
- * refresh-ahead, and an unknown-kid refetch. Its refusal, {@code RateLimitReachedException}, is not a
- * {@code JWKSetUnavailableException}, and the limiter sits above outage tolerance, so nothing serves stale keys
- * across it. With retry on, each admitted call got two fetch attempts; with retry off it gets one. A single failed
- * fetch on the second call of a window now spends the window, and the key that call was fetching is refused for the
- * rest of it, although the IdP is healthy again on the very next fetch.
+ * Nimbus stacks the source as cache &gt; rate limiter &gt; outage tolerance &gt; URL fetch. The rate limiter
+ * ({@code RateLimitedJWKSetSource}) admits two calls per {@code rateLimitMillis} window, and every fetch passes through
+ * it: the cold fill, a TTL refresh, a refresh-ahead, and an unknown-kid refetch. Its refusal is not a
+ * {@code JWKSetUnavailableException}, and the limiter sits above outage tolerance, so nothing serves stale keys across
+ * it. Without any retry, a single failed fetch on the second call of a window spent the window, and the key that call
+ * was fetching was refused for the rest of it although the IdP was healthy on the very next fetch.
+ * {@link DeadlineResourceRetriever} now tries a fast failure once more within the same fetch deadline, so the blip is
+ * absorbed inside the one admitted call.
  * <p>
  * The IdP here answers 503 on the scripted fetch numbers and the JWKS otherwise. Requests poll every 100 ms.
  */
-@Tag("verify17-finding")
 @Timeout(value = 120, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class Verify17JwksBlipFindingTest {
 
