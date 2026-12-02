@@ -48,9 +48,9 @@ import java.util.logging.Logger;
  * Connect/handshake run only on {@link #connectExecutor} (a single dedicated thread),
  * never on the caller. Connect uses a bounded
  * {@link Socket#connect(java.net.SocketAddress, int) connect(addr, timeout)}
- * ({@value #CONNECT_TIMEOUT_MS} ms); the TLS handshake is bounded with
- * {@code setSoTimeout(}{@value #HANDSHAKE_TIMEOUT_MS}{@code )} for its duration
- * (then cleared so steady-state reads block normally). {@link #send} only enqueues:
+ * ({@value #CONNECT_TIMEOUT_MS} ms); the TLS handshake is bounded in all by
+ * {@link TlsHandshake#completeWithin} ({@value #HANDSHAKE_TIMEOUT_MS} ms; its read timeout is then
+ * cleared so steady-state reads block normally). {@link #send} only enqueues:
  * each peer has a bounded outbound queue drained by a dedicated <em>writer</em> task;
  * the caller does a non-blocking {@code offer}. Frames are <b>dropped</b> only when
  * the per-peer queue is full or the connection is closing, incrementing
@@ -502,14 +502,10 @@ public final class TcpRaftTransport implements RaftTransportEndpoint {
                 if (serverAccepted && socket instanceof SSLSocket ssl) {
                     // Layer 1: resolve + authorize the accepted peer's cert identity BEFORE any frame.
                     try {
-                        // Bound the forced handshake: a peer that completes the TCP accept but
-                        // stalls mid-TLS-handshake must not park this accept thread. setSoTimeout right
-                        // before startHandshake reaps a stalled handshake in HANDSHAKE_TIMEOUT_MS; the
-                        // read-idle deadline (inboundReadTimeoutMs, already set on the socket in acceptLoop)
-                        // is restored immediately after for the frame read loop. Mirrors the connector's
-                        // bounded-handshake pattern (createClientSocket).
-                        ssl.setSoTimeout(HANDSHAKE_TIMEOUT_MS);
-                        ssl.startHandshake(); // force the handshake so the peer cert is available now
+                        // Force the handshake so the peer cert is available now. It holds an inbound slot, so it
+                        // is bounded in all, however the peer paces its bytes; the read-idle deadline is restored
+                        // after it for the frame read loop.
+                        TlsHandshake.completeWithin(ssl, HANDSHAKE_TIMEOUT_MS);
                         ssl.setSoTimeout(inboundReadTimeoutMs);
                     } catch (IOException handshakeFailed) {
                         // A failed/rejected handshake is not an authorized peer; drop (counted).
@@ -532,6 +528,19 @@ public final class TcpRaftTransport implements RaftTransportEndpoint {
                 } else if (!serverAccepted && dialTarget != null) {
                     // Outbound-reverse: the far end is the target we dialed (hostname-verified on connect).
                     pinnedIdentity = dialTarget;
+                }
+            } else if (serverAccepted && socket instanceof SSLSocket ssl) {
+                // Forced here too: left to the first read, the handshake would be bounded per read only, by the
+                // read-idle deadline.
+                try {
+                    TlsHandshake.completeWithin(ssl, HANDSHAKE_TIMEOUT_MS);
+                    ssl.setSoTimeout(inboundReadTimeoutMs);
+                } catch (IOException handshakeFailed) {
+                    if (running.get()) {
+                        System.err.println("Inbound TLS handshake failed; dropping connection: "
+                                + handshakeFailed.getMessage());
+                    }
+                    return;
                 }
             }
             DataInputStream in = new DataInputStream(socket.getInputStream());
@@ -740,11 +749,10 @@ public final class TcpRaftTransport implements RaftTransportEndpoint {
                 SSLParameters params = socket.getSSLParameters();
                 params.setEndpointIdentificationAlgorithm("HTTPS");
                 socket.setSSLParameters(params);
-                // Bound the handshake so a peer that connects but stalls mid-handshake cannot
-                // park the connector thread forever. Cleared afterwards so steady-state reads
-                // use normal (blocking) semantics.
-                socket.setSoTimeout(HANDSHAKE_TIMEOUT_MS);
-                socket.startHandshake();
+                // Bounded in all: this is the one connector thread, so a peer that stalls or paces its
+                // handshake would otherwise hold off the dial to every other peer. Cleared afterwards so
+                // steady-state reads use normal (blocking) semantics.
+                TlsHandshake.completeWithin(socket, HANDSHAKE_TIMEOUT_MS);
                 socket.setSoTimeout(0);
                 ok = true;
                 return socket;
