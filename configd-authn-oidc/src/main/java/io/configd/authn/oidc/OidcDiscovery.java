@@ -1,6 +1,5 @@
 package io.configd.authn.oidc;
 
-import com.nimbusds.jose.util.DefaultResourceRetriever;
 import com.nimbusds.jose.util.JSONObjectUtils;
 import com.nimbusds.jose.util.Resource;
 
@@ -17,7 +16,8 @@ import java.util.Map;
  * configure {@code jwksUri} directly and skip discovery entirely (recommended for production, so boot does
  * not depend on the IdP being reachable).
  *
- * <p>The fetch is bounded: {@code https}-only, connect/read timeouts, and a response size cap.
+ * <p>The fetch is bounded: {@code https}-only, connect/read timeouts, one deadline for the whole fetch
+ * ({@link DeadlineResourceRetriever}), and a response size cap.
  */
 final class OidcDiscovery {
 
@@ -26,8 +26,8 @@ final class OidcDiscovery {
 
     static URL resolveJwksUri(String issuerUri, int connectTimeoutMs, int readTimeoutMs, int sizeLimitBytes) {
         URL wellKnown = wellKnownUrl(issuerUri);
-        DefaultResourceRetriever retriever =
-                new DefaultResourceRetriever(connectTimeoutMs, readTimeoutMs, sizeLimitBytes);
+        DeadlineResourceRetriever retriever =
+                new DeadlineResourceRetriever(connectTimeoutMs, readTimeoutMs, sizeLimitBytes);
         Map<String, Object> metadata;
         try {
             Resource resource = retriever.retrieveResource(wellKnown);
