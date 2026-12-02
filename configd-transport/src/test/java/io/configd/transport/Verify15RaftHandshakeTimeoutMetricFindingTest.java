@@ -114,12 +114,19 @@ class Verify15RaftHandshakeTimeoutMetricFindingTest {
         s.connect(new InetSocketAddress("127.0.0.1", node.localPort()), 2_000);
         if (stall) {
             s.setSoTimeout(TcpRaftTransport.HANDSHAKE_TIMEOUT_MS + 4_000);
+            long t0 = System.nanoTime();
             try {
-                int r = s.getInputStream().read(); // the node gives the handshake up at its deadline
-                assertEquals(-1, r, "precondition: the node sends nothing before it gives up");
+                // The node gives the handshake up at its deadline: alert records (user_canceled, close_notify), then
+                // the reset.
+                while (s.getInputStream().read() >= 0) {
+                    // drain
+                }
             } catch (IOException reset) {
                 // the deadline's reset
             }
+            long heldMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+            assertTrue(heldMs < TcpRaftTransport.HANDSHAKE_TIMEOUT_MS + 3_000L,
+                    "precondition: the node gave the handshake up at its deadline (" + heldMs + " ms)");
         } else {
             s.close();
         }
