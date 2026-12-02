@@ -67,8 +67,12 @@ class FanOutTeardownSlotReleaseTest {
 
     private static final char[] PASS = "changeit".toCharArray();
     private static final long T0 = 1_700_000_000_000L;
-    /** How long after the farewell bound a released slot is waited for: scheduling slack on a slow runner. */
-    private static final long SLACK_MS = 3_000L;
+    /**
+     * How long after the farewell bound a released slot is waited for: scheduling slack on a slow runner, kept under
+     * the farewell bound itself so that a farewell closed gracefully rather than reset (released about one bound later)
+     * fails the test.
+     */
+    private static final long SLACK_MS = 1_500L;
 
     private static Path dir;
     private static Path serverKs;
