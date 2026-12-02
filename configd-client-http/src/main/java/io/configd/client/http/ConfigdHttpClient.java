@@ -23,6 +23,8 @@ import java.util.regex.Pattern;
  * HTTP control-plane client: get/put/delete, transferLeadership (ADMIN-gated).
  * Routes through LeaderRouter (leader-follow + backoff-retry + indeterminate-write handling).
  * Async (CompletableFuture); blocking facade for reference driver. 404 = empty GetResult, never exception.
+ * Each attempt ends within the request timeout, response body included, and a response body longer than 2 MiB fails
+ * the attempt.
  */
 public final class ConfigdHttpClient implements AutoCloseable {
 
@@ -228,6 +230,7 @@ public final class ConfigdHttpClient implements AutoCloseable {
             return this;
         }
 
+        /** Bounds each attempt from sending the request to the last byte of the response body (default 30 s). */
         public Builder requestTimeout(Duration requestTimeout) {
             this.requestTimeout = Objects.requireNonNull(requestTimeout);
             return this;
