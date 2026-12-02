@@ -163,7 +163,7 @@ configured keys. All (S) unless noted.
 | `.jwks.ttlSeconds` | `600` | JWKS cache TTL |
 | `.jwks.refreshTimeoutMs` | `15000` | How long a request waits for a JWKS refresh another request is running |
 | `.jwks.refreshAheadSeconds` | `60` | Refresh-ahead margin |
-| `.jwks.rateLimitSeconds` | `30` | Min interval between forced refreshes |
+| `.jwks.rateLimitSeconds` | `30` | Rate-limit window for JWKS fetches: at most two fetches (fill, refresh or unknown-key refetch) per window |
 | `.jwks.outageToleranceSeconds` | `3600` | How long stale keys stay usable in an outage |
 | `.jwks.connectTimeoutMs` / `.jwks.readTimeoutMs` | `2000` / `3000` | JWKS and discovery HTTP timeouts; their sum bounds each whole fetch, however the IdP paces its response |
 | `.jwks.sizeLimitBytes` | `65536` | Max JWKS document size |
