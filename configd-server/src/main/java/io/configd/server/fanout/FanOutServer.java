@@ -508,8 +508,8 @@ public final class FanOutServer implements FanOutEndpoint {
         private final ArrayBlockingQueue<byte[]> outbound;
         private final AtomicBoolean alive = new AtomicBoolean(true);
 
-        /** {@link #bytesWritten}: what the writer has handed to the socket, a slice at a time. */
-        private final AtomicLong bytesWritten = new AtomicLong();
+        /** {@link #bytesWritten}: what the writer has handed to the socket, a slice at a time, and when. */
+        private final WriteProgress written = new WriteProgress();
 
         
         private volatile FanOutConnectionDriver driver;
@@ -875,7 +875,7 @@ public final class FanOutServer implements FanOutEndpoint {
                         break; // torn down and drained
                     }
                     if (frame != POISON) {
-                        writeCounted(out, frame, bytesWritten);
+                        writeCounted(out, frame, written);
                     }
                 }
                 byte[] bye = pendingBye.getAndSet(null);
@@ -898,7 +898,7 @@ public final class FanOutServer implements FanOutEndpoint {
         // TransportSink is the only boundary here: the socket lives in this class, not in the session.
         @Override
         public long bytesWritten() {
-            return bytesWritten.get();
+            return written.bytes();
         }
 
         @Override
@@ -1000,24 +1000,25 @@ public final class FanOutServer implements FanOutEndpoint {
 
         /**
          * Waits for the writer to drain the frames queued before the farewell and write the farewell, as long as the
-         * socket keeps taking them: it is given up once {@link #BYE_WRITE_TIMEOUT_MS} passes with no slice written, or
-         * once {@link #farewellCeilingMs} has passed in all (RFC 06 F10-3).
+         * socket keeps taking them: it is given up once {@link #BYE_WRITE_TIMEOUT_MS} has passed since the later of
+         * this call and the last slice written, or once {@link #farewellCeilingMs} has passed in all (RFC 06 F10-3).
+         * Each wait lasts until the earlier of the two could next be due, so the give-up follows the last slice by the
+         * bound, not by up to twice it.
          */
         private void awaitWriterWhileItWrites(Thread w) throws InterruptedException {
-            long ceilingAtNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(farewellCeilingMs);
-            long written = bytesWritten.get();
-            while (true) {
-                long leftNanos = ceilingAtNanos - System.nanoTime();
+            written.timeWrites();
+            long startNanos = System.nanoTime();
+            long ceilingAtNanos = startNanos + TimeUnit.MILLISECONDS.toNanos(farewellCeilingMs);
+            long stallNanos = TimeUnit.MILLISECONDS.toNanos(BYE_WRITE_TIMEOUT_MS);
+            while (w.isAlive()) {
+                long last = written.lastWriteNanos();
+                long stallAtNanos = (last - startNanos > 0 ? last : startNanos) + stallNanos;
+                long giveUpAtNanos = stallAtNanos - ceilingAtNanos < 0 ? stallAtNanos : ceilingAtNanos;
+                long leftNanos = giveUpAtNanos - System.nanoTime();
                 if (leftNanos <= 0) {
                     return;
                 }
-                w.join(java.time.Duration.ofNanos(
-                        Math.min(TimeUnit.MILLISECONDS.toNanos(BYE_WRITE_TIMEOUT_MS), leftNanos)));
-                long now = bytesWritten.get();
-                if (!w.isAlive() || now == written) {
-                    return;
-                }
-                written = now;
+                w.join(java.time.Duration.ofNanos(leftNanos));
             }
         }
 
@@ -1061,16 +1062,50 @@ public final class FanOutServer implements FanOutEndpoint {
     static final int WRITE_SLICE_BYTES = 16 * 1024;
 
     /**
+     * What a JDK connection's writer has handed to its socket: the bytes, counted a slice at a time, and, once
+     * {@link #timeWrites} has been called, the {@link System#nanoTime()} of the last slice; until then a slice costs no
+     * clock read. Counted by the writer only; read from any thread.
+     */
+    static final class WriteProgress {
+
+        private final AtomicLong bytes = new AtomicLong();
+        private volatile long lastWriteNanos;
+        private volatile boolean timed;
+
+        void add(int n) {
+            if (timed) {
+                lastWriteNanos = System.nanoTime();
+            }
+            bytes.addAndGet(n);
+        }
+
+        long bytes() {
+            return bytes.get();
+        }
+
+        /** Starts recording when slices are written, from now: {@link #lastWriteNanos} is now until the next one. */
+        void timeWrites() {
+            lastWriteNanos = System.nanoTime();
+            timed = true;
+        }
+
+        /** When the last slice was written since {@link #timeWrites}, or when that was called. */
+        long lastWriteNanos() {
+            return lastWriteNanos;
+        }
+    }
+
+    /**
      * Writes one frame in slices of at most {@link #WRITE_SLICE_BYTES}, adding each to {@code written} as the socket
      * takes it. A frame leaves the queue when the writer takes it and the next slot frees only once it is written, so
      * with 1 MiB snapshot chunks a slow but steady client would free no slot for longer than the stall window; the
      * per-slice count is what tells the driver it is still reading.
      */
-    static void writeCounted(OutputStream out, byte[] frame, AtomicLong written) throws IOException {
+    static void writeCounted(OutputStream out, byte[] frame, WriteProgress written) throws IOException {
         for (int off = 0; off < frame.length; ) {
             int n = Math.min(WRITE_SLICE_BYTES, frame.length - off);
             out.write(frame, off, n);
-            written.addAndGet(n);
+            written.add(n);
             off += n;
         }
         out.flush();

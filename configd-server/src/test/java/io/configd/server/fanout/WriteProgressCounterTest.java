@@ -20,7 +20,6 @@ import java.net.Socket;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -54,10 +53,14 @@ class WriteProgressCounterTest {
                 assertFalse(write.isDone(), "precondition: the socket buffers cannot hold the whole write");
 
                 InputStream in = peer.getInputStream();
+                counter.timeProgress();
+                long beforeRead = System.nanoTime();
                 readFully(in, 4 * 1024 * 1024);
                 long more = awaitCountAbove(counter, taken);
                 assertFalse(write.isDone(), "precondition: the write is still in progress");
                 assertTrue(more < WRITE_BYTES, "counted " + more + " of a write still in progress");
+                assertTrue(counter.lastProgressNanos() - beforeRead > 0,
+                        "the time of the last progress moves while the write is in progress");
 
                 readFully(in, WRITE_BYTES - 4 * 1024 * 1024);
                 assertTrue(write.await(20, TimeUnit.SECONDS), "the write completed");
@@ -93,7 +96,7 @@ class WriteProgressCounterTest {
 
     @Test
     void jdkWritesAFrameInSlicesAndCountsEachAsTheSocketTakesIt() throws IOException {
-        AtomicLong written = new AtomicLong();
+        FanOutServer.WriteProgress written = new FanOutServer.WriteProgress();
         List<long[]> writes = new ArrayList<>(); // {offset, length, count when the write was made}
         int[] flushes = {0};
         OutputStream socket = new OutputStream() {
@@ -104,7 +107,7 @@ class WriteProgressCounterTest {
 
             @Override
             public void write(byte[] b, int off, int len) {
-                writes.add(new long[]{off, len, written.get()});
+                writes.add(new long[]{off, len, written.bytes()});
             }
 
             @Override
@@ -114,12 +117,15 @@ class WriteProgressCounterTest {
         };
         int slice = FanOutServer.WRITE_SLICE_BYTES;
         byte[] frame = new byte[2 * slice + 100];
+        written.timeWrites();
+        long before = System.nanoTime();
         FanOutServer.writeCounted(socket, frame, written);
         assertEquals(3, writes.size());
         assertArrayEquals(new long[]{0, slice, 0}, writes.get(0));
         assertArrayEquals(new long[]{slice, slice, slice}, writes.get(1));
         assertArrayEquals(new long[]{2L * slice, 100, 2L * slice}, writes.get(2));
-        assertEquals(frame.length, written.get());
+        assertEquals(frame.length, written.bytes());
+        assertTrue(written.lastWriteNanos() - before >= 0, "the time of the last slice is recorded");
         assertEquals(1, flushes[0], "one flush per frame");
     }
 

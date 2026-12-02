@@ -15,8 +15,9 @@ import java.util.concurrent.TimeUnit;
  * that when either bound runs out:
  * <ul>
  *   <li>{@link FanOutServer#BYE_WRITE_TIMEOUT_MS} passes with the socket taking no byte (the
- *       {@link WriteProgressCounter} at the pipeline head does not move), so a client that reads nothing is released
- *       within that bound, while one that keeps reading gets the frames queued for it and then the farewell;</li>
+ *       {@link WriteProgressCounter} at the pipeline head does not move), counted from the later of the farewell's
+ *       write and the last byte taken, so a client that stops reading is released that long after its last byte,
+ *       while one that keeps reading gets the frames queued for it and then the farewell;</li>
  *   <li>the ceiling passes since the farewell was written, so a client that reads a byte now and then cannot hold a
  *       torn-down connection, its queued frames and its session slot. It is {@link FanOutServer#farewellCeilingMs}
  *       behind a session's frames, and {@link FanOutServer#BYE_WRITE_TIMEOUT_MS} before authentication, where
@@ -68,8 +69,9 @@ final class BoundedFarewell {
     }
 
     /**
-     * Every {@link FanOutServer#BYE_WRITE_TIMEOUT_MS}, resets the channel unless the socket has taken bytes since the
-     * last check; at the ceiling, resets it whatever it has taken.
+     * Resets the channel once {@link FanOutServer#BYE_WRITE_TIMEOUT_MS} has passed since the later of the farewell's
+     * write and the last byte the socket took, or once the ceiling has passed, whichever comes first. It wakes when
+     * the earlier of the two could next be due, so the reset follows the last byte by the bound, not by up to twice it.
      */
     private static final class Watchdog implements Runnable {
 
@@ -77,40 +79,48 @@ final class BoundedFarewell {
 
         private final Channel ch;
         private final WriteProgressCounter progress;
+        private final long startNanos;
         private final long ceilingAtNanos;
-        private long written;
         private ScheduledFuture<?> next;
 
         Watchdog(Channel ch, long ceilingMs) {
             this.ch = ch;
             this.progress = ch.pipeline().get(WriteProgressCounter.class);
-            this.ceilingAtNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(ceilingMs);
-            this.written = written();
-            schedule();
+            if (progress != null) {
+                progress.timeProgress();
+            }
+            this.startNanos = System.nanoTime();
+            this.ceilingAtNanos = startNanos + TimeUnit.MILLISECONDS.toNanos(ceilingMs);
+            schedule(STALL_NANOS);
         }
 
         @Override
         public void run() {
-            long now = written();
-            if (now == written || ceilingAtNanos - System.nanoTime() <= 0) {
+            long now = System.nanoTime();
+            long idleNanos = now - lastProgressNanos();
+            if (idleNanos >= STALL_NANOS || ceilingAtNanos - now <= 0) {
                 reset(ch);
                 return;
             }
-            written = now;
-            schedule();
+            schedule(STALL_NANOS - idleNanos);
         }
 
         void cancel() {
             next.cancel(false);
         }
 
-        private void schedule() {
+        private void schedule(long inNanos) {
             long untilCeiling = Math.max(0L, ceilingAtNanos - System.nanoTime());
-            next = ch.eventLoop().schedule(this, Math.min(STALL_NANOS, untilCeiling), TimeUnit.NANOSECONDS);
+            next = ch.eventLoop().schedule(this, Math.min(inNanos, untilCeiling), TimeUnit.NANOSECONDS);
         }
 
-        private long written() {
-            return progress != null ? progress.bytesWritten() : 0L;
+        /** The later of the farewell's write and the socket's last byte. */
+        private long lastProgressNanos() {
+            if (progress == null) {
+                return startNanos;
+            }
+            long last = progress.lastProgressNanos();
+            return last - startNanos > 0 ? last : startNanos;
         }
     }
 }

@@ -29,11 +29,11 @@ import java.util.function.BooleanSupplier;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Round-13 property test: the no-progress bound holds for a client that reads after the teardown and then stops
- * (the client V13-2 is about), within what both transports implement today: released no sooner than one 2 s step
- * after the later of the teardown and the client's last byte, and no later than two steps after it. A watchdog that
- * kept comparing against the count at the teardown, or that stopped checking once it had seen progress, would hold
- * this client to the 20 s ceiling instead.
+ * Round-13 property test: the no-progress bound holds for a client that reads after the teardown and then stops, on
+ * both transports: it is released 2 s ({@code BYE_WRITE_TIMEOUT_MS}) after the later of the teardown and its last
+ * byte, not sooner, and not at the next of a series of fixed checks, which could fall almost 2 s later. A watchdog
+ * that kept comparing against the count at the teardown, or that stopped checking once it had seen progress, would
+ * hold this client to the 20 s ceiling instead.
  */
 @Timeout(value = 120, unit = TimeUnit.SECONDS)
 class Verify13StallAfterProgressPropertyTest {
@@ -67,7 +67,7 @@ class Verify13StallAfterProgressPropertyTest {
 
     @ParameterizedTest(name = "{0} readAfterTeardownMs={1}")
     @CsvSource({"JDK,700", "NETTY,700", "JDK,2200", "NETTY,2200"})
-    void aClientThatStopsReadingAfterTheTeardownIsReleasedWithinTwoSteps(String transport, long readAfterTeardownMs)
+    void aClientThatStopsReadingAfterTheTeardownIsReleasedTheBoundAfterItsLastByte(String transport, long readAfterTeardownMs)
             throws Exception {
         SlowConsumerGovernor governor = new SlowConsumerGovernor(SlowConsumerPolicyConfig.defaults(), quiet());
         ConfigSnapshot store = largeStore(256);
@@ -132,9 +132,9 @@ class Verify13StallAfterProgressPropertyTest {
         assertTrue(readAfter >= RATE * Math.max(0L, readAfterTeardownMs) / 1000 / 2,
                 "precondition: the client kept the socket taking bytes until it stopped: " + detail);
         assertTrue(releasedAfterLastMs >= FanOutServer.BYE_WRITE_TIMEOUT_MS - 300L,
-                "not before a full step without progress: " + detail);
-        assertTrue(releasedAfterLastMs <= 2L * FanOutServer.BYE_WRITE_TIMEOUT_MS + 800L,
-                "within two steps of the last byte, not held to the ceiling: " + detail);
+                "not before the bound has passed without progress: " + detail);
+        assertTrue(releasedAfterLastMs <= FanOutServer.BYE_WRITE_TIMEOUT_MS + 900L,
+                "the bound after the last byte, not held to the ceiling: " + detail);
     }
 
     private static void readUntil(PacedInputStream in, byte[] buf, long untilNanos) throws IOException {
