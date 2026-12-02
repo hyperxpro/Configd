@@ -917,6 +917,11 @@ runs out first:
   never less than 2 s, so 20 s by default (`FanOutServer.farewellCeilingMs`). A client that reads a byte now and then
   cannot hold a torn-down session longer than that.
 
+Before authentication (the pre-auth window of a token edge, §03 AU4-5) nothing is queued for the client ahead of the
+farewell, so its ceiling is 2 s as well: the farewell of a pre-auth reject is out, or the connection reset, within 2 s
+of the reject however the client reads, including a client that keeps the socket taking bytes the server queues of
+its own accord, such as its answers to TLS 1.3 `KeyUpdate` requests.
+
 A driver that is not reading therefore gets a reset with no `ERROR_CLOSE`, a bare fatal close (§07 E3-4), 2 s after
 the teardown. One that reads promptly gets the framed code after the frames queued before it, provided it reaches it
 within the ceiling: with the default queue of 64 snapshot chunks of 1 MiB, a driver reading at about 3.5 MB/s or

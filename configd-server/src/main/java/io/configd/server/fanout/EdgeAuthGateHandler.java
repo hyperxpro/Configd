@@ -412,21 +412,24 @@ final class EdgeAuthGateHandler extends ChannelInboundHandlerAdapter {
     private void closePreAuthReason(ChannelHandlerContext ctx, ErrorCode code, String metricReason,
                                     String message) {
         metrics.onSessionClosed(metricReason);
-        close(ctx, code, message);
+        // Nothing is queued for an unauthenticated client but this farewell, so the ceiling, which lets a reading
+        // client drain a session's backlog, has nothing to wait for. Bytes the server queues of its own accord, such
+        // as its answers to TLS KeyUpdate requests, would otherwise let the client hold the connection to it.
+        close(ctx, code, message, FanOutServer.BYE_WRITE_TIMEOUT_MS);
     }
 
-    
+
     private void closePostAuth(ChannelHandlerContext ctx, ErrorCode code, String message) {
-        close(ctx, code, message);
+        // After authentication the farewell queues behind the session's frames, so it gets the bounds of every other
+        // edge farewell.
+        close(ctx, code, message, farewellCeilingMs);
     }
 
-    private void close(ChannelHandlerContext ctx, ErrorCode code, String message) {
+    private void close(ChannelHandlerContext ctx, ErrorCode code, String message, long ceilingMs) {
         cancelPreAuthDeadline();
         cancelExpiry();
         if (ctx.channel().isActive()) {
-            // After authentication the farewell queues behind the session's frames, so it gets the bounds of every
-            // other edge farewell rather than a close that waits on the client.
-            BoundedFarewell.closeAfter(ctx.writeAndFlush(new EdgeFrame.ErrorClose(code, message)), farewellCeilingMs);
+            BoundedFarewell.closeAfter(ctx.writeAndFlush(new EdgeFrame.ErrorClose(code, message)), ceilingMs);
         } else {
             ctx.close();
         }

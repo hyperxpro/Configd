@@ -198,7 +198,9 @@ pipeline** its first business frame(s) **immediately behind** the `AUTH` without
 authentication resolves, the server **buffers** up to **8** such frames and **replays** them once it succeeds
 (or discards them on `AUTH_FAIL`) — §06 F6A-6. The `PROTOCOL_VIOLATION` is an **ordering** fault, not the
 pipelining: a frame **before** the `AUTH`, a **second `AUTH`**, or **more than 8** frames pipelined behind it.
-A driver **MUST** send its `AUTH` frame **first** and promptly after the connection is established.
+A driver **MUST** send its `AUTH` frame **first** and promptly after the connection is established. On a pre-auth
+close (a reject, or the deadline) the `ERROR_CLOSE` is out, or the connection reset, within 2 s (§06 F10-3): nothing
+is queued for an unauthenticated client but that farewell, so it gets no farewell ceiling to drain a backlog in.
 
 **AU4-6 (`REFRESH_AUTH` renews the SAME identity, only when authenticated).** After authentication a driver
 **MAY** send a **`REFRESH_AUTH`** frame (§06 §6A) to **extend the session lifetime**. `REFRESH_AUTH` is valid
