@@ -20,6 +20,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -81,10 +82,7 @@ class EdgeConnectionStalledServerCloseTest {
         HostileServerLimits d = HostileServerLimits.defaults();
         HostileServerLimits limits = new HostileServerLimits(d.maxFrameBytes(), d.connectTimeoutMs(),
                 d.handshakeTimeoutMs(), 60_000, d.maxSnapshotTotalBytes(), d.maxSnapshotChunks());
-        conn = new EdgeConnection(new ServerAddress("127.0.0.1", server.getLocalPort()),
-                tls ? certs.clientMutualTls() : null, limits, new InboundFrameHandler() {
-                }, "stalled-server-close-test");
-        conn.connect();
+        conn = connectRetrying(tls, limits);
 
         AtomicLong sent = new AtomicLong();
         CompletableFuture<IOException> writerEnded = new CompletableFuture<>();
@@ -127,6 +125,27 @@ class EdgeConnectionStalledServerCloseTest {
         writerEnded.get(10, TimeUnit.SECONDS); // the stuck send is released too
     }
 
+    /**
+     * Connects as the edge session does, retrying a handshake that timed out: the fake server handshakes on its one
+     * accept thread, and on a cold, loaded JVM an honest first handshake can miss the 2 s production bound.
+     */
+    private EdgeConnection connectRetrying(boolean tls, HostileServerLimits limits) throws Exception {
+        for (int attempt = 1; ; attempt++) {
+            EdgeConnection c = new EdgeConnection(new ServerAddress("127.0.0.1", server.getLocalPort()),
+                    tls ? certs.clientMutualTls() : null, limits, new InboundFrameHandler() {
+                    }, "stalled-server-close-test");
+            try {
+                c.connect();
+                return c;
+            } catch (UnavailableException e) {
+                c.close();
+                if (attempt == 3 || !(e.getCause() instanceof SocketTimeoutException)) {
+                    throw e;
+                }
+            }
+        }
+    }
+
     private void startNonReadingServer(boolean tls) throws Exception {
         server = tls ? certs.serverContext(false).getServerSocketFactory().createServerSocket() : new ServerSocket();
         if (server instanceof SSLServerSocket ssl) {
@@ -140,7 +159,11 @@ class EdgeConnectionStalledServerCloseTest {
                     Socket s = server.accept();
                     serverSide.add(s);
                     if (s instanceof SSLSocket ssl) {
-                        ssl.startHandshake(); // the handshake runs; after it, nothing is ever read
+                        try {
+                            ssl.startHandshake(); // the handshake runs; after it, nothing is ever read
+                        } catch (IOException clientGaveUp) {
+                            // the client's handshake bound passed first; it connects again
+                        }
                     }
                 }
             } catch (IOException closed) {
