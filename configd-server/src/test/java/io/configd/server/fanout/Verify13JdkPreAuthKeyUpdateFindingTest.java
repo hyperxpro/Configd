@@ -6,6 +6,7 @@ import io.configd.common.auth.Authenticator;
 import io.configd.common.auth.AuthenticatorChain;
 import io.configd.common.auth.Credential;
 import io.configd.common.auth.DenyReason;
+import io.configd.common.auth.Principal;
 import io.configd.distribution.CommitNotificationSource;
 import io.configd.distribution.FanOutBuffer;
 import io.configd.distribution.ReplaySource;
@@ -14,6 +15,8 @@ import io.configd.distribution.fanout.FanOutConfig;
 import io.configd.distribution.fanout.ShardResolver;
 import io.configd.distribution.fanout.SlowConsumerGovernor;
 import io.configd.distribution.fanout.SlowConsumerPolicyConfig;
+import io.configd.distribution.wire.EdgeFrame;
+import io.configd.distribution.wire.EdgeFrameCodec;
 import io.configd.distribution.wire.WatchCursor;
 import io.configd.observability.MetricsRegistry;
 import io.configd.store.ConfigSnapshot;
@@ -23,7 +26,7 @@ import io.configd.transport.TlsManager;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -45,30 +48,27 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Round-13 finding V13-3 (pre-existing, outside #113's diff; found while comparing V13-1 with the JDK transport): on
- * the JDK edge transport an unauthenticated TLS client holds its connection, its reader thread and a
- * {@code maxSessions} slot indefinitely, past the pre-auth first-frame deadline, by sending TLS 1.3
- * {@code KeyUpdate(update_requested)} messages and reading nothing.
+ * On the JDK edge transport an unauthenticated TLS client is reaped at the pre-auth first-frame deadline even while it
+ * sends TLS 1.3 {@code KeyUpdate(update_requested)} messages and reads nothing.
  *
- * <p>The JDK reader enforces the pre-auth deadline with the socket read timeout: {@code readFrame} re-arms
- * {@code setSoTimeout} to the remaining budget before each read it makes, which is what makes the deadline absolute
- * against a client dribbling bytes. But a TLS 1.3 post-handshake message is not application data:
- * {@code SSLSocket.read} consumes a {@code KeyUpdate} record (and answers it, RFC 8446 4.6.3) inside the same call and
- * goes on reading, each underlying read with the full timeout that was set before the call. A client that sends one
- * {@code KeyUpdate} every second therefore never lets {@code readFrame} regain control: the deadline is never
- * re-checked, the read never times out, and nothing else watches a pre-auth connection. The client need not read
- * anything. The Netty transport's deadline is an event-loop timer and is not affected.
+ * <p>The reader bounds each read of the first frame with the socket read timeout, re-armed to the remaining budget
+ * before each read, which keeps the deadline absolute against a client dribbling bytes. That alone cannot keep it
+ * against a TLS 1.3 post-handshake message, which is not application data: {@code SSLSocket.read} consumes a
+ * {@code KeyUpdate} record (and answers it, RFC 8446 4.6.3) inside the same call and goes on reading, each underlying
+ * read with the full timeout set before the call, so a client sending one {@code KeyUpdate} a second never lets the
+ * reader regain control. The pre-auth deadline is therefore also kept by a timer off the reader thread, which reaps
+ * the connection through the same teardown as the read timeout: one {@code PROTOCOL_VIOLATION} close and one
+ * first-frame timeout counted.
  *
  * <p>RFC 06 F10-1d / RFC 03 AU4-5: a connection that has not sent its first routed frame within
- * {@code configd.edge.firstFrameDeadlineMs} is reaped, which "closes the post-mTLS slow-loris that would otherwise
- * park a session slot / FD / cumulator indefinitely". Deadline here 3 s; the test allows deadline + 2 s + 4 s, while
+ * {@code configd.edge.firstFrameDeadlineMs} is reaped. Deadline here 3 s; the test allows deadline + 2 s + 4 s, while
  * the client keeps dribbling for 14 s. Control: the same client sends no KeyUpdate and idles; it is reaped at the
- * deadline.
+ * deadline in the same way.
  */
-@Tag("verify13-finding")
 @Timeout(value = 120, unit = TimeUnit.SECONDS)
 class Verify13JdkPreAuthKeyUpdateFindingTest {
 
@@ -80,6 +80,7 @@ class Verify13JdkPreAuthKeyUpdateFindingTest {
     private static String priorDeadline;
 
     private FanOutServer server;
+    private MetricsRegistry registry;
     private final List<Socket> clients = new ArrayList<>();
 
     @BeforeAll
@@ -138,7 +139,7 @@ class Verify13JdkPreAuthKeyUpdateFindingTest {
         assertTrue(!closer.isAlive(), "teardown did not finish within 10 s");
     }
 
-    /** @param dribble whether the client sends one KeyUpdate request a second (finding) or nothing (control) */
+    /** @param dribble whether the client sends one KeyUpdate request a second, or nothing (control) */
     @ParameterizedTest(name = "dribble={0}")
     @ValueSource(booleans = {false, true})
     void anUnauthenticatedConnectionIsReapedAtThePreAuthDeadline(boolean dribble) throws Exception {
@@ -180,6 +181,42 @@ class Verify13JdkPreAuthKeyUpdateFindingTest {
         System.out.println("V13-3 " + detail);
         assertTrue(live.isEmpty() && releasedMs <= boundMs,
                 "an unauthenticated connection is reaped at the pre-auth deadline (RFC 06 F10-1d): " + detail);
+        // The socket is released as the teardown closes it, and the teardown counts its close just after.
+        MetricsRegistry.Counter protocolViolations = registry.counter("edge.fanout.sessions_closed.protocol_violation");
+        long countedBy = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (protocolViolations.get() == 0 && System.nanoTime() < countedBy) {
+            Thread.sleep(10);
+        }
+        assertEquals(1L, registry.counter("edge.fanout.first_frame_timeouts").get(),
+                "one first-frame timeout, however the deadline was found: " + detail);
+        assertEquals(1L, protocolViolations.get(), "closed PROTOCOL_VIOLATION, as a deadline reap is: " + detail);
+        assertEquals(0L, registry.counter("edge.fanout.sessions_closed.server_shutdown").get(),
+                "not closed as a plain connection end: " + detail);
+    }
+
+    /** The timer keeps the pre-auth window only: a client that authenticated and subscribed in time outlives it. */
+    @Test
+    void anAuthenticatedSubscriberOutlivesThePreAuthDeadline() throws Exception {
+        server = startTokenTlsServer();
+        Set<?> live = liveSockets(server);
+
+        Socket plain = new Socket();
+        plain.connect(new InetSocketAddress("127.0.0.1", server.localPort()), 2_000);
+        clients.add(plain);
+        SSLSocket ssl = (SSLSocket) clientContext().getSocketFactory()
+                .createSocket(plain, "localhost", server.localPort(), true);
+        clients.add(ssl);
+        ssl.setSoTimeout(10_000);
+        ssl.startHandshake();
+        ssl.getOutputStream().write(EdgeFrameCodec.encode(
+                new EdgeFrame.Auth(new Credential.BearerToken("tok-honest")), EdgeFrameCodec.EDGE_WIRE_VERSION_V4));
+        ssl.getOutputStream().write(EdgeFrameCodec.encode(
+                new EdgeFrame.Subscribe(true, List.of(), 0L, -1L, "edge-v13-authed")));
+        ssl.getOutputStream().flush();
+
+        Thread.sleep(DEADLINE_MS + 2_000L);
+        assertEquals(1, live.size(), "an authenticated subscriber is not reaped at the pre-auth deadline");
+        assertEquals(0L, registry.counter("edge.fanout.first_frame_timeouts").get(), "no first-frame timeout");
     }
 
     private static Set<?> liveSockets(FanOutServer s) throws Exception {
@@ -197,13 +234,16 @@ class Verify13JdkPreAuthKeyUpdateFindingTest {
                 return c instanceof Credential.BearerToken;
             }
             @Override public AuthResult authenticate(Credential c) {
-                return new AuthResult.Denied(DenyReason.INVALID_CREDENTIAL, "unknown token");
+                return "tok-honest".equals(((Credential.BearerToken) c).token())
+                        ? new AuthResult.Authenticated(new Principal("honest", Set.of(), "test"))
+                        : new AuthResult.Denied(DenyReason.INVALID_CREDENTIAL, "unknown token");
             }
         };
         EdgeAuthConfig edgeAuth = new EdgeAuthConfig(new AuthenticatorChain(List.of(a)), 16_384, 8_192, 600_000L);
         TlsManager tlsManager = new TlsManager(new TlsConfig(dir.resolve("server.pem"), dir.resolve("server.p12"),
                 dir.resolve("trust.p12"), true, List.of("TLS_AES_256_GCM_SHA384"), List.of("TLSv1.3"), PASS));
-        RegistryFanOutSessionMetrics metrics = new RegistryFanOutSessionMetrics(new MetricsRegistry());
+        registry = new MetricsRegistry();
+        RegistryFanOutSessionMetrics metrics = new RegistryFanOutSessionMetrics(registry);
         SlowConsumerGovernor governor = new SlowConsumerGovernor(SlowConsumerPolicyConfig.defaults(), metrics);
         ConfigSnapshot store = new ConfigSnapshot(HamtMap.empty(), 1L, 1_700_000_000_000L);
         InetSocketAddress bind = new InetSocketAddress("127.0.0.1", 0);

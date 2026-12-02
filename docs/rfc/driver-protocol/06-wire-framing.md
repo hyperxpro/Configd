@@ -827,6 +827,14 @@ otherwise park a session slot / FD / cumulator indefinitely (it mirrors the Raft
 `configd.raft.inboundReadTimeoutMs`, §13). A healthy subscriber sends its `SUBSCRIBE`/`WATCH_CREATE` well
 within 10 s, so this never trips it.
 
+The deadline is absolute: a client cannot extend it by sending part of a frame now and then. Before authentication
+(§03 AU4-5) both transports keep it with a timer that does not depend on the client's reads, so TLS 1.3
+post-handshake messages (`KeyUpdate`), which the JDK `SSLSocket` consumes inside a single read, do not hold it off
+either; the reap is a `PROTOCOL_VIOLATION` close, counted in `edge_fanout_first_frame_timeouts_total`, however the
+deadline was found. After authentication (on an mTLS edge, the whole window) the Netty transport keeps it with a
+timer, and the JDK transport with the socket read timeout, re-armed to the remaining budget before each read, which a
+client that has authenticated can stretch with `KeyUpdate` messages; that gains it nothing a `SUBSCRIBE` would not.
+
 > **The deadline is DISARMED after the first routed frame — it is NOT a read-idle timeout for an established
 > subscriber.** A fan-out subscriber is idle **by design** (the server pushes; the client rarely sends), so
 > once the first frame arrives the deadline is cancelled and the connection is never read-idle-reaped; its
