@@ -307,6 +307,27 @@ public final class FanOutServer implements FanOutEndpoint {
         return (ss != null) ? ss.getLocalPort() : -1;
     }
 
+    /** Package-private for the tests: connections accepted and not yet released, each holding a session slot. */
+    int acceptedConnections() {
+        return liveSockets.size();
+    }
+
+    /**
+     * Tests only: called by a teardown that has won its connection and found the session writer running, before the
+     * farewell is handed to the writer. Lets a test end the writer there, as one that drains its queue and exits at
+     * that moment does.
+     */
+    interface TeardownHook {
+        void beforeFarewellHandOff(Thread writer, Socket socket) throws InterruptedException;
+    }
+
+    private volatile TeardownHook teardownHook;
+
+    /** Tests only: installs {@code hook} for the teardowns of this server's connections. */
+    void teardownHookForTest(TeardownHook hook) {
+        this.teardownHook = hook;
+    }
+
     /** Package-private for the write-progress contract tests: {@code bytesWritten()} summed over open connections. */
     long bytesWrittenToClients() {
         long sum = 0L;
@@ -792,7 +813,7 @@ public final class FanOutServer implements FanOutEndpoint {
             try {
                 preAuthDeadlineTask = authExpiryScheduler.schedule(() -> {
                     if (preAuthSettled.compareAndSet(false, true)) {
-                        // Off the scheduler: the teardown's bye write is bounded by a reset the scheduler runs.
+                        // Off the scheduler: the teardown can wait up to BYE_WRITE_TIMEOUT_MS for its farewell.
                         Thread.ofVirtual().name("edge-deadline-teardown").start(this::expireFirstFrameDeadline);
                     }
                 }, deadlineNanos - System.nanoTime(), TimeUnit.NANOSECONDS);
@@ -1034,11 +1055,19 @@ public final class FanOutServer implements FanOutEndpoint {
             // where d == null; it still deserves the AUTH_FAIL / CREDENTIAL_EXPIRED bye.
             boolean wantBye = (d == null) || (s != null && s.state() != FanOutSessionCore.SessionState.CLOSED);
             Thread w = writer;
-            boolean writerStuck = false;
+            boolean resetNeeded = false;
             if (w != null && w != Thread.currentThread()) {
                 // The writer owns the socket: it drains the queue, then writes the bye. Bounded: a peer that does
                 // not read leaves the writer stuck in a write, which the reset below fails. A graceful close would
                 // not: over TLS it waits for the record lock that the stuck write holds.
+                TeardownHook hook = teardownHook;
+                if (hook != null) {
+                    try {
+                        hook.beforeFarewellHandOff(w, socket);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
                 pendingBye.set(wantBye ? encodeBye(code, message) : null);
                 outbound.offer(POISON); // unblock the writer's take(); a full queue means it is not in take()
                 try {
@@ -1046,36 +1075,21 @@ public final class FanOutServer implements FanOutEndpoint {
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }
-                writerStuck = w.isAlive();
+                resetNeeded = w.isAlive();
                 byte[] unwritten = pendingBye.getAndSet(null);
-                if (unwritten != null && !writerStuck) {
-                    writeQuietly(unwritten); // the writer had already stopped: nothing else can be writing
+                if (unwritten != null && !resetNeeded) {
+                    // The writer had stopped before the bye was handed to it: nothing else can be writing now, but
+                    // the client may be reading nothing.
+                    resetNeeded = !writeFarewellWithin(unwritten);
                 }
             } else if (wantBye) {
                 // No session writer (a pre-auth reject, cap or expiry), or this is the writer itself: nothing else
-                // writes the socket, so the bye goes out directly.
-                // The bye-write is a BLOCKING socket write and Java has no write-timeout: a stuck peer
-                // (full send buffer, not draining) would block this thread. An expiry-fired teardown is
-                // dispatched OFF the shared single-threaded authExpiryScheduler (see tearDownOffScheduler)
-                // so the scheduler stays free, and a watchdog resets the socket after a bounded deadline,
-                // which fails a stuck write (it throws, caught below) so the FD is reclaimed rather than parked
-                // until the OS reaps it; a graceful close from the watchdog would itself wait, over TLS, for the
-                // record lock this write holds. No scheduler (mTLS-only, no expiry configured) => no watchdog:
-                // there this thread can only be the writer, which ends with the connection alive when a write failed.
-                ScheduledFuture<?> writeWatchdog = (authExpiryScheduler != null)
-                        ? authExpiryScheduler.schedule(
-                                () -> BoundedClose.reset(socket), BYE_WRITE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-                        : null;
-                try {
-                    writeQuietly(encodeBye(code, message));
-                } finally {
-                    if (writeWatchdog != null) {
-                        writeWatchdog.cancel(false);
-                    }
-                }
+                // writes the socket, so the bye goes out from here. An expiry-fired teardown runs off the shared
+                // authExpiryScheduler (see tearDownOffScheduler), which this wait would otherwise hold.
+                resetNeeded = !writeFarewellWithin(encodeBye(code, message));
             }
             outbound.offer(POISON); // unblock a writer that has not reached its loop yet
-            if (writerStuck) {
+            if (resetNeeded) {
                 BoundedClose.reset(socket);
             } else {
                 // Nothing is writing now, but over TLS the close_notify can still wait on a full send buffer.
@@ -1111,6 +1125,25 @@ public final class FanOutServer implements FanOutEndpoint {
                 }
                 w.join(java.time.Duration.ofNanos(leftNanos));
             }
+        }
+
+        /**
+         * Writes the farewell on a thread of its own and waits for it no longer than {@link #BYE_WRITE_TIMEOUT_MS}: the
+         * farewell is one slice, so that is the no-progress bound of RFC 06 F10-3. Java has no write timeout, and a
+         * client that reads nothing would otherwise hold this thread, the connection's slot and its socket. Returns
+         * false if the client has not taken it by then; the write stays blocked until the caller's reset fails it.
+         */
+        private boolean writeFarewellWithin(byte[] bye) {
+            if (bye == null) {
+                return true;
+            }
+            Thread farewell = Thread.ofVirtual().name("edge-farewell").start(() -> writeQuietly(bye));
+            try {
+                farewell.join(java.time.Duration.ofMillis(BYE_WRITE_TIMEOUT_MS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return !farewell.isAlive();
         }
 
         private byte[] encodeBye(ErrorCode code, String message) {
