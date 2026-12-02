@@ -1,5 +1,6 @@
 package io.configd.kms.azure;
 
+import com.azure.security.keyvault.keys.implementation.KeyVaultCredentialPolicy;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsServer;
@@ -65,6 +66,10 @@ final class FakeKeyVault implements AutoCloseable {
     private volatile String challengeResource = "https://vault.azure.net";
 
     FakeKeyVault() throws IOException {
+        // The SDK caches each vault's challenge in a static map keyed by host:port, and skips the challenge (and its
+        // resource verification) for a cached authority. A fake that reuses an earlier fake's ephemeral port in the
+        // same JVM would inherit that challenge, so a test of challenge handling could pass or fail by port reuse.
+        KeyVaultCredentialPolicy.clearCache();
         server = HttpsServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
         server.setHttpsConfigurator(new HttpsConfigurator(TestTls.get().server));
         server.createContext("/", this::handle);
