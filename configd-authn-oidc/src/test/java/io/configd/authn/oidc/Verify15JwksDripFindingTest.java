@@ -8,7 +8,6 @@ import com.nimbusds.jose.jwk.gen.ECKeyGenerator;
 import com.nimbusds.jose.jwk.source.JWKSource;
 import com.nimbusds.jose.proc.SecurityContext;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -32,16 +31,14 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * V15-2: the JWKS fetch is bounded per read only.
+ * Regression test for round-15 finding V15-2: a JWKS fetch ends within {@code connectTimeoutMs + readTimeoutMs} in
+ * all, however the IdP paces its response.
  * <p>
- * {@link OidcIssuerConfig#buildJwkSource} hands Nimbus a {@code DefaultResourceRetriever(connectTimeoutMs,
- * readTimeoutMs, sizeLimitBytes)}: {@code readTimeoutMs} is {@code HttpURLConnection.setReadTimeout}, a bound on each
- * read. {@code refreshTimeoutMs} is the time <em>other</em> callers wait for the refresh lock, not a bound on the
- * fetch. An IdP (or anything answering at the JWKS URL) that sends its body a byte every 300 ms holds the fetching
- * request for up to {@code sizeLimitBytes x readTimeoutMs} (65 536 x 3 s, about 55 h, by default), and holds the
- * refresh lock meanwhile, so every other caller times out on the lock even once the IdP answers promptly again.
+ * The read timeout bounds each read only, so an IdP (or anything answering at the JWKS URL) that sends its body a byte
+ * every 300 ms would hold the fetch, and the cache's refresh lock with it, for up to
+ * {@code sizeLimitBytes x readTimeoutMs}. {@link DeadlineResourceRetriever} gives the fetch up at its deadline and
+ * closes its connection, so the lock is released, and once the IdP answers promptly again a later caller gets its keys.
  */
-@Tag("verify15-finding")
 @Timeout(value = 90, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class Verify15JwksDripFindingTest {
 
@@ -79,7 +76,8 @@ class Verify15JwksDripFindingTest {
     @Test
     void aJwksFetchDrippedAByteAtATimeIsGivenUpWithinTheConfiguredBounds() throws Exception {
         AtomicLong dripped = new AtomicLong();
-        startIdp(Integer.MAX_VALUE, null, dripped);
+        AtomicLong closedAtNanos = new AtomicLong();
+        startIdp(Integer.MAX_VALUE, null, dripped, closedAtNanos);
         JWKSource<SecurityContext> source = OidcIssuerConfig.buildJwkSource(
                 URI.create("http://127.0.0.1:" + listener.getLocalPort() + "/jwks").toURL(), SETTINGS);
         AtomicReference<Object> outcome = new AtomicReference<>();
@@ -91,6 +89,12 @@ class Verify15JwksDripFindingTest {
                 : "ended with " + outcome.get()) + "; the IdP dripped " + dripped.get() + " bytes";
         System.out.println("V15-2 drip " + detail);
         assertTrue(!caller.isAlive(), "connect 1 s, read 1 s, refresh 1 s: the fetch ends within 8 s: " + detail);
+        assertTrue(outcome.get() instanceof Exception, "the dripped fetch failed: " + detail);
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (closedAtNanos.get() == 0L && System.nanoTime() < until) {
+            Thread.sleep(20);
+        }
+        assertTrue(closedAtNanos.get() != 0L, "the given-up fetch's connection is closed, not left reading: " + detail);
     }
 
     /** The first fetch is dripped; from then on the IdP answers at once. A later caller still gets no keys. */
@@ -98,7 +102,7 @@ class Verify15JwksDripFindingTest {
     void anIdpThatAnswersAgainIsNotHeardWhileOneDrippedFetchHoldsTheRefresh() throws Exception {
         String jwks = new JWKSet(new ECKeyGenerator(Curve.P_256).keyID("k1").generate().toPublicJWK()).toString();
         AtomicLong dripped = new AtomicLong();
-        startIdp(1, jwks, dripped);
+        startIdp(1, jwks, dripped, new AtomicLong());
         JWKSource<SecurityContext> source = OidcIssuerConfig.buildJwkSource(
                 URI.create("http://127.0.0.1:" + listener.getLocalPort() + "/jwks").toURL(), SETTINGS);
         AtomicReference<Object> first = new AtomicReference<>();
@@ -122,7 +126,7 @@ class Verify15JwksDripFindingTest {
     @Test
     void controlAPromptIdpServesItsKeys() throws Exception {
         String jwks = new JWKSet(new ECKeyGenerator(Curve.P_256).keyID("k1").generate().toPublicJWK()).toString();
-        startIdp(0, jwks, new AtomicLong());
+        startIdp(0, jwks, new AtomicLong(), new AtomicLong());
         JWKSource<SecurityContext> source = OidcIssuerConfig.buildJwkSource(
                 URI.create("http://127.0.0.1:" + listener.getLocalPort() + "/jwks").toURL(), SETTINGS);
         AtomicReference<Object> outcome = new AtomicReference<>();
@@ -142,10 +146,11 @@ class Verify15JwksDripFindingTest {
     }
 
     /**
-     * An IdP whose first {@code drippedRequests} JWKS responses announce 60 000 bytes and send one every 300 ms;
-     * later ones get {@code jwks} at once.
+     * An IdP whose first {@code drippedRequests} JWKS responses announce 60 000 bytes and send one every 300 ms, until a
+     * write finds the connection closed by the client; later ones get {@code jwks} at once.
      */
-    private void startIdp(int drippedRequests, String jwks, AtomicLong dripped) throws IOException {
+    private void startIdp(int drippedRequests, String jwks, AtomicLong dripped, AtomicLong closedAtNanos)
+            throws IOException {
         listener = new ServerSocket();
         listener.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
         AtomicInteger served = new AtomicInteger();
@@ -155,7 +160,7 @@ class Verify15JwksDripFindingTest {
                     Socket s = listener.accept();
                     sockets.add(s);
                     boolean drip = served.getAndIncrement() < drippedRequests;
-                    Thread.ofVirtual().start(() -> serve(s, drip, jwks, dripped));
+                    Thread.ofVirtual().start(() -> serve(s, drip, jwks, dripped, closedAtNanos));
                 }
             } catch (IOException closed) {
                 // the test is over
@@ -163,7 +168,7 @@ class Verify15JwksDripFindingTest {
         });
     }
 
-    private static void serve(Socket s, boolean drip, String jwks, AtomicLong dripped) {
+    private static void serve(Socket s, boolean drip, String jwks, AtomicLong dripped, AtomicLong closedAtNanos) {
         try {
             InputStream in = s.getInputStream();
             int matched = 0;
@@ -191,8 +196,11 @@ class Verify15JwksDripFindingTest {
                 out.flush();
                 dripped.incrementAndGet();
             }
-        } catch (IOException | InterruptedException over) {
-            // the client gave up, or the test is over
+        } catch (IOException closed) {
+            // the client closed the connection (or the test is over)
+            closedAtNanos.compareAndSet(0L, System.nanoTime());
+        } catch (InterruptedException over) {
+            // the test is over
         }
     }
 }

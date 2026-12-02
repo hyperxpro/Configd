@@ -4,7 +4,6 @@ import com.nimbusds.jose.JWSAlgorithm;
 import com.nimbusds.jose.jwk.source.JWKSource;
 import com.nimbusds.jose.jwk.source.JWKSourceBuilder;
 import com.nimbusds.jose.proc.SecurityContext;
-import com.nimbusds.jose.util.DefaultResourceRetriever;
 
 import io.configd.common.config.ConfigException;
 import io.configd.common.config.ConfigSource;
@@ -41,6 +40,9 @@ import java.util.Set;
  *   jwks.ttlSeconds / refreshAheadSeconds / rateLimitSeconds / outageToleranceSeconds
  *   jwks.refreshTimeoutMs / connectTimeoutMs / readTimeoutMs / sizeLimitBytes
  * </pre>
+ * A JWKS or discovery fetch ends within {@code connectTimeoutMs + readTimeoutMs} in all, however the IdP paces its
+ * response ({@link DeadlineResourceRetriever}); {@code refreshTimeoutMs} is how long a request waits for a refresh that
+ * another request is running.
  */
 final class OidcIssuerConfig {
 
@@ -157,9 +159,8 @@ final class OidcIssuerConfig {
      * {@code x5u} is never consulted: keys come only from this operator-pinned URL.
      */
     static JWKSource<SecurityContext> buildJwkSource(URL jwksUri, JwksSettings s) {
-        DefaultResourceRetriever retriever =
-                new DefaultResourceRetriever(s.connectTimeoutMs(), s.readTimeoutMs(), s.sizeLimitBytes());
-        retriever.setDisconnectsAfterUse(true);
+        DeadlineResourceRetriever retriever =
+                new DeadlineResourceRetriever(s.connectTimeoutMs(), s.readTimeoutMs(), s.sizeLimitBytes());
         JWKSourceBuilder<SecurityContext> builder = JWKSourceBuilder.<SecurityContext>create(jwksUri, retriever)
                 .cache(s.ttlMillis(), s.refreshTimeoutMillis())
                 .rateLimited(s.rateLimitMillis())
