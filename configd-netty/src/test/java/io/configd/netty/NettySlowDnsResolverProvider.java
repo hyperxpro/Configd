@@ -29,8 +29,20 @@ public final class NettySlowDnsResolverProvider extends InetAddressResolverProvi
 
     /** Resolves {@code name} to {@code address} from now on. */
     static void map(String name, InetAddress address) {
+        FAILING.remove(name);
         MAPPED.put(name, address);
     }
+
+    private static final java.util.Set<String> FAILING = ConcurrentHashMap.newKeySet();
+
+    /** Round 16: {@code name} fails at once (a resolver that answers SERVFAIL) until it is {@link #map mapped}. */
+    static void fail(String name) {
+        MAPPED.remove(name);
+        FAILING.add(name);
+    }
+
+    /** Round 16: the thread of each lookup, in order, as {@code name@thread}. */
+    static final java.util.List<String> LOOKUP_THREADS = new java.util.concurrent.CopyOnWriteArrayList<>();
 
     static final String SLOW_SUFFIX = ".netty-slow.invalid";
     static final long SLOW_MS = 10_000L;
@@ -42,6 +54,11 @@ public final class NettySlowDnsResolverProvider extends InetAddressResolverProvi
             @Override
             public Stream<InetAddress> lookupByName(String host, LookupPolicy lookupPolicy)
                     throws UnknownHostException {
+                Thread t = Thread.currentThread();
+                LOOKUP_THREADS.add(host + "@" + (t.isVirtual() ? "virtual:" : "platform:") + t.getName());
+                if (FAILING.contains(host)) {
+                    throw new UnknownHostException(host + ": the resolver failed (round-16 flap)");
+                }
                 if (host.endsWith(SLOW_SUFFIX)) {
                     try {
                         Thread.sleep(SLOW_MS);
