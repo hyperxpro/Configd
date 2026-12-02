@@ -1,5 +1,6 @@
 package io.configd.client.tls;
 
+import io.configd.transport.BoundedConnect;
 import io.configd.transport.TlsHandshake;
 
 import javax.net.ssl.KeyManager;
@@ -13,7 +14,6 @@ import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManagerFactory;
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
@@ -63,8 +63,9 @@ public final class ClientTls {
     }
 
     /**
-     * Connects and completes the TLS handshake. {@code handshakeTimeoutMs} bounds the whole handshake, however the
-     * server paces it; the returned socket's read timeout is left at {@code handshakeTimeoutMs}.
+     * Connects and completes the TLS handshake. {@code connectTimeoutMs} bounds the name lookup and the TCP connect
+     * together, and {@code handshakeTimeoutMs} the whole handshake, however the server paces it; the returned socket's
+     * read timeout is left at {@code handshakeTimeoutMs}.
      *
      * @throws java.net.SocketTimeoutException if the handshake has not completed within {@code handshakeTimeoutMs}
      */
@@ -74,7 +75,7 @@ public final class ClientTls {
         SSLSocket socket = (SSLSocket) factory.createSocket();
         boolean handshook = false;
         try {
-            socket.connect(new InetSocketAddress(host, port), connectTimeoutMs);
+            BoundedConnect.connect(socket, host, port, connectTimeoutMs);
             socket.setEnabledProtocols(PROTOCOLS);
             socket.setEnabledCipherSuites(CIPHERS);
             SSLParameters params = socket.getSSLParameters();

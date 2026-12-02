@@ -1260,7 +1260,7 @@ self-declared prefix as authentication (F2-4 / F13-1a).
 
 | Control | Value | Constant / property |
 |---|---|---|
-| TCP connect timeout | **1000 ms** | `CONNECT_TIMEOUT_MS` |
+| TCP connect timeout, the peer's name lookup included | **1000 ms** | `CONNECT_TIMEOUT_MS` |
 | TLS handshake timeout | **2000 ms**, for the whole handshake | `HANDSHAKE_TIMEOUT_MS` |
 | inbound read-idle deadline | **15000 ms** | `configd.raft.inboundReadTimeoutMs` (`inboundReadTimeoutMs()`) |
 | max concurrent inbound connections | **1024** | `configd.raft.maxInboundConnections` (`maxInboundConnections()`) |
@@ -1270,12 +1270,14 @@ The handshake timeout bounds the whole TLS handshake, not each read of it, on bo
 its handshake a byte at a time is given up 2000 ms after the handshake began, as one that sends nothing is. The
 JDK transport handshakes every accepted TLS connection before it reads a frame, whether peer identity binding is
 enforced or not, so a connection that never completes its handshake holds one of the
-`configd.raft.maxInboundConnections` slots, which count from the accept, for at most 2000 ms. Outbound, every dial
-of the JDK transport runs on one connector thread, so a listener at a peer's address that accepts and then stalls
-or paces its handshake delays the dial to every other peer by at most the connect timeout plus the handshake
-timeout (3 s) per dial; measured on loopback, a listener that accepts at once holds the thread 2.0 to 2.1 s per
-dial. A dial to a reachable peer can wait behind one such dial for each unreachable or hostile peer queued ahead of
-it.
+`configd.raft.maxInboundConnections` slots, which count from the accept, for at most 2000 ms. Outbound, the connect
+timeout covers the peer's name lookup and the TCP connect together, on both transports. Every dial of the JDK
+transport runs on one connector thread, so a peer name the resolver is slow to answer for, or a listener at a peer's
+address that accepts and then stalls or paces its handshake, delays the dial to every other peer by at most the
+connect timeout plus the handshake timeout (3 s) per dial; measured on loopback, a listener that accepts at once
+holds the thread 2.0 to 2.1 s per dial. A dial to a reachable peer can wait behind one such dial for each
+unreachable or hostile peer queued ahead of it. The Netty transport resolves a peer name that did not resolve at
+boot off its event loops, so a slow lookup holds up no other connection.
 
 Unlike the edge (idle-by-design subscribers, F10-1d), a Raft peer exchanges heartbeats continuously, so the
 inbound socket carries a **read-idle deadline** (15 s ≫ the heartbeat interval). It bounds each read, not the

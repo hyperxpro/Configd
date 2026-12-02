@@ -48,9 +48,8 @@ import java.util.logging.Logger;
  * <h2>Non-blocking send contract</h2>
  * Per the {@link RaftTransport} contract, {@link #send} is <strong>non-blocking</strong>.
  * Connect/handshake run only on {@link #connectExecutor} (a single dedicated thread),
- * never on the caller. Connect uses a bounded
- * {@link Socket#connect(java.net.SocketAddress, int) connect(addr, timeout)}
- * ({@value #CONNECT_TIMEOUT_MS} ms); the TLS handshake is bounded in all by
+ * never on the caller. The peer's name lookup and the TCP connect are bounded together
+ * ({@link BoundedConnect}, {@value #CONNECT_TIMEOUT_MS} ms); the TLS handshake is bounded in all by
  * {@link TlsHandshake#completeWithin} ({@value #HANDSHAKE_TIMEOUT_MS} ms; its read timeout is then
  * cleared so steady-state reads block normally). {@link #send} only enqueues:
  * each peer has a bounded outbound queue drained by a dedicated <em>writer</em> task;
@@ -753,7 +752,8 @@ public final class TcpRaftTransport implements RaftTransportEndpoint {
             SSLSocket socket = (SSLSocket) factory.createSocket();
             boolean ok = false;
             try {
-                socket.connect(new InetSocketAddress(host, address.getPort()), CONNECT_TIMEOUT_MS);
+                // The name lookup is inside the connect timeout: this is the one connector thread.
+                BoundedConnect.connect(socket, host, address.getPort(), CONNECT_TIMEOUT_MS);
                 TlsConfig tlsConfig = tlsManager.config();
                 if (tlsConfig != null) {
                     if (!tlsConfig.protocols().isEmpty()) {
@@ -785,8 +785,12 @@ public final class TcpRaftTransport implements RaftTransportEndpoint {
             Socket socket = new Socket();
             boolean ok = false;
             try {
-                socket.connect(new InetSocketAddress(address.getAddress(), address.getPort()),
-                        CONNECT_TIMEOUT_MS);
+                if (address.isUnresolved()) {
+                    BoundedConnect.connect(socket, address.getHostString(), address.getPort(), CONNECT_TIMEOUT_MS);
+                } else {
+                    socket.connect(new InetSocketAddress(address.getAddress(), address.getPort()),
+                            CONNECT_TIMEOUT_MS);
+                }
                 ok = true;
                 return socket;
             } finally {

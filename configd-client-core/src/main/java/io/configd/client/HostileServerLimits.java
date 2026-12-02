@@ -5,6 +5,7 @@ import io.configd.distribution.wire.EdgeFrameCodec;
 /**
  * Inbound bounds enforced on server frames: mirror of server's hostile-client hardening. Codec enforces
  * per-frame bounds; this adds policy bounds (deadlines, snapshot caps). All configurable; defaults are safe.
+ * connectTimeoutMs bounds the server's name lookup and the TCP connect together.
  * handshakeTimeoutMs bounds the whole TLS handshake, not each read of it: a server that sends its handshake a byte at a
  * time is given up when it has run out, as one that sends nothing is.
  * readIdleDeadlineMs is NOT armed before first business frame (fan-out subscriber idle by design until subscribe).
