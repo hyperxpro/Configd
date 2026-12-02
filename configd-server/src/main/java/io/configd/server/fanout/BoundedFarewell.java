@@ -17,8 +17,10 @@ import java.util.concurrent.TimeUnit;
  *   <li>{@link FanOutServer#BYE_WRITE_TIMEOUT_MS} passes with the socket taking no byte (the
  *       {@link WriteProgressCounter} at the pipeline head does not move), so a client that reads nothing is released
  *       within that bound, while one that keeps reading gets the frames queued for it and then the farewell;</li>
- *   <li>the ceiling, {@link FanOutServer#farewellCeilingMs}, passes since the farewell was written, so a client that
- *       reads a byte now and then cannot hold a torn-down connection, its queued frames and its session slot.</li>
+ *   <li>the ceiling passes since the farewell was written, so a client that reads a byte now and then cannot hold a
+ *       torn-down connection, its queued frames and its session slot. It is {@link FanOutServer#farewellCeilingMs}
+ *       behind a session's frames, and {@link FanOutServer#BYE_WRITE_TIMEOUT_MS} before authentication, where
+ *       nothing is queued ahead of the farewell.</li>
  * </ul>
  * The reset (SO_LINGER 0, closed from the pipeline head) fails and releases every queued write, and channelInactive
  * frees the slot. {@link #closeAfter} runs on the channel's event loop; {@link #reset} may be called from any thread.

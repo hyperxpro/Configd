@@ -26,7 +26,6 @@ import io.configd.transport.TlsManager;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -52,29 +51,23 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Round-13 finding V13-1: on the Netty transport an <em>unauthenticated</em> TLS client can hold its connection, and
- * with it a {@code maxSessions} slot, for the whole farewell ceiling (20 s under the default policy) after the
- * pre-auth gate has rejected it, instead of the 2 s no-progress bound.
+ * An <em>unauthenticated</em> client is released within the no-progress bound ({@code BYE_WRITE_TIMEOUT_MS}, 2 s)
+ * after the Netty pre-auth gate rejects it, however it reads: the gate's pre-auth farewell has that bound as its
+ * ceiling, not the post-auth farewell ceiling (20 s under the default policy).
  *
- * <p>#113 routes the auth gate's pre-auth closes ({@code EdgeAuthGateHandler.close}) through
- * {@code BoundedFarewell.closeAfter(..., farewellCeilingMs)}. That rule keeps a connection open while the pipeline-head
- * {@code WriteProgressCounter} moves, and the counter counts every byte the socket takes, not only the frames queued
- * for the client before the farewell. Before authentication nothing should be queued ahead of the farewell, but a TLS
- * 1.3 client can make the server queue as much as it likes: every {@code KeyUpdate(update_requested)} it sends makes
- * the server's SSLEngine answer with a {@code KeyUpdate} record of its own (RFC 8446 4.6.3), which the SslHandler
- * queues whatever the channel's writability. The client sends a few hundred thousand of them and reads nothing, then
- * sends a SUBSCRIBE before AUTH; the gate closes with {@code PROTOCOL_VIOLATION} and the farewell queues behind the
- * KeyUpdate answers. The client now reads its socket a few KiB a second, never reaching the farewell, which keeps the
- * counter moving: the connection is reset only at the ceiling.
- *
- * <p>Expected: a pre-auth rejection is released within the no-progress bound ({@code BYE_WRITE_TIMEOUT_MS}, 2 s) plus
- * slack. Nothing is queued for an unauthenticated client but its farewell, so the ceiling, whose purpose is to let a
- * reading client drain a session's backlog, has nothing legitimate to wait for; the pre-auth window (RFC 03 AU4-5,
- * RFC 06 F10-1d) exists so that such a connection cannot "park a session slot". Before #113 the gate closed only in
- * the farewell's listener, so this was unbounded; #113 bounds it, but by the post-auth ceiling. (The JDK transport's
- * pre-auth path is not comparable here: its reader thread answers the KeyUpdates itself, see V13-3.)
+ * <p>{@code BoundedFarewell} keeps a connection open while the pipeline-head {@code WriteProgressCounter} moves, and
+ * the counter counts every byte the socket takes, not only the frames queued for the client before the farewell.
+ * Before authentication nothing is queued ahead of the farewell, but a TLS 1.3 client can make the server queue as
+ * much as it likes: every {@code KeyUpdate(update_requested)} it sends makes the server's SSLEngine answer with a
+ * {@code KeyUpdate} record of its own (RFC 8446 4.6.3), which the SslHandler queues whatever the channel's
+ * writability. The client sends a few hundred thousand of them and reads nothing, then sends a SUBSCRIBE before AUTH;
+ * the gate closes with {@code PROTOCOL_VIOLATION} and the farewell queues behind the KeyUpdate answers. The client
+ * then reads its socket a few KiB a second, never reaching the farewell, which keeps the counter moving. Under the
+ * post-auth ceiling that would hold the connection and its {@code maxSessions} slot for 20 s; the pre-auth window
+ * (RFC 03 AU4-5, RFC 06 F10-1d) exists so that such a connection cannot park a session slot. Control: the same client
+ * reading nothing is released 2 s after the rejection. The JDK transport's pre-auth farewell is written by the
+ * rejecting thread under a fixed 2 s reset, so it has no ceiling to stretch.
  */
-@Tag("verify13-finding")
 @Timeout(value = 150, unit = TimeUnit.SECONDS)
 class Verify13PreAuthFarewellHoldFindingTest {
 
@@ -139,7 +132,7 @@ class Verify13PreAuthFarewellHoldFindingTest {
 
     /**
      * @param trickleBytesPerSecond how fast the client reads its raw socket after the rejection: 0 = not at all
-     *                              (control: reset one 2 s step after the farewell), 16384 = the finding
+     *                              (control), 16384 = enough to keep the server's socket taking bytes
      */
     @ParameterizedTest(name = "trickle={0} B/s")
     @ValueSource(longs = {0L, 16 * 1024})
