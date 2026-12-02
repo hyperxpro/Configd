@@ -67,7 +67,8 @@ class Verify13StallAfterProgressPropertyTest {
 
     @ParameterizedTest(name = "{0} readAfterTeardownMs={1}")
     @CsvSource({"JDK,700", "NETTY,700", "JDK,2200", "NETTY,2200"})
-    void aClientThatStopsReadingAfterTheTeardownIsReleasedTheBoundAfterItsLastByte(String transport, long readAfterTeardownMs)
+    void aClientThatStopsReadingAfterTheTeardownIsReleasedTheBoundAfterItsLastByte(String transport,
+                                                                                   long readAfterTeardownMs)
             throws Exception {
         SlowConsumerGovernor governor = new SlowConsumerGovernor(SlowConsumerPolicyConfig.defaults(), quiet());
         ConfigSnapshot store = largeStore(256);
