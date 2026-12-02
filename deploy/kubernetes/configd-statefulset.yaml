@@ -1,12 +1,29 @@
+# Configd control plane: a 3-voter Raft cluster as a StatefulSet in the `configd` namespace.
+#
+# Prerequisites: the namespace exists and the Secret `configd-signing-key` holds the shared cluster
+# signing key (configd-bootstrap.yaml creates it once; or provision it from your secret manager).
+#
+# Node identity comes from the pod ordinal: configd-N runs as --node-id N. Every pod lists the other
+# ordinals as --peers and dials them by their stable headless-Service names. The voter set is fixed at
+# first boot, so `replicas` and CONFIGD_REPLICAS must change together, and only through a Raft
+# membership change; scaling the StatefulSet alone does not add or remove voters.
+#
+# This example runs without TLS and without authentication (trusted network only); production must
+# enable TLS and auth. See docs/operations/production-deployment.md.
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   name: configd
+  namespace: configd
   labels:
     app: configd
 spec:
   serviceName: configd
   replicas: 3
+  # Parallel, not OrderedReady: a pod is Ready only once a leader is known, which needs a quorum, so
+  # under OrderedReady configd-0 would wait forever for configd-1. Rolling updates still replace one
+  # pod at a time in reverse ordinal order, gated on Ready.
+  podManagementPolicy: Parallel
   selector:
     matchLabels:
       app: configd
@@ -26,42 +43,76 @@ spec:
                       - configd
               topologyKey: kubernetes.io/hostname
       terminationGracePeriodSeconds: 30
+      # The image's `configd` user; fsGroup makes the data volume writable by it.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: configd
-          image: configd:latest
+          # Replace with the verified digest at deploy time (configd@sha256:...); see ops/runbooks/release.md.
+          image: configd:GIT_SHA
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          # A shell derives the node ID and the peer lists, then execs java so the JVM replaces it as
+          # PID 1 and receives SIGTERM directly. Same launch as the image's ENTRYPOINT.
           command:
-            - "java"
-            - "--enable-preview"
-            - "-XX:+UseZGC"
-            - "-XX:+ZGenerational"
-            - "-Xms512m"
-            - "-Xmx2g"
-            - "-XX:+ExitOnOutOfMemoryError"
-            - "-XX:+UnlockDiagnosticVMOptions"
-            - "-XX:+LogVMOutput"
-            - "-XX:LogFile=/data/jvm.log"
-            - "-Djava.security.egd=file:/dev/urandom"
-            # allowInsecurePublicBind needed: bind 0.0.0.0 without auth (trusted network only; production must enable real auth).
-            - "-Dconfigd.security.allowInsecurePublicBind=true"
-            - "-jar"
-            - "configd-server.jar"
-            - "--node-id"
-            - "$(HOSTNAME)"
-            - "--data-dir"
-            - "/data"
-            - "--peers"
-            - "configd-0,configd-1,configd-2"
-            - "--bind-address"
-            - "0.0.0.0"
-            - "--bind-port"
-            - "9090"
-            - "--api-port"
-            - "8080"
+            - "/bin/sh"
+            - "-c"
+            - |
+              set -eu
+              ID="${HOSTNAME##*-}"
+              case "$ID" in
+                ''|*[!0-9]*) echo "cannot derive a node ID from pod name '$HOSTNAME'" >&2; exit 1 ;;
+              esac
+              PEERS=""
+              ADDRS=""
+              i=0
+              while [ "$i" -lt "$CONFIGD_REPLICAS" ]; do
+                ADDRS="${ADDRS:+$ADDRS,}$i=configd-$i.configd.$POD_NAMESPACE.svc.$CONFIGD_CLUSTER_DOMAIN:9090"
+                if [ "$i" -ne "$ID" ]; then PEERS="${PEERS:+$PEERS,}$i"; fi
+                i=$((i + 1))
+              done
+              exec java --enable-preview \
+                -XX:+UseZGC \
+                -Xms512m -Xmx2g \
+                -XX:+ExitOnOutOfMemoryError \
+                -XX:+UnlockDiagnosticVMOptions -XX:+LogVMOutput -XX:LogFile=/data/jvm.log \
+                -Djava.security.egd=file:/dev/urandom \
+                -Dconfigd.security.allowInsecurePublicBind=true \
+                -cp "/app/libs/*" io.configd.server.ConfigdServer \
+                --node-id "$ID" \
+                --data-dir /data \
+                --signing-key-file /etc/configd/signing/signing-key.bin \
+                --peers "$PEERS" \
+                --peer-addresses "$ADDRS" \
+                --bind-address 0.0.0.0 \
+                --bind-port 9090 \
+                --api-port 8080
+          # allowInsecurePublicBind above: binds 0.0.0.0 without auth (trusted network only; production
+          # must enable TLS and real auth).
           env:
+            # The pod name, configd-N; its ordinal N is the node ID.
             - name: HOSTNAME
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            # Must equal spec.replicas: the voter set every pod boots with.
+            - name: CONFIGD_REPLICAS
+              value: "3"
+            - name: CONFIGD_CLUSTER_DOMAIN
+              value: "cluster.local"
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
           ports:
             - name: api
               containerPort: 8080
@@ -69,11 +120,19 @@ spec:
             - name: raft
               containerPort: 9090
               protocol: TCP
+          # Holds liveness off until the JVM has started, so a slow boot is not killed mid-start.
+          startupProbe:
+            httpGet:
+              path: /health/live
+              port: 8080
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 36
+          # Ready = this node knows a leader for every shard it hosts (a quorum exists).
           readinessProbe:
             httpGet:
               path: /health/ready
               port: 8080
-            initialDelaySeconds: 5
             periodSeconds: 5
             timeoutSeconds: 3
             failureThreshold: 3
@@ -81,7 +140,6 @@ spec:
             httpGet:
               path: /health/live
               port: 8080
-            initialDelaySeconds: 15
             periodSeconds: 10
             timeoutSeconds: 3
             failureThreshold: 3
@@ -95,6 +153,16 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
+            - name: signing-key
+              mountPath: /etc/configd/signing
+              readOnly: true
+      volumes:
+        # Outside the data volume, as the server requires (ADR-0044): a node refuses to start with its
+        # signing key inside --data-dir.
+        - name: signing-key
+          secret:
+            secretName: configd-signing-key
+            defaultMode: 0440
   volumeClaimTemplates:
     - metadata:
         name: data
@@ -105,14 +173,20 @@ spec:
           requests:
             storage: 10Gi
 ---
+# Headless Service: gives each pod the stable name configd-N.configd.<namespace>.svc.<cluster domain>
+# that the peers dial. publishNotReadyAddresses: a pod is Ready only after the cluster has a leader, so
+# peers must be resolvable before they are Ready or the cluster can never form. It therefore also lists
+# pods that are not Ready; clients that want readiness-filtered endpoints need a separate Service.
 apiVersion: v1
 kind: Service
 metadata:
   name: configd
+  namespace: configd
   labels:
     app: configd
 spec:
   clusterIP: None
+  publishNotReadyAddresses: true
   selector:
     app: configd
   ports:
@@ -129,6 +203,7 @@ apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
   name: configd-pdb
+  namespace: configd
 spec:
   maxUnavailable: 1
   selector:

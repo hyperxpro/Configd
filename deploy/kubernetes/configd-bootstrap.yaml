@@ -1,6 +1,14 @@
-# Configd Bootstrap Job — DESTRUCTIVE: do not re-run against existing cluster.
-# Re-running after bootstrap overwrites peer-set and desynchronizes state machine from Raft log on pod restart.
-# Apply once before configd-statefulset.yaml. backoffLimit=0: failure = cluster not bootstrapped.
+# Configd bootstrap Job: creates the Secret `configd-signing-key` that every control-plane pod mounts as
+# --signing-key-file. Apply it once, before configd-statefulset.yaml.
+#
+# The cluster signing key is the cluster's identity: it signs what the leader publishes, and each node
+# derives the keys that protect its WAL and snapshots from it. All voters must share it, and it must live
+# outside their data volumes (ADR-0044), so a node cannot generate it at first boot. The Job generates a
+# fresh key and creates the Secret only if it does not exist yet. It never replaces an existing Secret, so
+# running it again is harmless; replacing the key would make every node's existing data unreadable.
+#
+# Skip this Job when the key comes from your secret manager instead: create the Secret
+# `configd-signing-key` with the key under `signing-key.bin` before applying the StatefulSet.
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -11,8 +19,8 @@ metadata:
     app: configd
     component: bootstrap
 ---
-# Deliberately scoped to the single ConfigMap name configd-peers: even with this Role fully
-# compromised the blast radius is overwriting that one ConfigMap. Do not widen it.
+# Kubernetes cannot scope `create` to a resource name, so this Role can create any Secret in the
+# namespace. It cannot read, list, update or delete one. Keep it to this verb.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -23,9 +31,8 @@ metadata:
     component: bootstrap
 rules:
   - apiGroups: [""]
-    resources: ["configmaps"]
-    resourceNames: ["configd-peers"]
-    verbs: ["get", "create", "update", "patch"]
+    resources: ["secrets"]
+    verbs: ["create"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -54,6 +61,7 @@ metadata:
     component: bootstrap
 spec:
   backoffLimit: 0
+  activeDeadlineSeconds: 300
   ttlSecondsAfterFinished: 600
   template:
     metadata:
@@ -65,14 +73,14 @@ spec:
       serviceAccountName: configd-bootstrap
       securityContext:
         runAsNonRoot: true
-        runAsUser: 1000
-        runAsGroup: 1000
-        fsGroup: 1000
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
         seccompProfile:
           type: RuntimeDefault
-      containers:
-        - name: bootstrap
-          # IMPORTANT: replace with digest reference at deploy time (configd@sha256:...).
+      initContainers:
+        - name: keygen
+          # Replace with the same verified digest as the StatefulSet (configd@sha256:...).
           image: configd:GIT_SHA
           imagePullPolicy: IfNotPresent
           securityContext:
@@ -82,54 +90,84 @@ spec:
               drop:
                 - ALL
           command:
-            - "/bin/sh"
-            - "-eu"
-            - "-c"
-            - |
-              REPLICAS="${CONFIGD_REPLICAS:-3}"
-              PEERS=""
-              i=0
-              while [ "$i" -lt "$REPLICAS" ]; do
-                if [ -n "$PEERS" ]; then
-                  PEERS="${PEERS},configd-${i}"
-                else
-                  PEERS="configd-${i}"
-                fi
-                i=$((i+1))
-              done
-              echo "Generated peer list: ${PEERS}"
-              cat >/tmp/peers.yaml <<EOF
-              apiVersion: v1
-              kind: ConfigMap
-              metadata:
-                name: configd-peers
-                namespace: configd
-                labels:
-                  app: configd
-                  component: bootstrap
-              data:
-                peers: "${PEERS}"
-                replicas: "${REPLICAS}"
-                bootstrapped-at: "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-              EOF
-              kubectl apply -f /tmp/peers.yaml
-          env:
-            - name: CONFIGD_REPLICAS
-              value: "3"
-          # The script needs a writable scratch dir for /tmp/peers.yaml
-          # because the root filesystem is read-only.
+            - "java"
+            - "--enable-preview"
+            - "-Xmx64m"
+            - "-cp"
+            - "/app/libs/*"
+            - "io.configd.store.SigningKeyGenerator"
+            - "/work/signing-key.bin"
           volumeMounts:
+            - name: work
+              mountPath: /work
             - name: tmp
               mountPath: /tmp
           resources:
             requests:
-              memory: "64Mi"
+              memory: "128Mi"
+              cpu: "100m"
+            limits:
+              memory: "256Mi"
+              cpu: "500m"
+      containers:
+        - name: create-secret
+          image: configd:GIT_SHA
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          # Talks to the API server with curl (the image has no kubectl). The key and the token are only
+          # ever written to the in-memory /work volume, never to a command line or the log.
+          command:
+            - "/bin/sh"
+            - "-eu"
+            - "-c"
+            - |
+              SA=/var/run/secrets/kubernetes.io/serviceaccount
+              { printf 'Authorization: Bearer '; cat "$SA/token"; } > /work/auth-header
+              {
+                printf '{"apiVersion":"v1","kind":"Secret","type":"Opaque",'
+                printf '"metadata":{"name":"configd-signing-key","namespace":"%s",' "$POD_NAMESPACE"
+                printf '"labels":{"app":"configd","component":"bootstrap"}},'
+                printf '"data":{"signing-key.bin":"'
+                base64 -w0 /work/signing-key.bin
+                printf '"}}'
+              } > /work/secret.json
+              status=$(curl -sS -o /work/response.json -w '%{http_code}' \
+                --cacert "$SA/ca.crt" -H @/work/auth-header -H 'Content-Type: application/json' \
+                -X POST --data-binary @/work/secret.json \
+                "https://kubernetes.default.svc/api/v1/namespaces/$POD_NAMESPACE/secrets")
+              case "$status" in
+                201) echo "created Secret configd-signing-key" ;;
+                409) echo "Secret configd-signing-key already exists; left untouched (the key generated by this run is discarded)" ;;
+                *) echo "creating Secret configd-signing-key failed: HTTP $status" >&2
+                   cat /work/response.json >&2
+                   exit 1 ;;
+              esac
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          volumeMounts:
+            - name: work
+              mountPath: /work
+          resources:
+            requests:
+              memory: "32Mi"
               cpu: "50m"
             limits:
-              memory: "128Mi"
+              memory: "64Mi"
               cpu: "200m"
       volumes:
-        - name: tmp
-          # Writable scratch dir for /tmp/peers.yaml (read-only root filesystem).
+        # In memory, so the generated key never touches the node's disk.
+        - name: work
           emptyDir:
-            sizeLimit: 4Mi
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi
