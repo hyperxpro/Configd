@@ -21,6 +21,8 @@ java --enable-preview \
   -jar configd-server/target/configd-server-0.1.0-SNAPSHOT.jar \
   --node-id 0 \
   --data-dir /var/lib/configd/data \
+  --signing-key-file /etc/configd/signing/signing-key.bin \
+  --peers 1,2 \
   --peer-addresses 0=configd-0:9090,1=configd-1:9090,2=configd-2:9090 \
   --bind-address 0.0.0.0 \
   --bind-port 9090 \
@@ -36,6 +38,7 @@ java --enable-preview \
 | Flag | Required | Default | Description |
 |------|----------|---------|-------------|
 | `--node-id` | Yes | - | Unique integer node ID for this node |
+| `--peers` | Yes | - | Comma-separated node IDs of the other voters, without this node's own ID, e.g. `1,2` on node 0. Every node of a new cluster boots with the same voter set |
 | `--data-dir` | Yes | - | Path for WAL, snapshots, and state |
 | `--peer-addresses` | Yes | - | Map of node ID to host:port for all cluster members, e.g. `0=host0:9090,1=host1:9090,2=host2:9090`. A peer's host name is resolved afresh on every dial, so a peer that comes back at a new address (a rescheduled pod behind a headless service) is reached there without restarting the other nodes; the JVM keeps a successful lookup for 30 s (`networkaddress.cache.ttl`) and a failed one for 10 s |
 | `--bind-address` | No | **`127.0.0.1`** | Raft transport bind address; default is **loopback**, and a non-loopback bind while auth is OFF is refused unless `-Dconfigd.security.allowInsecurePublicBind=true` is set |
@@ -143,18 +146,87 @@ keytool -importcert -alias ca -keystore truststore.p12 -storetype PKCS12 \
 
 ## Kubernetes Deployment
 
-Apply the StatefulSet and PodDisruptionBudget:
+`deploy/kubernetes/` holds two manifests for the namespace `configd`:
+
+- `configd-bootstrap.yaml`: a one-shot Job that creates the Secret `configd-signing-key`;
+- `configd-statefulset.yaml`: the 3-voter StatefulSet, its headless Service and a PodDisruptionBudget.
+
+Both reference the image as `configd:GIT_SHA`. Replace that placeholder with the verified digest in both
+files (see the [release runbook](../../ops/runbooks/release.md)), then:
 
 ```bash
+kubectl create namespace configd
+kubectl apply -f deploy/kubernetes/configd-bootstrap.yaml
+kubectl -n configd wait --for=condition=complete job/configd-bootstrap --timeout=300s
 kubectl apply -f deploy/kubernetes/configd-statefulset.yaml
+kubectl -n configd rollout status statefulset/configd
 ```
 
-Key features of the k8s deployment:
-- **StatefulSet** with 3 replicas for quorum
-- **Pod anti-affinity** to spread across nodes
-- **PersistentVolumeClaim** for WAL durability across pod restarts
-- **PodDisruptionBudget** allows max 1 unavailable during rolling updates
-- **Readiness/liveness probes** via HTTP health endpoints
+The nightly CI job `kubernetes-deploy` applies these manifests unchanged to a three-node kind cluster and
+runs `gates/k8s-deploy.sh` against them. The script checks that the cluster reaches 3/3 Ready, that a
+write reads back from every pod, that writes still commit with one voter down, and that the voter
+rejoins at a new pod IP and catches up.
+
+### How the cluster forms
+
+- **Node IDs.** A StatefulSet names its pods `configd-0`, `configd-1`, `configd-2`. Each pod's
+  launch script takes the ordinal from its pod name and passes it as `--node-id`, so `configd-N` is
+  node `N`.
+- **Peers.** Each pod passes the other ordinals as `--peers` and every ordinal as `--peer-addresses`, at
+  `configd-N.configd.<namespace>.svc.<cluster domain>:9090`. These are the stable per-pod names of the
+  headless Service `configd`. The namespace comes from the downward API. The cluster domain comes from
+  `CONFIGD_CLUSTER_DOMAIN`, which defaults to `cluster.local`; set it if your cluster uses another
+  domain. `CONFIGD_REPLICAS` must equal `replicas`.
+- **Bootstrap.** There is no seed node and no join step. Every pod starts with an empty log and the same
+  static voter set, and the voters elect a leader as soon as a majority can reach each other. The voter
+  set is fixed when the cluster first forms. Changing `replicas` does not add or remove voters: membership
+  changes go through the Raft admin API (`POST /v1/admin/raft/add-server`).
+- **Startup ordering.** `/health/ready` reports ready only once the node knows a leader, which needs a
+  quorum. The StatefulSet therefore uses `podManagementPolicy: Parallel`. Under the default
+  `OrderedReady`, `configd-0` would wait for readiness that it cannot reach alone, and `configd-1` would
+  never start. Rolling updates still replace one pod at a time and wait for it to be Ready. For the same
+  reason the headless Service sets `publishNotReadyAddresses: true`, so peers can resolve each other before
+  any of them is Ready. As a result the Service also lists pods that are not Ready. Clients that need
+  readiness-filtered endpoints should use a separate Service.
+- **Rescheduled pods.** A pod that is deleted or rescheduled comes back under the same name and node ID,
+  with its PersistentVolumeClaim, and usually at a new IP. The Raft transport dials peers by name. The
+  JVM keeps a successful lookup for 30 s (`networkaddress.cache.ttl`) and a failed one for 10 s, so the
+  other nodes reach the new address within that window.
+
+### Signing key
+
+All voters share the cluster signing key, and it must live outside their data volumes (see
+[adr-0044](../adr/adr-0044-signing-key-management.md)). The pods mount the Secret `configd-signing-key`
+read-only at `/etc/configd/signing` and pass `--signing-key-file /etc/configd/signing/signing-key.bin`.
+A pod does not start until the Secret exists.
+
+The bootstrap Job generates a fresh key inside the cluster and creates the Secret only if it does not
+already exist. It never replaces an existing Secret, so running it again is harmless. To supply the key
+from your own secret manager instead, skip the Job and create the Secret yourself. The key file comes from
+the runtime image:
+
+```bash
+java --enable-preview -cp '/app/libs/*' io.configd.store.SigningKeyGenerator signing-key.bin
+kubectl -n configd create secret generic configd-signing-key --from-file=signing-key.bin=signing-key.bin
+```
+
+Keep a copy of the key in escrow. Each node derives the keys that protect its WAL and snapshots from the
+signing key, so data written under one key cannot be read under another. Edge nodes need the public half:
+`io.configd.store.VerifyKeyExporter <signing-key.bin> <verify-key.der>`.
+
+### TLS and authentication
+
+The shipped StatefulSet runs **without TLS and without authentication**. It binds `0.0.0.0` with
+`-Dconfigd.security.allowInsecurePublicBind=true`, which is acceptable only on a trusted network.
+Production must enable both:
+
+- **TLS.** Mount the keystore and trust store from Secrets and pass `--tls-cert`, `--tls-key` and
+  `--tls-trust-store`. The Raft client verifies the peer's host name, so each node certificate needs a
+  SAN for the name its peers dial (`configd-N.configd.<namespace>.svc.<cluster domain>`).
+- **Authentication.** Pass `--auth-token`, or configure one of the modes in the
+  [operator runsheet](operator-runsheet.md), and drop `allowInsecurePublicBind`. With authentication and
+  TLS on, the node-join identity policy (`configd.raft.peerIdentity.*`) must list the voters, or the
+  server refuses to start.
 
 ## Monitoring
 

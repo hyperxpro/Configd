@@ -181,8 +181,12 @@ kubectl delete -n "$EXPECTED_CLUSTER" pvc -l app=configd
   --dry-run=false \
   --i-have-a-backup
 
+# The restored data is readable only under the signing key it was written
+# with. Keep the Secret configd-signing-key, or restore it from escrow,
+# before any pod starts: a fresh key cannot read the restored data. Do not
+# rely on deploy/kubernetes/configd-bootstrap.yaml here; it generates a new
+# key when the Secret is missing.
 # Bring up a single-voter cluster, then add voters one at a time
-kubectl apply -f deploy/kubernetes/configd-bootstrap.yaml
 # ... wait for leader election ...
 # Add voter 1 via the ADMIN-gated Raft admin HTTP API. The control-plane
 # REST surface lives on the API port (default 8080) of any current
@@ -193,11 +197,11 @@ kubectl apply -f deploy/kubernetes/configd-bootstrap.yaml
 # proposed — confirm the new voter via GET /v1/admin/raft/status.
 curl -fsS -X POST \
   -H "Authorization: Bearer ${CONFIGD_AUTH_TOKEN}" \
-  "http://configd-0.configd.svc:8080/v1/admin/raft/add-server?group=0&node=1"
+  "http://configd-0.configd.configd.svc.cluster.local:8080/v1/admin/raft/add-server?group=0&node=1"
 # ... wait for catch-up (poll GET /v1/admin/raft/status until node 1 is a voter) ...
 curl -fsS -X POST \
   -H "Authorization: Bearer ${CONFIGD_AUTH_TOKEN}" \
-  "http://configd-0.configd.svc:8080/v1/admin/raft/add-server?group=0&node=2"
+  "http://configd-0.configd.configd.svc.cluster.local:8080/v1/admin/raft/add-server?group=0&node=2"
 ```
 
 Do this **only** with incident commander sign-off and only when the
