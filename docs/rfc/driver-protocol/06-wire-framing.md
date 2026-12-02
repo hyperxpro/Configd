@@ -886,12 +886,19 @@ resumes at the cursor as F10-1 describes, and from `0` after a gap (F10-1c).
 | Limit | Value | Constant | Refusal mechanism |
 |---|---|---|---|
 | concurrent sessions (server-wide) | **1024** (default; **tunable** via `edge.fanout.transport.maxSessions`) | `DEFAULT_MAX_SESSIONS` | **silent: immediate TCP close BEFORE the handshake**, no `ErrorCode` frame (metric `edge_fanout_sessions_refused_total`) — a driver sees a connect/reset/EOF and **MUST retry with backoff** (do **not** treat it as a protocol error) |
+| TLS handshake | **2000 ms** for the whole handshake | `FanOutServer.HANDSHAKE_TIMEOUT_MS` | **silent close** (reset), no `ErrorCode` frame: there is no TLS session to carry one |
 | live watches per connection | **1024** | `MAX_LIVE_WATCHES_PER_CONNECTION` | a `BAD_SUBSCRIBE`-class reject **frame**; recoverable by `WATCH_CANCEL` (frees a live slot) |
 | lifetime `watch_id`s per connection | **16384** | `MAX_WATCH_IDS_PER_CONNECTION` | a `BAD_SUBSCRIBE`-class reject **frame**; **not** reclaimable in-connection (ids are never reused) — exhausting it ⇒ **reconnect** (a fresh connection resets the budget) |
 | watch target length | **1024 bytes** UTF-8 | `WatchTargetValidator.MAX_PATH_BYTES` | reject **frame** |
 
 A driver **MUST** distinguish the **silent, pre-handshake session-cap refusal** (retry/backoff — a routine
 capacity condition) from the **frame-bearing** per-connection rejects.
+
+On both edge transports a connection counts toward the session cap from its accept, before its handshake, so a
+connection still in its handshake holds a session slot. The handshake bound frees it: the server gives up a TLS
+handshake 2000 ms after the accept however the client paces its bytes, as it gives up one that sends nothing, so
+clients that never complete a handshake cannot hold the slots for longer than that. The first-frame deadline
+(F10-1d) starts once the handshake has completed.
 
 **F10-2a (the aggregate in-flight buffer ceiling — documented-and-bounded).** There is **no** single
 global in-flight-bytes counter across connections; the aggregate worst-case receive buffer is bounded by

@@ -360,7 +360,10 @@ public final class NettyFanOutServer implements FanOutEndpoint {
                 engine.setEnabledCipherSuites(tlsConfig.ciphers().toArray(String[]::new));
             }
         }
-        return new SslHandler(engine);
+        SslHandler handler = new SslHandler(engine);
+        // The JDK edge's bound, in place of Netty's 10 s default: the connection holds a session slot meanwhile.
+        handler.setHandshakeTimeoutMillis(FanOutServer.HANDSHAKE_TIMEOUT_MS);
+        return handler;
     }
 
     /**
