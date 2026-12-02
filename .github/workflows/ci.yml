@@ -129,14 +129,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # gate-1 builds and runs the whole reactor's tests in one pass (about 45 min on a hosted runner), then
+          # linz, jmh, tlc and the multi-node smoke.
           - name: verify-and-selftest
             script: gates/gate-1.sh
             log_env: GATE1_LOG_DIR
             needs_go: true
             fast_flags: ''
             nightly_flags: ''
-            timeout_fast: 45
-            timeout_nightly: 45
+            timeout_fast: 75
+            timeout_nightly: 75
           - name: consensus-correctness
             script: gates/gate-2.sh
             log_env: GATE2_LOG_DIR
