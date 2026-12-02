@@ -37,7 +37,7 @@ java --enable-preview \
 |------|----------|---------|-------------|
 | `--node-id` | Yes | - | Unique integer node ID for this node |
 | `--data-dir` | Yes | - | Path for WAL, snapshots, and state |
-| `--peer-addresses` | Yes | - | Map of node ID to host:port for all cluster members, e.g. `0=host0:9090,1=host1:9090,2=host2:9090` |
+| `--peer-addresses` | Yes | - | Map of node ID to host:port for all cluster members, e.g. `0=host0:9090,1=host1:9090,2=host2:9090`. A peer's host name is resolved afresh on every dial, so a peer that comes back at a new address (a rescheduled pod behind a headless service) is reached there without restarting the other nodes; the JVM keeps a successful lookup for 30 s (`networkaddress.cache.ttl`) and a failed one for 10 s |
 | `--bind-address` | No | **`127.0.0.1`** | Raft transport bind address; default is **loopback**, and a non-loopback bind while auth is OFF is refused unless `-Dconfigd.security.allowInsecurePublicBind=true` is set |
 | `--bind-port` | No | `9090` | Raft transport (inter-node) port |
 | `--api-port` | No | `8080` | Control-plane / admin API and health port |

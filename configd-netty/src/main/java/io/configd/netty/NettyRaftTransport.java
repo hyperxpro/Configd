@@ -702,13 +702,15 @@ public final class NettyRaftTransport implements RaftTransportEndpoint {
                 connectInFlight.set(false);
                 return;
             }
-            if (!address.isUnresolved()) {
-                connectTo(address, RaftWireProtocol.CONNECT_TIMEOUT_MS);
+            InetSocketAddress literal = BoundedConnect.literal(address.getHostString(), address.getPort());
+            if (literal != null) {
+                connectTo(literal, RaftWireProtocol.CONNECT_TIMEOUT_MS);
                 return;
             }
-            // A peer whose name did not resolve at boot. Bootstrap would resolve it on this event loop, blocking every
-            // channel the loop serves for as long as the resolver takes; resolve it off the loop, within the connect
-            // timeout, and connect with what is left of it.
+            // The configured host name is resolved afresh on every dial, so a peer that moved (a rescheduled pod) is
+            // reached at its new address, not at one resolved at boot. Off the loop: Bootstrap would resolve it on
+            // this event loop, blocking every channel it serves for as long as the resolver takes. Within the connect
+            // timeout, and the connect gets what is left of it.
             long startNanos = System.nanoTime();
             BoundedConnect.resolveAsync(address.getHostString(), address.getPort(), RaftWireProtocol.CONNECT_TIMEOUT_MS)
                     .whenComplete((resolved, lookupFailed) -> {

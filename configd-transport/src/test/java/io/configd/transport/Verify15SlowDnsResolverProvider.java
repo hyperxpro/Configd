@@ -4,6 +4,9 @@ import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.net.spi.InetAddressResolver;
 import java.net.spi.InetAddressResolverProvider;
+import java.security.Security;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Stream;
 
 /**
@@ -11,8 +14,24 @@ import java.util.stream.Stream;
  * {@value #SLOW_MS} ms to fail, as a lookup against a resolver that does not answer does; one ending in
  * {@value #FAST_SUFFIX} fails at once, as an NXDOMAIN does. Every other name goes to the JDK's built-in resolver
  * unchanged.
+ * <p>
+ * A name a test maps with {@link #map} resolves to the address mapped last. The JVM caches a successful lookup for 30 s
+ * by default ({@code networkaddress.cache.ttl}), which would hide a name the test moves; this provider is loaded by the
+ * JVM's first lookup, before the cache policy is read, and turns the positive cache off for the test JVM. The negative
+ * cache is left as it is.
  */
 public final class Verify15SlowDnsResolverProvider extends InetAddressResolverProvider {
+
+    static {
+        Security.setProperty("networkaddress.cache.ttl", "0");
+    }
+
+    private static final Map<String, InetAddress> MAPPED = new ConcurrentHashMap<>();
+
+    /** Resolves {@code name} to {@code address} from now on. */
+    static void map(String name, InetAddress address) {
+        MAPPED.put(name, address);
+    }
 
     static final String SLOW_SUFFIX = ".v15-slow.invalid";
     static final String FAST_SUFFIX = ".v15-fast.invalid";
@@ -35,6 +54,10 @@ public final class Verify15SlowDnsResolverProvider extends InetAddressResolverPr
                 }
                 if (host.endsWith(FAST_SUFFIX)) {
                     throw new UnknownHostException(host + ": no such name");
+                }
+                InetAddress mapped = MAPPED.get(host);
+                if (mapped != null) {
+                    return Stream.of(InetAddress.getByAddress(host, mapped.getAddress()));
                 }
                 return builtin.lookupByName(host, lookupPolicy);
             }

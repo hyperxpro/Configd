@@ -1276,8 +1276,9 @@ transport runs on one connector thread, so a peer name the resolver is slow to a
 address that accepts and then stalls or paces its handshake, delays the dial to every other peer by at most the
 connect timeout plus the handshake timeout (3 s) per dial; measured on loopback, a listener that accepts at once
 holds the thread 2.0 to 2.1 s per dial. A dial to a reachable peer can wait behind one such dial for each
-unreachable or hostile peer queued ahead of it. The Netty transport resolves a peer name that did not resolve at
-boot off its event loops, so a slow lookup holds up no other connection.
+unreachable or hostile peer queued ahead of it. Both transports resolve a peer's configured host name afresh on every
+dial, so a peer that comes back at a new address is reached there; the Netty transport resolves it off its event
+loops, so a slow lookup holds up no other connection.
 
 Unlike the edge (idle-by-design subscribers, F10-1d), a Raft peer exchanges heartbeats continuously, so the
 inbound socket carries a **read-idle deadline** (15 s ≫ the heartbeat interval). It bounds each read, not the

@@ -52,6 +52,10 @@ public final class BoundedConnect {
      * @throws java.net.UnknownHostException if {@code host} does not resolve
      */
     public static InetSocketAddress resolve(String host, int port, int timeoutMs) throws IOException {
+        InetSocketAddress literal = literal(host, port);
+        if (literal != null) {
+            return literal;
+        }
         FutureTask<InetAddress> lookup = new FutureTask<>(() -> InetAddress.getByName(host));
         Thread.ofVirtual().name("name-lookup").start(lookup);
         try {
@@ -72,6 +76,10 @@ public final class BoundedConnect {
      * lookup's {@link java.net.UnknownHostException} if {@code host} does not resolve.
      */
     public static CompletableFuture<InetSocketAddress> resolveAsync(String host, int port, int timeoutMs) {
+        InetSocketAddress literal = literal(host, port);
+        if (literal != null) {
+            return CompletableFuture.completedFuture(literal);
+        }
         CompletableFuture<InetSocketAddress> lookup = new CompletableFuture<>();
         Thread.ofVirtual().name("name-lookup").start(() -> {
             try {
@@ -83,6 +91,15 @@ public final class BoundedConnect {
         return lookup.completeOnTimeout(null, timeoutMs, TimeUnit.MILLISECONDS).thenCompose(resolved ->
                 resolved != null ? CompletableFuture.completedFuture(resolved)
                         : CompletableFuture.failedFuture(lookupTimedOut(host, timeoutMs)));
+    }
+
+    /** {@code host} as an address if it is an IP literal, which needs no lookup; otherwise null. */
+    public static InetSocketAddress literal(String host, int port) {
+        try {
+            return new InetSocketAddress(InetAddress.ofLiteral(host), port);
+        } catch (IllegalArgumentException notALiteral) {
+            return null;
+        }
     }
 
     private static SocketTimeoutException lookupTimedOut(String host, int timeoutMs) {
