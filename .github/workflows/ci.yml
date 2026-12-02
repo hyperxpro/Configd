@@ -528,8 +528,9 @@ jobs:
           retention-days: 7
 
   kubernetes-deploy:
-    # Deploys deploy/kubernetes/ as shipped onto a three-node kind cluster, using the runtime image built
-    # from docker/Dockerfile.runtime, and runs gates/k8s-deploy.sh: bootstrap, 3/3 Ready, replicated
+    # Deploys deploy/kubernetes/ as shipped onto a three-node kind cluster, using an image with the runtime
+    # stage of docker/Dockerfile.runtime over jars built here (gates/k8s/Dockerfile), and runs
+    # gates/k8s-deploy.sh: bootstrap, 3/3 Ready, replicated
     # writes, one voter down, and its rejoin at a new pod IP. Nightly only and excluded from ci-success
     # (a skipped job there would fail every PR run), like the other container-backed jobs.
     if: github.event_name == 'schedule' || github.event.inputs.run_full_nightly == 'true'
@@ -538,9 +539,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4.3.1
 
-      - name: Build the runtime image
-        run: docker build -f docker/Dockerfile.runtime -t configd:k8s-gate .
-        timeout-minutes: 40
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4.8.0
+        with:
+          java-version: '25'
+          distribution: 'corretto'
+          cache: maven
+
+      # The jars the runtime image ships, built with the runner's dependency cache rather than inside a
+      # cacheless docker build, and staged the way docker/Dockerfile.runtime stages them.
+      - name: Build the jars
+        run: |
+          mvn -B -q package -DskipTests -Dspotbugs.skip=true
+          mkdir -p gates/k8s/libs
+          find . -path '*/target/*.jar' -not -path './gates/*' -not -name '*-test*' -not -name '*-sources*' \
+              -not -name 'original-*' -exec cp {} gates/k8s/libs/ \;
+        timeout-minutes: 30
+
+      - name: Build the image
+        run: docker build -f gates/k8s/Dockerfile -t configd:k8s-gate gates/k8s
+        timeout-minutes: 10
 
       - name: Create a three-node kind cluster
         uses: helm/kind-action@v1.15.2
