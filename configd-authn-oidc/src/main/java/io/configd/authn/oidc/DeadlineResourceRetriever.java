@@ -65,6 +65,11 @@ final class DeadlineResourceRetriever implements ResourceRetriever {
 
     /** One fetch, given up at {@code deadlineAt} ({@link System#nanoTime()}). */
     private Resource attempt(URL url, long deadlineAt) throws IOException {
+        // An interrupted caller gets no fetch started on its behalf: the fetch thread would connect and send its
+        // request before any read noticed the interrupt.
+        if (Thread.currentThread().isInterrupted()) {
+            throw new InterruptedIOException("interrupted before fetching " + url);
+        }
         FutureTask<Resource> fetch = new FutureTask<>(() -> delegate.retrieveResource(url));
         Thread fetcher = Thread.ofVirtual().name("configd-oidc-fetch").start(fetch);
         try {

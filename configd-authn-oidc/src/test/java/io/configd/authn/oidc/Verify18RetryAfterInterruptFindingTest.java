@@ -1,7 +1,6 @@
 package io.configd.authn.oidc;
 
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -28,7 +27,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Round-18 Q3: a caller interrupted between the first attempt and the retry must not start the retry.
+ * Regression test for round-18 finding V18-1: an interrupted caller starts no fetch, neither the retry after a failed
+ * first attempt nor a first attempt when it is already interrupted on entry.
  * <p>
  * The interrupt is placed exactly between the attempts. The first attempt fails with an {@link IOException} whose
  * {@code toString()} interrupts the thread calling it when that thread is the caller: {@code FutureTask.report} builds
@@ -37,7 +37,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * to retry. The URL's handler opens the real connection to a loopback IdP from the second call on, so the test sees
  * both whether the retry's fetcher thread ran and whether the IdP received a request from it.
  */
-@Tag("verify18-finding")
 @Timeout(value = 120, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class Verify18RetryAfterInterruptFindingTest {
 
