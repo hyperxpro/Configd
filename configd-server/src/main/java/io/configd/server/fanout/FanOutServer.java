@@ -42,6 +42,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -547,6 +548,9 @@ public final class FanOutServer implements FanOutEndpoint {
         /** Set once, by whichever comes first: the reader taking the first pre-auth frame, or the pre-auth deadline. */
         private final AtomicBoolean preAuthSettled = new AtomicBoolean();
 
+        /** Counted down once the teardown that won {@link #alive} has finished, its farewell and close included. */
+        private final CountDownLatch tornDown = new CountDownLatch(1);
+
         
         private volatile byte wireVersion = EdgeFrameCodec.EDGE_WIRE_VERSION;
 
@@ -574,6 +578,9 @@ public final class FanOutServer implements FanOutEndpoint {
                 readerLoop(); // runs on the accept-submitted virtual thread
             } finally {
                 teardown(ErrorCode.SERVER_SHUTDOWN, "connection closed");
+                // The socket is closed once this returns. When another thread's teardown (a timer's, the session's,
+                // the writer's) won, it may still be writing the farewell: wait for it, as long as a teardown takes.
+                awaitTeardown();
                 // Join the helpers so teardown is complete before the socket is released (they are null
                 // for a token connection that closed before authenticating).
                 joinQuietly(writer);
@@ -994,6 +1001,26 @@ public final class FanOutServer implements FanOutEndpoint {
             if (!alive.compareAndSet(true, false)) {
                 return;
             }
+            try {
+                closeOnce(code, message, metricReason, firstFrameTimeout);
+            } finally {
+                tornDown.countDown();
+            }
+        }
+
+        /**
+         * Waits for the teardown that won {@link #alive} to finish, as long as one can take: the farewell, given up at
+         * the latest at {@link #farewellCeilingMs}, then a close bounded by {@link #BYE_WRITE_TIMEOUT_MS}.
+         */
+        private void awaitTeardown() {
+            try {
+                tornDown.await(farewellCeilingMs + BYE_WRITE_TIMEOUT_MS + 1_000L, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        private void closeOnce(ErrorCode code, String message, String metricReason, boolean firstFrameTimeout) {
             if (firstFrameTimeout) {
                 metrics.onFirstFrameTimeout();
             }

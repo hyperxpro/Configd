@@ -62,7 +62,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * CAS, {@code cancelPreAuthDeadline}, {@code expireFirstFrameDeadline} and teardown's {@code firstFrameTimeout} flag):
  * a token client that sends {@code AUTH + SUBSCRIBE} at a random time within +-20 ms of the deadline either is admitted
  * and stays admitted (the timer never tears down a connection whose AUTH the reader took), or is reaped with a framed
- * {@code PROTOCOL_VIOLATION} (or, V14-4, a bare close). Never both, never a different code. The first-frame
+ * {@code PROTOCOL_VIOLATION}, never with a bare close (V14-4). Never both, never a different code. The first-frame
  * timeout metric and the {@code PROTOCOL_VIOLATION} close count equal the reaps exactly (no double count, none
  * missing), and every admitted connection is still a connected subscriber. A slow authenticator ({@code authDelayMs})
  * makes the timer fire while the reader is inside {@code admitPreAuth}.
@@ -148,7 +148,7 @@ class Verify14PreAuthDeadlineRacePropertyTest {
 
         int admitted = 0;
         int reaped = 0;
-        int reapedBare = 0; // reaped with no farewell: V14-4, counted as reaps here
+        int reapedBare = 0; // reaped with no farewell (V14-4): a violation, also counted as a reap
         List<String> violations = new ArrayList<>();
         int maxAdmittedOffset = Integer.MIN_VALUE;
         int minReapedOffset = Integer.MAX_VALUE;
@@ -183,6 +183,7 @@ class Verify14PreAuthDeadlineRacePropertyTest {
                 reaped++;
                 reapedBare++;
                 minReapedOffset = Math.min(minReapedOffset, offsetMs);
+                violations.add("trial " + i + " offset " + offsetMs + " ms: reaped with " + outcome);
             } else {
                 violations.add("trial " + i + " offset " + offsetMs + " ms: " + outcome);
             }
@@ -209,7 +210,7 @@ class Verify14PreAuthDeadlineRacePropertyTest {
         RegistryFanOutSessionMetrics m = metricsOf(server);
         String detail = "tls=" + tls + " authDelayMs=" + authDelayMs + " seed=" + seed + ": " + trials
                 + " trials, " + admitted + " admitted (latest offset " + maxAdmittedOffset + " ms), " + reaped
-                + " reaped (" + reapedBare + " of them with no farewell, V14-4; earliest offset " + minReapedOffset + " ms); first-frame timeouts "
+                + " reaped (" + reapedBare + " of them with no farewell; earliest offset " + minReapedOffset + " ms); first-frame timeouts "
                 + registry.counter("edge.fanout.first_frame_timeouts").get() + ", PROTOCOL_VIOLATION closes "
                 + pv.get() + ", other closes server_shutdown=" + registry.counter(
                 "edge.fanout.sessions_closed.server_shutdown").get() + " auth_fail=" + registry.counter(
@@ -217,6 +218,7 @@ class Verify14PreAuthDeadlineRacePropertyTest {
                 + m.connectedSubscribers() + ", live sockets " + live.size() + "; violations " + violations;
         System.out.println("V14-race " + detail);
         assertTrue(violations.isEmpty(), detail);
+        assertEquals(0, reapedBare, "every reaped client gets its farewell: " + detail);
         // No late admission: an AUTH sent 15 ms or more past the deadline (as the client measures it) is reaped.
         assertTrue(maxAdmittedOffset <= 15, "an AUTH well past the deadline was admitted: " + detail);
         assertEquals(reaped, registry.counter("edge.fanout.first_frame_timeouts").get(), detail);

@@ -25,7 +25,6 @@ import io.configd.store.HamtMap;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -45,28 +44,23 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Round-14 finding V14-4: on the JDK edge, a token client reaped at the pre-auth deadline intermittently gets a bare
- * close (EOF, no {@code ERROR_CLOSE}) instead of its {@code PROTOCOL_VIOLATION} farewell.
+ * Regression test for round-14 finding V14-4: on the JDK edge, a token client reaped at the pre-auth deadline gets its
+ * {@code PROTOCOL_VIOLATION} farewell, whichever thread finds the deadline first.
  *
- * <p>Both the reader (its read timeout, re-armed to the remaining budget) and the pre-auth timer (round 13) find the
- * deadline, at about the same instant. The timer wins {@code preAuthSettled} and starts {@code expireFirstFrameDeadline}
- * on a new virtual thread; the reader's {@code SocketTimeoutException} path calls {@code expireFirstFrameDeadline}
- * too, whose {@code teardown} loses {@code alive} and returns at once. The reader then leaves {@code readerLoop},
- * {@code Connection.run} and {@code handleConnection}, whose caller ({@code acceptLoop}'s task) closes the socket in
- * its {@code finally}, before or while the timer's teardown writes the farewell. The same happens when the reader
- * takes a frame just after the timer won ({@code !preAuthSettled.compareAndSet} → {@code expireFirstFrameDeadline}
- * → {@code return}). Before the timer the reader tore the connection down itself, so the farewell was written before
- * the socket was closed.
+ * <p>Both the reader (its read timeout, re-armed to the remaining budget) and the pre-auth timer find the deadline, at
+ * about the same instant. When the timer wins {@code alive}, its teardown writes the farewell and closes the socket on
+ * a thread of its own, while the reader's teardown loses and returns; the reader then leaves {@code handleConnection},
+ * whose caller closes the socket. The reader therefore waits, bounded by how long a teardown can take, for the
+ * teardown that won to finish before it returns, so the socket is not closed under the farewell. The same holds for
+ * any teardown that wins against the reader's own exit: a session's, a writer's, an expiry's.
  *
  * <p>RFC 06 F10-1d: the reap "is a {@code PROTOCOL_VIOLATION} close ... however the deadline was found"; RFC 03 AU4-5:
- * "On a pre-auth close (a reject, or the deadline) the {@code ERROR_CLOSE} is out, or the connection reset". The
- * metric is counted once either way; the client is told nothing.
+ * "On a pre-auth close (a reject, or the deadline) the {@code ERROR_CLOSE} is out, or the connection reset".
  *
  * <p>Plaintext token edge, deadline 200 ms, 150 clients in turn that connect, send nothing and read. Expected: each
  * reads an {@code ERROR_CLOSE(PROTOCOL_VIOLATION)}. Control ({@code trigger = badToken}): each sends an AUTH with an
  * unknown token at once, a reject torn down on the reader thread; each reads its {@code ERROR_CLOSE(AUTH_FAIL)}.
  */
-@Tag("verify14-finding")
 @Timeout(value = 180, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class Verify14PreAuthDeadlineByeFindingTest {
 
